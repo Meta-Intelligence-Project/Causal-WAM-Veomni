@@ -1,8 +1,7 @@
-# Pass --checkpoint RUN/checkpoints/global_step_N; config.json is resolved from RUN/model_assets.
-# For HF, pass --checkpoint /path/to/hf_weights; --model-config can reuse RUN/model_assets/config.json.
+# Trained native/HF or DCP checkpoint supplied with --checkpoint.
+# Save the matching trained config.json inside the checkpoint directory for both DCP and HF weights.
 device: npu:0
 task: policy
-max_blocks: 4  # Match training candidates.max_blocks; 4 x 32 = 128 executed steps per segment.
 dtype: bfloat16
 attention_backend: npu_tnd
 ops_implementation:
@@ -32,9 +31,9 @@ adapter:
   left_arm_dof: 6
   right_arm_dof: 6
 sampling:
-  observation_mode: streaming
-  kv_cache: false
-  # All measured history within the current segment is visible; no sliding history budget.
+  observation_mode: streaming  # Independent of kv_cache; window re-encodes the input window.
+  kv_cache: true  # Session-owned text/video KV persists across real feedback requests.
+  history: 32
   steps: 20
   shift: 1.0
   guidance: 1.0

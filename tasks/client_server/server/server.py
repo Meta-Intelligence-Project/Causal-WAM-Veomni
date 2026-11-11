@@ -1,5 +1,4 @@
-# SPDX-License-Identifier: OpenMDW-1.1
-"""Serve segmented Policy inference to one unified55 client."""
+"""Serve Policy inference to one unified55 client."""
 
 import argparse
 import logging
@@ -11,6 +10,8 @@ from pathlib import Path
 
 import yaml
 
+from tasks.client_server.wire import packb, unpackb
+
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,7 @@ class InferenceServer:
     """Own the listening socket, connected clients and the model session lifetime."""
 
     def __init__(self, policy, *, host, port):
+        # Keep the legacy keyword for callers; the object is a task-neutral session.
         from websockets.sync.server import serve
 
         self.session = policy
@@ -43,8 +45,6 @@ class InferenceServer:
 
     def _handler(self, connection):
         from websockets.exceptions import ConnectionClosed
-
-        from tasks.client_server.wire import packb, unpackb
 
         with self._lifecycle:
             stopping = self._stopping
@@ -117,19 +117,26 @@ def create_server(policy, *, host="0.0.0.0", port=8000):
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", default="configs/server/causal_cosmos3_server.yaml")
-    p.add_argument("--checkpoint", required=True, help="VeOmni DCP step directory or local HF weights directory")
+    p.add_argument(
+        "--checkpoint", required=True, help="Native/HF checkpoint directory or DCP global_step_N/model/ckpt"
+    )
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8000)
-    p.add_argument("--model-config", help="Explicit trained config.json override")
     p.add_argument("--device")
-    p.add_argument("--dtype", choices=("float32", "bfloat16", "float16"))
-    p.add_argument("--attention-backend", choices=("dense", "grouped", "npu_tnd"))
     p.add_argument("--statistics")
     p.add_argument("--adapter-config", help="JSON with canonical unified55 masks and optional arm DOFs")
     p.add_argument("--fps", type=float, help="Training-aligned action/control FPS")
     p.add_argument("--steps", type=int)
-    p.add_argument("--max-blocks", type=int, help="Blocks per segment; match training candidates.max_blocks")
+    p.add_argument("--history", type=int, help="History budget in latent frames, as in native inference")
     p.add_argument("--seed", type=int)
+    p.add_argument("--observation-mode", choices=("streaming", "window"))
+    p.add_argument("--task", choices=("policy",), help="Override YAML task (default: policy)")
+    p.add_argument(
+        "--kv-cache",
+        action=argparse.BooleanOptionalAction,
+        default=None,
+        help="Reuse Transformer K/V with the selected observation strategy (default: enabled)",
+    )
     return p
 
 
@@ -141,21 +148,21 @@ def main():
     config_path = Path(args.config).expanduser().resolve()
     logger.info("Inference configuration: %s", config_path)
     config = yaml.safe_load(config_path.read_text())
-    if config.get("task", "policy") != "policy":
-        raise ValueError("This server supports Policy inference")
-    sampling = config.setdefault("sampling", {})
-    if sampling.get("kv_cache", False) or sampling.get("observation_mode", "streaming") != "streaming":
-        raise ValueError("This server uses streaming VAE with non-KV Transformer inference")
-    max_blocks = args.max_blocks if args.max_blocks is not None else config.get("max_blocks", 4)
-    if type(max_blocks) is not int or max_blocks < 1:
-        raise ValueError("max_blocks must be a positive integer matching the training window")
-    for name in ("device", "dtype", "attention_backend", "statistics", "fps", "model_config"):
+    task = args.task if args.task is not None else config.get("task", "policy")
+    if task != "policy":
+        raise ValueError("Server task must be policy")
+    config["task"] = task
+    if args.observation_mode is not None:
+        config.setdefault("sampling", {})["observation_mode"] = args.observation_mode
+    if args.kv_cache is not None:
+        config.setdefault("sampling", {})["kv_cache"] = args.kv_cache
+    for name in ("device", "statistics", "fps"):
         if getattr(args, name) is not None:
             config[name] = getattr(args, name)
-    for name in ("steps", "seed"):
+    for name in ("steps", "history", "seed"):
         value = getattr(args, name)
         if value is not None:
-            if name == "steps" and value < 1:
+            if name in ("steps", "history") and value < 1:
                 raise ValueError(f"{name} must be positive")
             config.setdefault("sampling", {})[name] = value
     if args.adapter_config:
@@ -166,9 +173,10 @@ def main():
     if type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0:
         raise ValueError(
             f"{config_path}: fps must be a finite positive action/control rate. "
-            "Set fps in this YAML or pass --fps matching the training-aligned action/control rate."
+            "Set fps in this YAML or pass --fps matching the training-aligned action/control rate. "
+            "The launcher reads INFER_CONFIG, which may select an offline inference YAML without fps."
         )
-    logger.info("Inference fps=%s, max_blocks=%s, streaming VAE, non-KV Transformer", fps, max_blocks)
+    logger.info("Inference fps=%s, task=%s, kv_cache=%s", fps, task, config.get("sampling", {}).get("kv_cache", True))
     import torch
 
     if str(config["device"]).split(":")[0] == "npu":
@@ -181,7 +189,7 @@ def main():
     from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeline
 
     pipe = CausalCosmos3Pipeline.from_pretrained(args.checkpoint, config)
-    session = CausalInferenceSession(pipe, fps=fps, max_blocks=max_blocks)
+    session = CausalInferenceSession(pipe, fps=fps, task=task)
     with create_server(session, host=args.host, port=args.port) as server:
         logger.info("Causal inference listening on ws://%s:%s", args.host, server.socket.getsockname()[1])
         server.serve_forever()

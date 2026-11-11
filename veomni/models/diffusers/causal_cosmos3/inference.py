@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: OpenMDW-1.1
-"""Independent causal Cosmos3 teacher forcing and pixel-feedback policy rollout.
+"""Independent causal Cosmos3 teacher forcing and pixel-feedback Policy rollout.
 
 CausalCosmos3Pipeline loads complete VeOmni DCP or local HF weights and native data assets.
 The same block sampler serves FD/ID/Policy teacher forcing and Policy rollout.
@@ -32,10 +32,12 @@ from veomni.data.causal_cosmos3.readers.observation import (
 )
 from veomni.data.causal_cosmos3.transforms.processing import ActionProcessor, Geometry
 from veomni.data.causal_cosmos3.transforms.tokenization import build_prompt_tokenizer, tokenize_prompt
+from veomni.distributed.torch_parallelize import _to_empty_preserving_nonpersistent_buffers
 from veomni.models import build_foundation_model
-from veomni.models.checkpoint.weights import load_model_weights, post_process_after_weight_loading
+from veomni.models.checkpoint.weights import load_model_weights
 
 from .cosmos3_core.fixed_step import FixedStepSampler
+from .cosmos3_core.inference_cache import ObservationKVCache
 from .cosmos3_core.packing import pack_model_inputs
 from .cosmos3_core.patching import unpatchify_video
 from .cosmos3_core.unipc import FlowUniPCMultistepScheduler
@@ -61,52 +63,87 @@ def _empty_model(config, dtype, ops_implementation=None):
     )
 
 
+def _load_dcp_model(model, checkpoint, device):
+    """Load a native VeOmni model/ckpt directory without training state or collectives."""
+    import torch.distributed.checkpoint as dcp
+    from torch.distributed.checkpoint.metadata import TensorStorageMetadata
+
+    reader = dcp.FileSystemReader(checkpoint)
+    metadata = reader.read_metadata().state_dict_metadata
+    expected = {f"model.{name}": tensor for name, tensor in model.state_dict().items()}
+    missing = sorted(expected.keys() - metadata.keys())
+    if missing:
+        raise ValueError(f"Missing Cosmos3 weights in DCP: {missing}")
+    unexpected = sorted(metadata.keys() - expected.keys())
+    if unexpected:
+        raise ValueError(f"Unexpected Cosmos3 weights in DCP: {unexpected}; use the model/ckpt directory")
+    for name, tensor in expected.items():
+        stored = metadata[name]
+        if not isinstance(stored, TensorStorageMetadata) or tuple(stored.size) != tuple(tensor.shape):
+            raise ValueError(
+                f"Shape mismatch for {name}: checkpoint {getattr(stored, 'size', None)}, model {tuple(tensor.shape)}"
+            )
+    _to_empty_preserving_nonpersistent_buffers(model, device)
+    state = {"model": model.state_dict()}
+    dcp.load(state_dict=state, storage_reader=reader, no_dist=True)
+    model.load_state_dict(state["model"], strict=True)
+    model.config.weight_loading = {}
+    model.weight_loading_report = {
+        "mode": "complete",
+        "format": "dcp",
+        "loaded_count": sum(1 for _ in model.parameters()),
+        "initialized": [],
+        "skipped": [],
+    }
+
+
 def load_trained_model(checkpoint, *, config_path=None, device="cpu", dtype=torch.bfloat16, ops_implementation=None):
-    """Load a VeOmni DCP step or local HF directory; require all trained parameters."""
+    """Load a VeOmni DCP step/model-ckpt or local HF directory; require all trained parameters."""
     checkpoint = pathlib.Path(checkpoint)
     dcp_weights = pathlib.Path(checkpoint_layout.weights_dir(str(checkpoint)))
-    # DCP 按 step 目录下的 model/ckpt/.metadata 识别，仅有目录不代表存在 DCP 权重。
-    is_dcp = (dcp_weights / checkpoint_layout.DCP_MARKER_FILENAME).is_file()
-    # HF 单文件检查 model.safetensors；分片检查 model.safetensors.index.json，
-    # 加载器再按索引读取 model-00001-of-00008.safetensors 等分片，无需单独的 model.safetensors。
-    is_hf = any((checkpoint / name).is_file() for name in (SAFE_WEIGHTS_NAME, SAFE_WEIGHTS_INDEX_NAME))
+    # 支持传入 VeOmni step 目录（含 model/ckpt/.metadata）或直接传入 model/ckpt 目录（含 .metadata）。
+    is_step_dcp = (dcp_weights / checkpoint_layout.DCP_MARKER_FILENAME).is_file()
+    is_direct_dcp = (checkpoint / checkpoint_layout.DCP_MARKER_FILENAME).is_file()
+    is_dcp = is_step_dcp or is_direct_dcp
+    # HF 支持 safetensors（单文件/分片）和 pytorch_model.bin。
+    is_hf = any(
+        (checkpoint / name).is_file()
+        for name in (SAFE_WEIGHTS_NAME, SAFE_WEIGHTS_INDEX_NAME, "pytorch_model.bin", "pytorch_model.bin.index.json")
+    )
     if is_dcp and is_hf:
         raise ValueError(f"Ambiguous checkpoint format in {checkpoint}: both DCP and HF weights are present")
     if not is_dcp and not is_hf:
         raise ValueError(
-            f"No supported checkpoint found in {checkpoint}: expected model/ckpt/.metadata, "
+            f"No supported checkpoint found in {checkpoint}: expected model/ckpt/.metadata, .metadata, "
             f"{SAFE_WEIGHTS_NAME} or {SAFE_WEIGHTS_INDEX_NAME}"
         )
-    config_path = config_path or (
-        checkpoint.parent.parent / checkpoint_layout.ASSETS_DIRNAME / "config.json"
-        if is_dcp
-        else checkpoint / "config.json"
+    resolved_config = (
+        pathlib.Path(config_path)
+        if config_path is not None
+        else (
+            checkpoint.parent.parent / checkpoint_layout.ASSETS_DIRNAME / "config.json"
+            if is_step_dcp
+            else checkpoint / "config.json"
+        )
     )
+    if not resolved_config.is_file():
+        raise FileNotFoundError(
+            f"Missing trained model configuration: {resolved_config}. "
+            "Copy the matching training run's model_assets/config.json into the checkpoint directory."
+        )
+    config_path = resolved_config
     config = Cosmos3Config.from_json_file(str(config_path))
     if config.action_interface != "shared" or config.action_dim != 55 or config.state_dim != 55:
         raise ValueError("Causal action inference requires the trained shared 55D action/state configuration")
     model = _empty_model(config, dtype, ops_implementation)
     if is_dcp:
-        from veomni.checkpoint.dcp_checkpointer import dcp_to_torch_state_dict
-
-        checkpoint = dcp_weights
-        state = dcp_to_torch_state_dict(checkpoint)
-        # to_empty also replaces config-derived buffers absent from the checkpoint.
-        buffers = {name: buffer.clone() for name, buffer in model.named_buffers()}
-        model.to_empty(device=device)
-        post_process_after_weight_loading(model, buffers)
-        model.load_state_dict(state, strict=True)
-        del state
-        model.weight_loading_report = dict(
-            mode="complete",
-            loaded_count=len(list(model.named_parameters())),
-            initialized=[],
-            skipped=[],
-        )
+        dcp_dir = dcp_weights if is_step_dcp else checkpoint
+        _load_dcp_model(model, dcp_dir, device)
+        checkpoint = dcp_dir
     else:
         load_model_weights(model, str(checkpoint), init_device=device)
-        if model.weight_loading_report["mode"] != "complete":
-            raise ValueError("Inference requires complete trained weights")
+    if model.weight_loading_report["mode"] != "complete":
+        raise ValueError("Inference requires complete trained weights")
     model.config.weight_loading = {}
     model.weight_loading_report.update(
         format="dcp" if is_dcp else "hf",
@@ -129,6 +166,12 @@ class CausalCosmos3Pipeline:
         self.source = self.config["source"]
         self.geometry = Geometry(**config.get("geometry", {}))
         options = self.config.setdefault("sampling", {})
+        self.kv_cache = options.setdefault("kv_cache", True)
+        if type(self.kv_cache) is not bool:
+            raise ValueError("sampling.kv_cache must be a boolean")
+        self.observation_mode = options.setdefault("observation_mode", "streaming")
+        if self.observation_mode not in ("streaming", "window"):
+            raise ValueError("sampling.observation_mode must be streaming or window")
         fixed_step = options.get("fixed_step_sampler_config") or getattr(
             model.config, "fixed_step_sampler_config", None
         )
@@ -140,6 +183,7 @@ class CausalCosmos3Pipeline:
         if type(self.history) is not int or self.history < 1:
             raise ValueError("history must be a positive integer")
         self.sampling_options = dict(
+            blockwise_noise=True,
             steps=options.get("steps", 20),
             shift=float(options.get("shift", 1.0)),
             guidance=float(options.get("guidance", 1.0)),
@@ -160,11 +204,15 @@ class CausalCosmos3Pipeline:
 
     @classmethod
     def from_pretrained(cls, checkpoint, config):
+        if config.get("model_config") is not None:
+            raise ValueError(
+                "model_config is no longer supported in the inference YAML. "
+                "Save the trained configuration as config.json inside the checkpoint directory."
+            )
         device = config.get("device", "cpu")
         dtype = getattr(torch, config.get("dtype", "bfloat16"))
         model = load_trained_model(
             checkpoint,
-            config_path=config.get("model_config"),
             device=device,
             dtype=dtype,
             ops_implementation=config.get("ops_implementation"),
@@ -199,7 +247,10 @@ class CausalCosmos3Pipeline:
         )
         return teacher_forcing(self, sample)
 
-    def rollout(self, *, dataset=None, input_npz=None, episode=0, start=0, horizon=32, fps=None, prompt=None):
+    def rollout(
+        self, *, dataset=None, input_npz=None, episode=0, start=0, horizon=32, fps=None, prompt=None, task="policy"
+    ):
+        validate_rollout_task(task)
         if (dataset is None) == (input_npz is None):
             raise ValueError("Choose exactly one dataset or initial NPZ input")
         common = dict(source=self.source, processor=self.processor, geometry=self.geometry, prompt=prompt)
@@ -209,12 +260,77 @@ class CausalCosmos3Pipeline:
             initial = read_npz_observation(input_npz, fps=fps, horizon=horizon, **common)
         else:
             initial = read_initial_observation(dataset, episode, start, horizon, **common)
-        result = rollout(self, initial)
+        result = rollout(self, initial, task=task)
         self.last_input_identity = initial.identity
         return result
 
 
 # Block sampling
+
+
+def create_observation_caches(pipe, initial_latent, *, text_ids, conditioning_fps, conditioning_fps_action):
+    """Initialize branches from one real latent, text and fixed geometry only."""
+    options = pipe.sampling_options
+    branches = {"cond": text_ids}
+    if options["guidance"] != 1:
+        branches["uncond"] = options["negative_text_ids"]
+    return {
+        name: ObservationKVCache(
+            pipe.model,
+            initial_latent,
+            text_ids=text,
+            block_size=pipe.geometry.actions_per_block // pipe.geometry.actions_per_latent,
+            actions_per_block=pipe.geometry.actions_per_block,
+            history=pipe.history,
+            conditioning_fps=conditioning_fps,
+            conditioning_fps_action=conditioning_fps_action,
+            attention_backend=options["attention_backend"],
+            position_options=options["position_options"],
+        )
+        for name, text in branches.items()
+    }
+
+
+def compact_prediction_sample(sample, measured, block, *, actions_per_block, patch_size):
+    """Expose only the current measured state and unknown targets to the cache."""
+    size = sample["block_size"]
+    if measured.shape[1] != (1 if block == 0 else size):
+        raise ValueError("Policy replay requires an initial latent, then complete measured blocks")
+    video = measured.new_zeros((measured.shape[0], 1 + size, *measured.shape[2:]))
+    if block == 0:
+        video[:, :1] = measured
+    begin = block * actions_per_block
+    compact = {
+        key: sample[key]
+        for key in (
+            "mode",
+            "text_token_ids",
+            "block_size",
+            "history_blocks",
+            "conditioning_fps",
+            "conditioning_fps_action",
+        )
+    }
+    compact.update(
+        cache_revision=block,
+        video_latents=video,
+        action=measured.new_zeros((actions_per_block, sample["action"].shape[1])),
+        states=sample["states"][block : block + 1].to(measured.device).clone(),
+        action_mask=sample["action_mask"].to(measured.device),
+        state_mask=sample["state_mask"].to(measured.device),
+        action_frame_ids=[int(frame) for frame in sample["action_frame_ids"][:actions_per_block]],
+        state_latent_indexes=[0],
+        condition_frame_indexes_vision=[0],
+        condition_frame_indexes_action=[],
+        action_valid_steps=sample["action_valid_steps"][begin : begin + actions_per_block].clone(),
+        num_valid_video_latents=max(1, min(1 + size, sample["num_valid_video_latents"] - block * size)),
+    )
+    if sample.get("mode") == "forward_dynamics":
+        compact["action"] = sample["action"][begin : begin + actions_per_block].to(measured.device).clone()
+        compact["condition_frame_indexes_action"] = list(range(actions_per_block))
+    patches = ((video.shape[2] + patch_size - 1) // patch_size) * ((video.shape[3] + patch_size - 1) // patch_size)
+    compact["token_length"] = len(compact["text_token_ids"]) + 2 * (1 + size) * patches + actions_per_block + 1
+    return compact
 
 
 def noise_seed(seed, block, stream):
@@ -239,6 +355,8 @@ def sample_block(
     attention_backend="grouped",
     initial_noise=None,
     position_options=None,
+    kv_cache=None,
+    blockwise_noise=False,
 ):
     """Sample one block; the clean sample supplies only causally visible context.
 
@@ -246,6 +364,8 @@ def sample_block(
     decoded/re-encoded historical pixels and zero future pixels instead.
     ``initial_noise`` contains actual FP32 video/action tensors for strict oracles.
     """
+    if kv_cache is not None and block != 0:
+        raise ValueError("Online cache predicts compact block zero only")
     if steps < 1 or not all(math.isfinite(x) and x > 0 for x in (shift, guidance)):
         raise ValueError("steps, shift and guidance must be finite and positive")
     if guidance_interval is not None and (
@@ -271,7 +391,22 @@ def sample_block(
     reference = torch.cat((video.flatten(), action.masked_fill(~channels, 0).flatten()))
     sid = block if seed_block is None else seed_block
     seeds = {name: noise_seed(seed, sid, name) for name in ("video", "action")}
-    if initial_noise is None:
+    if initial_noise is None and blockwise_noise:
+        # Identical target noise regardless of full-window or compact layout.
+        video_noise, action_noise = torch.zeros_like(video), torch.zeros_like(action)
+        video_noise[:, start:stop] = torch.randn(
+            (video.shape[0], stop - start, *video.shape[2:]),
+            device=video.device,
+            generator=torch.Generator(device=video.device).manual_seed(seeds["video"]),
+        )
+        action_rows = (af >= start) & (af < stop)
+        action_noise[action_rows] = torch.randn(
+            (int(action_rows.sum()), action.shape[1]),
+            device=video.device,
+            generator=torch.Generator(device=video.device).manual_seed(seeds["action"]),
+        )
+        noises = [video_noise, action_noise]
+    elif initial_noise is None:
         noises = [
             torch.randn(t.shape, generator=torch.Generator(device=t.device).manual_seed(seeds[name]), device=t.device)
             for name, t in (("video", video), ("action", action))
@@ -288,6 +423,32 @@ def sample_block(
     dtype = next(model.parameters()).dtype
 
     def predict(current, timestep, text_ids):
+        if kv_cache is not None:
+            branch_name = "cond" if text_ids is None else "uncond"
+            if branch_name not in kv_cache:
+                raise ValueError("Initialize and update ObservationKVCache branches before sampling")
+            kv_cache[branch_name].validate_branch(
+                model,
+                sample,
+                attention_backend=attention_backend,
+                position_options=position_options,
+                text_ids=text_ids,
+                mode="policy",
+            )
+            velocity_v, velocity_a = torch.zeros_like(video), torch.zeros_like(action)
+            current_action = current[video.numel() :].reshape_as(action)
+            pred_v, pred_a = kv_cache[branch_name].predict(
+                current[: video.numel()].reshape_as(video)[:, start:stop],
+                current_action,
+                sample["states"],
+                timestep,
+                action_mask=sample["action_mask"],
+                state_mask=sample["state_mask"],
+                revision=sample["cache_revision"],
+            )
+            velocity_v[:, start:stop] = pred_v.float()
+            velocity_a[:] = pred_a.float()
+            return torch.cat((velocity_v.flatten(), velocity_a.flatten())).masked_fill(~active, 0)
         branch = dict(sample)
         if text_ids is not None:
             branch["text_token_ids"] = text_ids
@@ -330,8 +491,16 @@ def sample_block(
             velocity = unconditional + guidance * (conditional - unconditional)
             if normalize_cfg:
                 velocity *= (torch.norm(conditional) / (torch.norm(velocity) + 1e-8)).clamp(0, 1)
-        latent = scheduler.step(velocity, timestep, current.unsqueeze(0), return_dict=False, **step_options)[0]
-        latent = latent.squeeze(0).float()
+        if blockwise_noise:
+            # SDE draws must also be independent of reference/context padding.
+            updated = scheduler.step(
+                velocity[active], timestep, current[active].unsqueeze(0), return_dict=False, **step_options
+            )[0]
+            latent = reference.clone()
+            latent[active] = updated.squeeze(0).float()
+        else:
+            latent = scheduler.step(velocity, timestep, current.unsqueeze(0), return_dict=False, **step_options)[0]
+            latent = latent.squeeze(0).float()
         latent = torch.where(active, latent, reference)
         if not torch.isfinite(latent).all():
             raise ValueError("Nonfinite sampling state")
@@ -368,22 +537,72 @@ def _times(count, fps, stride, offset):
 @torch.no_grad()
 def teacher_forcing(pipe, sample):
     """Generate each block using measured clean history and measured block state."""
-    encoded = pipe.vae.encode_pack([sample])[0]
-    for key in ("video_latents", "action", "states", "action_mask", "state_mask"):
-        encoded[key] = encoded[key].to(pipe.device)
+    if pipe.kv_cache and sample["mode"] != "policy":
+        raise ValueError("KV cache supports policy only; disable it for forward_dynamics or inverse_dynamics")
+    streaming = pipe.observation_mode == "streaming"
+    caches = {}
+    encoder = pipe.vae.stream_encoder() if streaming else None
+    measured_history = []
+    if not streaming:
+        encoded = pipe.vae.encode_pack([sample])[0]
+        for key in ("video_latents", "action", "states", "action_mask", "state_mask"):
+            encoded[key] = encoded[key].to(pipe.device)
     block = pipe.geometry.actions_per_block
     frames = block // pipe.geometry.video_stride
     real = sample["real_action_steps"]
     actions, videos, records = [], [sample["video"][:, :1].cpu()], []
     for index in range((real + block - 1) // block):
         begin = time.monotonic()
-        generated = sample_block(pipe.model, encoded, index, seed_block=index, **pipe.sampling_options)
-        physical = pipe.processor.decode(
-            generated["action"].cpu(), sample["anchors"].repeat_interleave(block, 0), sample["action_mask"]
-        )
+        if streaming:
+            pixel_start = 0 if index == 0 else 1 + (index - 1) * frames
+            pixel_stop = 1 + index * frames
+            observed = encoder.encode(sample["video"][:, pixel_start:pixel_stop]).to(pipe.device)
+            measured_history.append(observed.cpu())
+            if pipe.kv_cache and index == 0:
+                caches = create_observation_caches(
+                    pipe,
+                    observed,
+                    text_ids=sample["text_token_ids"],
+                    conditioning_fps=sample["conditioning_fps"],
+                    conditioning_fps_action=sample["conditioning_fps_action"],
+                )
+            elif pipe.kv_cache:
+                for cache in caches.values():
+                    cache.update(observed, revision=index)
+            encoded = compact_prediction_sample(
+                sample, observed, index, actions_per_block=block, patch_size=pipe.model.config.patch_size
+            )
+            target_block = 0
+            if not pipe.kv_cache:
+                encoded, target_block = expand_observation_sample(
+                    encoded, torch.cat(measured_history, dim=1).to(pipe.device)
+                )
+            generated = sample_block(
+                pipe.model,
+                encoded,
+                target_block,
+                seed_block=index,
+                kv_cache=caches if pipe.kv_cache else None,
+                **pipe.sampling_options,
+            )
+            physical = pipe.processor.decode(
+                generated["action"][-block:].cpu(), sample["anchors"][index].expand(block, -1), sample["action_mask"]
+            )
+            predicted = physical
+            # Decode with actual measured context, never the compact zero prefix.
+            decode_latents = torch.cat(
+                (*measured_history, generated["video_latents"][:, -encoded["block_size"] :].cpu()), dim=1
+            )
+        else:
+            generated = sample_window_block(pipe, encoded, index, revision=index)
+            physical = pipe.processor.decode(
+                generated["action"].cpu(), sample["anchors"].repeat_interleave(block, 0), sample["action_mask"]
+            )
+            predicted = physical[index * block : (index + 1) * block]
+            decode_latents = generated["video_latents"]
         valid = min(block, real - index * block)
-        actions.append(physical[index * block : index * block + valid])
-        pixels = pipe.vae.decode(generated["video_latents"])
+        actions.append(predicted[:valid])
+        pixels = pipe.vae.decode(decode_latents)
         videos.append(pixels[:, 1 + index * frames : 1 + index * frames + valid // pipe.geometry.video_stride])
         records.append(
             dict(
@@ -392,7 +611,7 @@ def teacher_forcing(pipe, sample):
                 seeds=generated["seeds"],
                 anchor=sample["anchors"][index].tolist(),
                 history_blocks=min(1 + index * encoded["block_size"], pipe.history),
-                input_pixel_frames=sample["video"].shape[1],
+                input_pixel_frames=pixel_stop - pixel_start if streaming else sample["video"].shape[1],
                 latent_shape=list(encoded["video_latents"].shape),
                 padded_action_steps=len(sample["action"]) - real,
                 temporal_padding_frames=sample["video"].shape[1] - (1 + real // pipe.geometry.video_stride),
@@ -406,7 +625,11 @@ def teacher_forcing(pipe, sample):
     video = torch.cat(videos, dim=1)
     # Preserve measured targets before normalization clipping for honest GT curves.
     gt = sample["ground_truth_actions"][:real].cpu()
-    reconstruction = pipe.vae.decode(encoded["video_latents"])[:, : video.shape[1]]
+    # Full-window targets are encoded only after predictions, for export/evaluation.
+    reconstruction_latents = (
+        pipe.vae.encode_pack([sample])[0]["video_latents"] if streaming else encoded["video_latents"]
+    )
+    reconstruction = pipe.vae.decode(reconstruction_latents)[:, : video.shape[1]]
     return InferenceResult(
         video,
         actions,
@@ -423,8 +646,11 @@ def teacher_forcing(pipe, sample):
     )
 
 
-def rollout_sample(initial, state, history, *, source, processor, geometry, tokenize, history_blocks, valid):
+def rollout_sample(
+    initial, state, history, *, source, processor, geometry, tokenize, history_blocks, valid, task="policy"
+):
     """Build synthetic unknown targets without reading any episode data."""
+    validate_rollout_task(task)
     frame_count = geometry.actions_per_block // geometry.video_stride
     context, remainder = divmod(history.shape[1] - 1, frame_count)
     if remainder or not 1 <= valid <= geometry.actions_per_block:
@@ -453,7 +679,7 @@ def rollout_sample(initial, state, history, *, source, processor, geometry, toke
         tokenize=tokenize,
         caption=initial.caption,
         fps=initial.fps,
-        task="policy",
+        task=task,
         history=history_blocks,
         camera_presence=initial.camera_presence,
     )
@@ -463,53 +689,161 @@ def rollout_sample(initial, state, history, *, source, processor, geometry, toke
     return sample, context
 
 
-@torch.no_grad()
-def observation_sample(pipe, initial, observed_history, *, history_blocks):
-    """Pack a segment's measured latents with one unknown Policy target block.
+def validate_rollout_task(task):
+    if task != "policy":
+        raise ValueError("Rollout/serving supports policy only")
 
-    Reuse training preprocessing for current state/actions and native packing
-    for local positions. Only measured RGB enters the caller's streaming VAE;
-    the unknown future is represented by zero latents, never encoded pixels.
+
+def encode_observation_block(pipe, sample, pixels, *, encoder, caches, revision):
+    """Append arrived RGB to caller-owned VAE/KV sessions and build one target block.
+
+    Both live feedback and model-only rollout call this function. The caller
+    decides where pixels come from and must discard the session on failure.
     """
-    size = pipe.geometry.actions_per_block // pipe.geometry.actions_per_latent
-    block, remainder = divmod(observed_history.shape[1] - 1, size)
-    if block < 0 or remainder:
-        raise ValueError("Observed history must contain an initial latent and complete blocks")
-    sample, _ = rollout_sample(
-        initial,
-        initial.state,
-        initial.image,
-        source=pipe.source,
-        processor=pipe.processor,
-        geometry=pipe.geometry,
-        tokenize=pipe.tokenize,
-        history_blocks=history_blocks,
-        valid=pipe.geometry.actions_per_block,
-    )
-    sample.pop("video")
-    actions = pipe.geometry.actions_per_block
+    observed = encoder.encode(pixels).to(pipe.device)
+    block = pipe.geometry.actions_per_block // pipe.geometry.actions_per_latent
+    expected = block if revision else 1
+    if observed.shape[1] != expected:
+        raise ValueError(f"Expected {expected} observed latent frames, got {observed.shape[1]}")
+    if pipe.kv_cache and revision == 0:
+        if caches:
+            raise ValueError("Reset caches before starting a new episode")
+        caches.update(
+            create_observation_caches(
+                pipe,
+                observed,
+                text_ids=sample["text_token_ids"],
+                conditioning_fps=sample["conditioning_fps"],
+                conditioning_fps_action=sample["conditioning_fps_action"],
+            )
+        )
+    elif pipe.kv_cache:
+        if not caches:
+            raise ValueError("Initialize observation caches before advancing")
+        for cache in caches.values():
+            cache.update(observed, revision=revision)
+    video = observed.new_zeros((observed.shape[0], 1 + block, *observed.shape[2:]))
+    if revision == 0:
+        video[:, :1] = observed
+    encoded = {key: value for key, value in sample.items() if key != "video"}
+    encoded.update(video_latents=video, cache_revision=revision)
+    for key in ("action", "states", "action_mask", "state_mask"):
+        encoded[key] = encoded[key].to(pipe.device)
+    return encoded, observed
+
+
+def expand_observation_sample(sample, observed_history):
+    """Full-pack oracle with the same streaming latents and absolute positions.
+
+    Keep the complete encoded prefix: truncating it would change deep clean-row
+    representations. Attention still enforces the configured history budget.
+    Historical action/state rows are inert for the current block's prediction.
+    """
+    size = sample["block_size"]
+    block = (observed_history.shape[1] - 1) // size
+    actions = len(sample["action"])
+    video = torch.cat((observed_history, sample["video_latents"][:, 1:]), dim=1)
     past = block * actions
-    future = observed_history.new_zeros((observed_history.shape[0], size, *observed_history.shape[2:]))
-    sample.update(
-        video_latents=torch.cat((observed_history, future), dim=1),
+    current_conditions = [block * size + f for f in sample["condition_frame_indexes_vision"] if f > 0]
+    expanded = dict(
+        sample,
+        video_latents=video,
         action=torch.cat((sample["action"].new_zeros(past, sample["action"].shape[1]), sample["action"])),
         states=sample["states"].expand(block + 1, -1).clone(),
-        action_frame_ids=[1 + i // pipe.geometry.actions_per_latent for i in range(past + actions)],
+        action_frame_ids=[1 + i // (actions // size) for i in range(past + actions)],
         state_latent_indexes=[i * size for i in range(block + 1)],
-        condition_frame_indexes_vision=list(range(observed_history.shape[1])),
+        condition_frame_indexes_vision=list(range(observed_history.shape[1])) + current_conditions,
+        condition_frame_indexes_action=[past + i for i in sample["condition_frame_indexes_action"]],
         action_valid_steps=torch.cat((sample["action_valid_steps"].new_ones(past), sample["action_valid_steps"])),
-        num_valid_video_latents=1 + (block + 1) * size,
-        token_length=sum(
-            pipe.geometry.token_layout(past + actions, *sample["image_size"], len(sample["text_token_ids"])).values()
-        ),
+        num_valid_video_latents=block * size + sample["num_valid_video_latents"],
     )
-    for key in ("video_latents", "action", "states", "action_mask", "state_mask"):
-        sample[key] = sample[key].to(pipe.device)
-    return sample, block
+    # Recover patch count from the compact layout, independently of model width.
+    patches = (sample["token_length"] - len(sample["text_token_ids"]) - actions - 1) // (2 * (1 + size))
+    expanded["token_length"] = (
+        len(sample["text_token_ids"]) + 2 * video.shape[1] * patches + past + actions + block + 1
+    )
+    return expanded, block
 
 
-def rollout(pipe, initial):
+class ObservationSequence:
+    """One streaming RGB/latent sequence; KV reuse is an independent option."""
+
+    def __init__(self, pipe, *, retain_latents=False):
+        self.pipe = pipe
+        self.encoder = pipe.vae.stream_encoder()
+        self.caches = {}
+        self.latents = []
+        self.retain_latents = retain_latents or not pipe.kv_cache
+        self.revision = 0
+
+    def prepare(self, sample, pixels, revision):
+        if revision != self.revision:
+            raise ValueError("Observation sequence revisions must advance by one")
+        encoded, observed = encode_observation_block(
+            self.pipe, sample, pixels, encoder=self.encoder, caches=self.caches, revision=revision
+        )
+        if self.retain_latents:
+            self.latents.append(observed.cpu())
+        self.revision += 1
+        if self.pipe.kv_cache:
+            return encoded, 0
+        return expand_observation_sample(encoded, torch.cat(self.latents, dim=1).to(self.pipe.device))
+
+
+def sample_window_block(pipe, sample, block, *, revision, rollout_task=None):
+    """Run the same encoded window with or without KV; never retain window KV.
+
+    A moving window changes its VAE context and local positions. Rebuild its
+    clean prefix explicitly instead of borrowing an incompatible episode cache.
+    """
+
+    def sample_one(encoded, index, caches):
+        if rollout_task is not None:
+            return sample_rollout_block(pipe, encoded, index, revision=revision, task=rollout_task, kv_cache=caches)
+        return sample_block(pipe.model, encoded, index, seed_block=revision, kv_cache=caches, **pipe.sampling_options)
+
+    if not pipe.kv_cache:
+        return sample_one(sample, block, None)
+    size = sample["block_size"]
+    video = sample["video_latents"]
+    observed = video[:, :1]
+    caches = create_observation_caches(
+        pipe,
+        observed,
+        text_ids=sample["text_token_ids"],
+        conditioning_fps=sample["conditioning_fps"],
+        conditioning_fps_action=sample["conditioning_fps_action"],
+    )
+    for index in range(1, block + 1):
+        observed = video[:, 1 + (index - 1) * size : 1 + index * size]
+        for cache in caches.values():
+            cache.update(observed, revision=index)
+    compact = compact_prediction_sample(
+        sample,
+        observed,
+        block,
+        actions_per_block=pipe.geometry.actions_per_block,
+        patch_size=pipe.model.config.patch_size,
+    )
+    result = sample_one(compact, 0, caches)
+    full_video, full_action = video.float().clone(), sample["action"].float().clone()
+    full_video[:, 1 + block * size : 1 + (block + 1) * size] = result["video_latents"][:, 1:]
+    start = block * pipe.geometry.actions_per_block
+    full_action[start : start + pipe.geometry.actions_per_block] = result["action"]
+    return dict(result, video_latents=full_video, action=full_action.masked_fill(~sample["action_mask"], 0))
+
+
+def sample_rollout_block(pipe, sample, block, *, revision, task="policy", kv_cache=None):
+    """Shared online/offline Policy transition; prediction video is never committed as measured KV."""
+    validate_rollout_task(task)
+    prior = dict(sample, mode="policy")
+    return sample_block(pipe.model, prior, block, seed_block=revision, kv_cache=kv_cache, **pipe.sampling_options)
+
+
+@torch.no_grad()
+def rollout(pipe, initial, *, task="policy"):
     """Model-only open-loop rollout: generated pixels and absolute action feedback."""
+    validate_rollout_task(task)
     size = pipe.geometry.actions_per_block
     new_frames = size // pipe.geometry.video_stride
     latent_block = size // pipe.geometry.actions_per_latent
@@ -518,24 +852,36 @@ def rollout(pipe, initial):
     state = initial.state.cpu().clone()
     history = initial.image.cpu().clone()
     videos, actions, records = [history.clone()], [], []
+    streaming = pipe.observation_mode == "streaming"
+    sequence = ObservationSequence(pipe, retain_latents=True) if streaming else None
+    arrived_pixels = history
     for index, start in enumerate(range(0, initial.horizon, size)):
         begin = time.monotonic()
         valid = min(size, initial.horizon - start)
         sample, context = rollout_sample(
             initial,
             state,
-            history,
+            arrived_pixels[:, :1] if streaming else history,
             source=pipe.source,
             processor=pipe.processor,
             geometry=pipe.geometry,
             tokenize=pipe.tokenize,
             history_blocks=pipe.history,
             valid=valid,
+            task=task,
         )
-        encoded = pipe.vae.encode_pack([sample])[0]
+        if streaming:
+            encoded, context = sequence.prepare(sample, arrived_pixels, index)
+        else:
+            encoded = pipe.vae.encode_pack([sample])[0]
         for key in ("video_latents", "action", "states", "action_mask", "state_mask"):
             encoded[key] = encoded[key].to(pipe.device)
-        generated = sample_block(pipe.model, encoded, context, seed_block=index, **pipe.sampling_options)
+        if streaming:
+            generated = sample_rollout_block(
+                pipe, encoded, context, revision=index, task=task, kv_cache=sequence.caches if pipe.kv_cache else None
+            )
+        else:
+            generated = sample_window_block(pipe, encoded, context, revision=index, rollout_task=task)
         normalized = generated["action"][-size:].cpu()
         absolute = pipe.processor.decode(normalized, state.expand(size, -1), initial.action_mask)
         if not torch.isfinite(absolute).all():
@@ -544,10 +890,18 @@ def rollout(pipe, initial):
         actions.append(absolute[:valid])
         # Feedback always selects the final valid action, never a padded tail.
         state = absolute[valid - 1].clone()
-        pixels = pipe.vae.decode(generated["video_latents"])
-        if pixels.shape != (3, history.shape[1] + new_frames, *history.shape[-2:]):
+        decode_latents = (
+            torch.cat((*sequence.latents, generated["video_latents"][:, -latent_block:].cpu()), dim=1)
+            if streaming
+            else generated["video_latents"]
+        )
+        pixels = pipe.vae.decode(decode_latents)
+        expected_frames = 1 + (index + 1) * new_frames if streaming else history.shape[1] + new_frames
+        if pixels.shape != (3, expected_frames, *history.shape[-2:]):
             raise ValueError("Decoded pixels do not match the native input geometry")
         added = pixels[:, -new_frames:]
+        input_pixel_frames = arrived_pixels.shape[1] if streaming else sample["video"].shape[1]
+        arrived_pixels = added
         videos.append(added[:, : valid // pipe.geometry.video_stride])
         history = torch.cat((history, added), dim=1)
         history = history[:, -history_pixel_limit:].contiguous()
@@ -558,10 +912,10 @@ def rollout(pipe, initial):
                 seeds=generated["seeds"],
                 anchor=anchor.tolist(),
                 feedback_state=state.tolist(),
-                history_blocks=min(1 + context * latent_block, pipe.history),
-                context_blocks=context,
+                history_blocks=min(1 + (index if streaming else context) * latent_block, pipe.history),
+                context_blocks=min(index, context_limit) if streaming else context,
                 history_pixel_frames=history.shape[1],
-                input_pixel_frames=sample["video"].shape[1],
+                input_pixel_frames=input_pixel_frames,
                 latent_shape=list(encoded["video_latents"].shape),
                 padded_action_steps=size - valid,
                 temporal_padding_frames=new_frames - valid // pipe.geometry.video_stride,
@@ -680,3 +1034,10 @@ def save_result(result, output, *, config, checkpoint, identity, loading_report=
     )
     (output / "run.json").write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
     return output
+
+
+# Compatibility aliases.
+create_policy_caches = create_observation_caches
+compact_policy_sample = compact_prediction_sample
+
+encode_cached_observation = encode_observation_block

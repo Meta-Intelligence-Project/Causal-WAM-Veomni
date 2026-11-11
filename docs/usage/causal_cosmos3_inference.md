@@ -1,7 +1,7 @@
 # Causal Cosmos3 independent inference
 
 The [CLI](../../tasks/infer/infer_causal_cosmos3.py) runs a complete trained model
-on one NPU, reusing the native network, action transforms, tokenizer, packing
+on one device, reusing the native network, action transforms, tokenizer, packing
 and Wan VAE. It creates no Trainer, optimizer, training FSDP wrapper or validation
 callback. Existing training and validation loss are unchanged.
 
@@ -23,45 +23,68 @@ callback. Existing training and validation loss are unchanged.
 
 [`CausalCosmos3Pipeline`](../../veomni/models/diffusers/causal_cosmos3/inference.py)
 exposes `teacher_forcing(dataset, episode, start, horizon, task=...)` and
-`rollout(dataset=... | input_npz=..., horizon=..., ...)`. It requires the final
+`rollout(dataset=... | input_npz=..., horizon=..., task=...)`. It requires the final
 trained config, including the shared 55D action/state interfaces. Missing trained
 parameters fail. Base-model initialization skip rules are disabled.
 The pipeline, block sampling, generation loops and result export share the
 single `inference.py` entrypoint, following MiniMax H3's organization. The UniPC
 scheduler lives in `cosmos3_core/unipc.py`.
 
-VeOmni training DCP checkpoints load directly, without an HF export. Pass a
-specific `--checkpoint RUN/checkpoints/global_step_N`. The loader reads
-`global_step_N/model/ckpt` and `RUN/model_assets/config.json` using the fixed
-training directory layout. It reads only model weights, validates all parameter
-names and shapes, and restores them in one process at the requested dtype/device.
-No optimizer state or training process group is needed. This reuses
-`dcp_to_torch_state_dict` to read the full weights into CPU memory, then applies
-`load_state_dict(strict=True)` to the inference model. Allow host memory for
-the full state dict and temporary copies, and device memory for the full model.
-
-Local HF safetensors checkpoint directories are also supported, including
-single-file and sharded weights. The loader identifies DCP by
-`model/ckpt/.metadata`, and HF by `model.safetensors` or
-`model.safetensors.index.json` in the supplied directory. Missing or ambiguous
-format markers raise an error. HF uses the existing weight loader and defaults
-to `config.json` inside the supplied directory. A failed DCP load does not fall
-back to HF. Both paths require complete trained weights, including action/state
-parameters, with matching names and shapes.
-
-For either format, `--model-config` (or `model_config` in the inference YAML)
-overrides the model config path. HF weights can therefore reuse the trained
-run's config without copying it into the HF directory:
+The loader reads the trained model configuration from `config.json` inside
+the checkpoint directory for both DCP and native/HF weights. There is no
+`model_config` setting in the inference YAML; existing non-null values are
+rejected. Users must place the matching trained config beside the weights.
+For VeOmni DCP, pass the `model/ckpt/` directory itself and copy the configuration
+from that training run before inference:
 
 ```bash
-bash scripts/causal_cosmos3/inference_scripts/serve_action.sh \
+cp outputs/robotwin_adjust_bottle_policy_8npu/model_assets/config.json \
+  outputs/robotwin_adjust_bottle_policy_8npu/checkpoints/global_step_2300/model/ckpt/config.json
+```
+
+The DCP directory must contain:
+
+```text
+model/ckpt/
+├── config.json
+├── .metadata
+└── *.distcp
+```
+
+```bash
+python tasks/infer/infer_causal_cosmos3.py \
+  --config /path/to/matching_robotwin_inference.yaml \
+  --checkpoint outputs/robotwin_adjust_bottle_policy_8npu/checkpoints/global_step_2300/model/ckpt \
+  --mode teacher_forcing --task policy \
+  --dataset /path/to/lerobot_v3 --episode 5 --start 0 --max-actions 160 \
+  --output outputs/teacher_step2300_episode5
+```
+
+The loader detects DCP by its `.metadata` file. A missing `config.json` fails
+with the expected path and an instruction to copy the matching training config.
+Only model weights are read, without optimizer, scheduler, trainer state or a
+distributed process group. Parameter names and shapes must match the complete
+native model. The step root and optimizer directory are not inference inputs.
+When `.metadata` is absent, the existing safetensors / `.bin` loader is used,
+including sharded HF weights. No format argument is needed. The existing
+[HF export](checkpoint_conversion.md) remains available.
+
+For legacy Cosmos-framework DCP, run the standalone
+[conversion tool](../../scripts/causal_cosmos3/convert_inference_checkpoint.py)
+before starting inference:
+
+```bash
+bash scripts/causal_cosmos3/server_scripts/server.sh \
   --checkpoint /path/to/hf_weights \
-  --model-config /path/to/RUN/model_assets/config.json \
   --config /path/to/matched_server.yaml
 ```
 
 The config must match the exported weights. There is no search across alternative
 config locations and no automatic lookup of the training run from an HF path.
+
+The converter emits shards such as `model-00001.safetensors` and a
+`model.safetensors.index.json`. VeOmni's training index loader accepts these
+names as well as `model-00001-of-00027.safetensors`; no shard renaming is needed.
 
 Set `vae` to the matching Diffusers VAE directory containing `config.json` and
 its model weights, using the existing `AutoencoderKLWan.from_pretrained` loader.
@@ -79,12 +102,11 @@ three-camera request protocol is unchanged.
 
 ## Run inference
 
-For policy rollout, the [shell launcher](../../scripts/causal_cosmos3/inference_scripts/infer_action.sh)
-defaults to 128 action steps (four 32-step blocks in the current frame-wise
-recipe). Run it in an activated `torch_npu`/CANN environment:
+For policy rollout, the [shell launcher](../../scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh)
+runs in an activated `torch_npu`/CANN environment:
 
 ```bash
-bash scripts/causal_cosmos3/inference_scripts/infer_action.sh \
+bash scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh \
   --config /path/to/matched_inference.yaml \
   --checkpoint outputs/1130-causal-wam-c2r-500h-from-scratch/checkpoints/global_step_17184 \
   --dataset /path/to/lerobot_v3 --episode 2 --start 0 \
@@ -100,6 +122,57 @@ The launcher forwards CLI arguments after its defaults, so explicit flags take
 precedence. It also accepts `PYTHON_BIN`, `INFERENCE_CONFIG`, `MAX_ACTIONS` and
 `OUTPUT_DIR` environment variables. Relative paths resolve from the caller's
 working directory.
+
+The [Policy launcher](../../scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh)
+follows the training wrappers: run it in an activated torch_npu/CANN environment
+from any working directory. It selects physical NPU 0 by default and invokes
+the single-process CLI directly, without `torchrun`. Its
+[configuration](../../configs/infer/causal_cosmos3_edge_action_policy.yaml) matches
+the RoboTwin adjust_bottle run: measured state/action columns, training VAE and
+statistics, resolution 256 and concatenated cameras.
+
+```bash
+bash scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh
+
+ASCEND_RT_VISIBLE_DEVICES=0 EPISODE=8 OUTPUT_DIR=outputs/policy_step2300_ep8 \
+  bash scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh --seed 123
+```
+
+Defaults are `teacher_forcing`, `policy`, the step 2300 `model/ckpt` directory
+under `outputs/robotwin_adjust_bottle_policy_8npu`, episode 5, start 0, 160 action
+steps and output `outputs/causal_cosmos3_action_policy_infer`. Set `PYTHON_BIN`,
+`INFER_CONFIG`, `CHECKPOINT_PATH`, `DATASET_ROOT`, `OUTPUT_DIR`, `EPISODE`, `START`,
+`MAX_ACTIONS`, `NUM_STEPS`, `HISTORY`, `GUIDANCE` or `SEED` to override these
+settings; trailing CLI arguments take precedence. For a different training run,
+place its trained `config.json` inside the selected checkpoint directory
+and align the data resources. Both DCP and native/HF weight directories are
+accepted through `CHECKPOINT_PATH`. Use a new output directory for another run.
+
+The launcher enables the sample-local measured history cache by default.
+Use `--no-kv-cache` to run the uncached baseline:
+
+```bash
+OUTPUT_DIR=outputs/policy_uncached \
+  bash scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh --no-kv-cache
+OUTPUT_DIR=outputs/policy_cached \
+  bash scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh --kv-cache
+```
+
+Offline caching supports Policy in both teacher forcing and rollout, on a
+single process in eval/no-grad mode. `sampling.kv_cache` defaults to `true`.
+FD and `--task all` require `--no-kv-cache` or
+`sampling.kv_cache: false`; they do not silently fall back to uncached inference.
+Observation processing is selected separately with `sampling.observation_mode`
+(or `--observation-mode`): `streaming` incrementally encodes observations;
+`window` encodes a full or bounded RGB window. Both support KV on/off. The default
+is streaming even with `--no-kv-cache`; use `--observation-mode window` to select
+the former uncached input strategy. Pipeline target-block noise and active-vector
+scheduler updates align random draws across KV settings. Keep observation mode
+fixed for a numerical or timing comparison. Different matrix shapes still need
+FP32/BF16 tolerance checks; bitwise equality is not promised.
+
+See the [cache contract](../design/causal_cosmos3_kv_cache.md) for ownership,
+positions, failure handling and numerical validation.
 
 Edit [the configuration](../../configs/infer/causal_cosmos3.yaml) for the
 tokenizer, VAE, measured statistics, cameras and device. Its resource paths
@@ -134,7 +207,7 @@ python tasks/infer/infer_causal_cosmos3.py \
 `--no-normalize-cfg` and `--fixed-step-sigmas SIGMA ...` override configuration.
 The CLI always initializes NPU
 and selects the configured `device`, such as `npu:0`. Defaults are BF16, 20 UniPC
-steps, guidance 1 and 32 history blocks. Training evaluation cadence is separate.
+steps, guidance 1 and 32 historical video latent frames. Training evaluation cadence is separate.
 
 `ops_implementation` must match the training recipe. The NPU example uses
 `torch_npu` RoPE and RMSNorm, as in `configs/dit/causal_cosmos3_edge_action.yaml`.
@@ -143,7 +216,7 @@ The low-level `load_trained_model` API accepts the same mapping; without it,
 that API retains eager operations for standalone CPU checks.
 
 Sampling extensions use the same block sampler for all three teacher-forcing
-tasks and policy rollout:
+tasks and Policy rollout:
 
 | `sampling` option | Behavior |
 | --- | --- |
@@ -209,8 +282,10 @@ above 1 requires checking that the checkpoint learned unconditional text inputs.
 Video/action seeds are independent per block. `sample_block(initial_noise=...)`
 accepts actual noise tensors for algorithm comparisons across implementations.
 
-History is cropped at complete block boundaries, retaining an independent first
-frame. Partial final blocks use full geometry and export only valid outputs.
+Window-mode rollout crops RGB history at complete block boundaries and treats
+the new window start as its independent first frame. Streaming uses continuous
+positions; its uncached reference retains the complete latent prefix.
+Partial final blocks use full geometry and export only valid outputs.
 Feedback selects the final valid action before padding. Video is sampled every
 `video_stride` actions: 366 actions with stride 4 produce 92 frames, ending at
 observation 364, and retain all 366 action outputs. Autonomous generation does
@@ -229,7 +304,7 @@ transport dependencies in the inference environment, then launch one process:
 
 ```bash
 uv pip install -r tasks/client_server/requirements.txt
-bash scripts/causal_cosmos3/inference_scripts/serve_action.sh \
+bash scripts/causal_cosmos3/server_scripts/server.sh \
   --config configs/server/causal_cosmos3_server.yaml \
   --checkpoint /path/to/run/checkpoints/global_step_17184 \
   --host 0.0.0.0 --port 8000
@@ -399,10 +474,57 @@ compares training and inference BF16 predictions with their configured operation
 Full-checkpoint hardware acceptance records are kept in
 `dev-docs/causal_cosmos3_train_infer_audit_20261028/` in the surrounding workspace.
 Server lifecycle, boundary handling and native tiny-model sampling are covered
-by [server tests](../../tests/models/diffusers/test_causal_cosmos3_server.py).
+by [server tests](../../tests/models/diffusers/test_causal_cosmos3_robotwin.py).
 The real WebSocket case requires `tasks/client_server/requirements.txt`;
 session tests run independently of those optional transport packages.
 Streaming VAE tests cover cache ownership/reset; they do not establish
 full-checkpoint numerical equivalence with training's VAE chunk schedule.
 KV caching, graph compilation, EMA, multi-device inference and robot/environment
 control are outside this implementation.
+
+Graph compilation, EMA, multi-device inference and environment control are
+outside this CLI. Environment control uses the separate client/server entry.
+Forward dynamics and inverse dynamics teacher forcing currently require `--no-kv-cache`.
+
+
+## Shared online/offline Policy sampling
+
+`sample_rollout_block` is shared by offline Policy rollout and live serving. Offline
+rollout feeds back decoded predicted pixels and the last valid action as state;
+live serving feeds back real client observations and measured state. These are
+not equivalent evaluations. Offline rollout preserves valid output counts for a partial tail; live feedback requires full blocks.
+
+For streaming model-only rollout, decoded RGB is re-encoded incrementally, with
+absolute episode positions and bounded Transformer KV. Decode retains the latent
+prefix and decodes the whole generated sequence, so decode cost and CPU latent
+storage still grow with horizon. This is not a constant-cost end-to-end rollout.
+With `observation_mode=streaming`, the no-KV reference retains the same latent
+prefix and absolute positions and recomputes full-pack outputs. With
+`observation_mode=window`, both KV settings encode the same bounded RGB window;
+KV is rebuilt within each window. Target-block noise is aligned in both cases.
+Do not compare different observation modes as if they differed only in KV.
+
+
+## Observation strategy versus KV switch
+
+```yaml
+sampling:
+  observation_mode: streaming
+  kv_cache: false
+```
+
+This retains streaming VAE preprocessing and disables Transformer KV reuse only.
+It is a more expensive reference path: the complete encoded prefix is retained
+for full-pack recomputation. To use bounded-window input instead, set
+`observation_mode: window`; KV on/off is supported there too, but window caches
+are rebuilt rather than reused across moving windows. CLI overrides:
+
+```bash
+# Same streaming observations, cached versus reference
+python tasks/infer/infer_causal_cosmos3.py ... --observation-mode streaming --kv-cache
+python tasks/infer/infer_causal_cosmos3.py ... --observation-mode streaming --no-kv-cache
+```
+
+`blockwise_noise` is an internal sampler option enabled by the pipeline; initial
+noise and fixed-step fresh noise are aligned to target rows instead of context
+padding. Consequently older revision outputs under the same seed may change.
