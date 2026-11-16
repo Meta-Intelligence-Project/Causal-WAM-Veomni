@@ -355,6 +355,9 @@ splitting, variable-pack gradient accumulation and an optimizer update for both
 stages. The Video recipe still requires a real checkpoint/data and multi-device
 training smoke test on the target hardware.
 
+The single-node action wrapper saves console output to `$OUTPUT_DIR/log.txt`.
+The root `train.sh` uses `LOG_FILE` when set, otherwise `log.txt` in its working directory.
+
 Both video and action wrappers use W&B offline mode. With
 `train.wandb.enable=true`, run data is saved under
 `$OUTPUT_DIR/wandb/offline-run-*` by default. The wrappers create the W&B base
@@ -952,6 +955,15 @@ configuration and a `validation_id`. The ID describes configuration, seed versio
 and episode split identity; it does not fingerprint all dataset files. If WandB
 is enabled and a run is already initialized, the callback logs `eval/*` with
 `eval/global_step` without changing the existing training history step.
+
+Global rank 0 logs the validation start with the modes, windows per mode and
+round counts. After the first round, at mode boundaries, and at the first round
+completion at least 30 seconds after the previous progress log, it reports the
+current mode, completed/total rounds, elapsed time and estimated remaining time.
+Round counts are per rank and include padding and synchronized skips; they are
+not the supervised-window counts used in the metrics. Progress updates require
+a round to finish, so a blocked read or collective does not emit a heartbeat.
+The final metrics log also includes the total evaluation duration.
 
 Validation restores Python, NumPy, Torch CPU/device RNG, the condition model's
 own generators and each existing submodule's training flag in a `finally` block.
