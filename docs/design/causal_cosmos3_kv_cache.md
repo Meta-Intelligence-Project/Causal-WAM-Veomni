@@ -44,6 +44,34 @@ embeddings and the model's operator selection are unchanged. The direct
 `ObservationKVCache.predict` API retains its uncached single-step behavior for
 callers that provide a different state on each call.
 
+### Optional residual reuse
+
+The [server config](../../configs/server/causal_cosmos3_server.yaml) and
+[Edge action policy config](../../configs/infer/causal_cosmos3_edge_action_policy.yaml)
+default to `sampling.steps: 10` and `sampling.residual_reuse_full_steps: [0, 3, 6, 9]`.
+These zero-based indices select four full decoder passes and six residual reuse
+steps, reproducing the explicit refresh schedule from `improve_infer`.
+Setting the option to `null` or omitting it uses full decoder evaluation at every
+solver step. With `steps: 20`, setting it to `8` evaluates eight full decoder passes;
+with `steps: 10`, integer `4` instead means `[0, 3, 6, 9]`.
+Set the option to `null` before using `--no-kv-cache`, CFG or distilled fixed-step
+sampling. When overriding `--steps`, adjust the refresh schedule to fit that count.
+Lists must start at zero, be strictly increasing and stay within the solver steps.
+Selecting every step, by count or explicit list, runs the ordinary full decoder
+path without storing residual tensors; the same compatibility checks still apply.
+
+Refresh steps store the FP32 difference between decoder input and output before
+the final GEN norm. Reuse steps add this residual to the newly embedded noisy
+targets, then evaluate the normal output heads. All UniPC updates still run;
+this changes the predicted velocity and is an approximation, not a reduction
+of the solver step count. It requires KV enabled, guidance 1 and standard UniPC;
+CFG, distilled fixed-step schedules and full-pack execution reject it explicitly.
+
+Residuals belong to one Policy pass; no residual crosses requests, revisions or
+resets. Compare actions and task success on your own deployment when evaluating
+this approximation. Measured replay can quantify prediction drift and latency,
+but cannot establish closed-loop success in a simulator or on hardware.
+
 Previously, `kv_cache=false` also selected bounded-window RGB reconstruction.
 To request that observation strategy explicitly, use
 `--observation-mode window --no-kv-cache`. Default no-KV inference now uses the
@@ -78,19 +106,19 @@ requires eval/no-grad, shared action projections and single-process execution.
 These helpers are framework-provided implementation details, not extension
 methods that other models must implement.
 
-- [`create_observation_caches`](../../veomni/models/diffusers/causal_cosmos3/inference.py#L236) creates CFG branches from one initial latent, text
+- [`create_observation_caches`](../../veomni/models/diffusers/causal_cosmos3/inference.py#L242) creates CFG branches from one initial latent, text
   and geometry. `ObservationKVCache.check_inference` enforces the execution
   contract; `attend` is the shared backend primitive used by observation caches.
   The cache never reaches through private attention methods.
 - [`encode_observation_block`](../../veomni/models/diffusers/causal_cosmos3/inference.py#L692) encodes newly arrived pixels, optionally advances
   historical KV, and constructs a compact target sample. `ObservationSequence`
   calls it for both KV settings. It rejects out-of-order revisions.
-- [`expand_observation_sample`](../../veomni/models/diffusers/causal_cosmos3/inference.py#L730) reconstructs the full-pack reference using the
+- [`expand_observation_sample`](../../veomni/models/diffusers/causal_cosmos3/inference.py#L740) reconstructs the full-pack reference using the
   exact streaming latent prefix and absolute positions. Earlier action/state
   rows are causally invisible to the current prediction; clean-history rows do
   not depend on them. Keeping only a cropped latent prefix would change deeper
   clean representations, so the no-KV streaming oracle retains the full prefix.
-- [`sample_window_block`](../../veomni/models/diffusers/causal_cosmos3/inference.py#L788) samples a prepared window. With KV enabled it initializes
+- [`sample_window_block`](../../veomni/models/diffusers/causal_cosmos3/inference.py#L798) samples a prepared window. With KV enabled it initializes
   the window prefix, predicts a compact current block, and restores the result
   to the full-window layout for the caller. With KV disabled it calls the same
   sampler using full-pack forward.

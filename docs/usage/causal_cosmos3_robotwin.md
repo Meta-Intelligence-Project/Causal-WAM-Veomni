@@ -65,6 +65,9 @@ client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命�
    `--fps`、`--steps`、`--history`、`--seed` 覆盖；`--history` 与 VeOmni 原生
    推理一致，单位是 latent 帧。默认 32 actions/block、10 步采样、guidance=1，
    每轮执行完整 32 步。`sampling.kv_cache: true` 默认开启跨请求缓存，也可显式传 `--kv-cache`。无需分布式初始化。
+   默认开启 [residual reuse](../design/causal_cosmos3_kv_cache.md#optional-residual-reuse)，
+   在从 0 开始计数的 `[0, 3, 6, 9]` 步完整计算 decoder，其余 6 步复用 residual。
+   使用 `--no-kv-cache` 前需将 `sampling.residual_reuse_full_steps` 设为 `null`。
 
    本机已配置的 adjust_bottle checkpoint 可直接启动：
 
