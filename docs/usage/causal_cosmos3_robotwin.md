@@ -68,7 +68,7 @@ client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命�
    推理一致，单位是 latent 帧。默认 32 actions/block、10 步采样、guidance=1，
    每轮执行完整 32 步。`sampling.kv_cache: true` 默认开启跨请求缓存，也可显式传 `--kv-cache`。无需分布式初始化。
    默认开启 [residual reuse](../design/causal_cosmos3_kv_cache.md#optional-residual-reuse)，
-   在从 0 开始计数的 `[0, 1, 6, 8]` 步完整计算 decoder，其余 6 步复用 residual。
+   在从 0 开始计数的 `[0, 3, 6, 9]` 步完整计算 decoder，其余 6 步复用 residual。
    RoboTwin NPU 配置默认开启 [NPU 图回放](../design/causal_cosmos3_kv_cache.md#optional-npu-graph-replay)，
    可使用 `--no-npu-graph` 关闭。关闭 KV 时可同时传入
    `--no-kv-cache --no-npu-graph --residual-reuse-full-steps null`。
@@ -188,8 +188,9 @@ server 的独立 I/O 线程每 20 秒发送 ping，20 秒未收到 pong 时关�
 
 1. `reset` 请求包含 `prompt`、`control_mode` 和可选的 `record_video`。
 2. 第一轮请求包含三路原始 RGB `obs`、原生 `state`、`observation_step=0`。
-3. 客户端执行完整 block，逐动作采集图像。下一请求包含新的反馈图像、最后状态、
-   `executed_steps=32`、`observation_step=32`，依此类推。
+3. 客户端执行完整 block，逐动作采集图像。streaming 模式在执行期间分组上传图像；
+   下一推理请求只发送最后状态、`executed_steps=32`、`observation_step=32`，不重复上传图像。
+   window 模式则在下一推理请求中一并发送完整动作块的反馈图像。
 4. 客户端默认根据服务端 `video_stride` 在传输前抽取第 4、8、…、32 帧，
    附带 `observation_stride=4`。
    服务端逐相机按训练的 resolution bucket、画布矩形和
@@ -336,3 +337,59 @@ IDM 条件缓存不进入下一轮真实历史，也不跨 reset 保留。两条
 流式 VAE 保存的是卷积中间状态，与 Transformer KV 是两种独立缓存。
 客户端发送执行后的实际图像；服务端预测视频不会代替下一次真实观测。
 历史以实际观测重新编码、更新，不是预测图像与实际图像相加。reset 清理两类状态。
+
+
+## Piper 真机客户端
+
+Piper 入口为 `python -m tasks.client_server.client.piper`，沿用旧 Cosmos
+客户端的 LingBot/pyAgxArm 硬件驱动、ROS 三相机、轨迹平滑和夹爪控制。
+通信层使用本仓库 `InferenceClient`，每轮执行完整动作块，并发送实际观测步号
+及真实相机反馈；不依赖旧 Cosmos Python 包。模型服务仍按上文启动。
+
+本机已安装的 Piper 环境可直接使用以下命令。`--check` 只检查依赖和配置，
+不连接服务、CAN 或相机；移除该参数会使能并驱动 `can_left` / `can_right` 双臂。
+
+```bash
+bash scripts/causal_cosmos3/client_scripts/piper.sh --check
+bash scripts/causal_cosmos3/client_scripts/piper.sh \
+  --host 127.0.0.1 --port 8000 --max-chunks 1 \
+  --prompt "use the left arm to pick up one box"
+```
+
+默认配置为 `configs/client/causal_cosmos3_piper.json`，MOVE_J 速度为 6%，
+模型频率 30 Hz，使用 spline 轨迹平滑。默认执行 32 个完整动作块；`H=32` 时共 1024 个模型步。
+`--max-chunks 1` 只执行一个完整块，`--max-chunks 0` 持续执行。
+`--config-file` 可加载旧网页保存的配置（其中的 `client` 和 `prompt`）。
+客户端参数覆盖默认值，模型采样参数由服务端 YAML/CLI 管理。
+`--lingbot-client-dir` 指向含 `real_robot_inference_merged.py` 的硬件驱动目录；
+`PIPER_PYTHON` 可覆盖启动脚本使用的 Python。依赖包括本仓库传输依赖、
+OpenCV、SciPy、ROS rospy 及已有的 Piper/pyAgxArm 驱动。
+
+Piper 根据服务端 `observation_mode` 自动选择反馈方式，无需新增客户端参数。
+`streaming` 下，按 `observation_chunk_steps`（当前 16 个模型步）分组，
+在动作执行期间通过单个后台线程依次发送 `observe_only` 请求，让服务端提前
+完成真实观测的 VAE 编码。32 步动作块分别在第 16、32 步提交；轨迹平滑后的
+控制指令数不影响模型步计数，重复映射的采样也保留原有语义。
+动作循环不等待上传；块末等待剩余请求完成后，下一轮只发送最新真实状态、
+`executed_steps` 和累计 `observation_step`，不重复发送 RGB。
+首轮仍发送初始画面；`window` 或未声明 streaming 的旧服务保持整块反馈。
+真实观测的 Transformer KV 更新仍在下一轮推理中完成。
+
+后台请求失败会阻止后续排队上传，并在控制循环检查点终止后续动作。
+连接重试、metadata 接收、reset、推理和块末上传等待均响应停止请求。
+启动期间在连接返回后及各次使能、模式设置和 CPV 初始化目标发送前检查停止；
+取消后只清理已创建的资源，并恢复已经开始配置 CPV 的机械臂。
+停止或异常退出先关闭连接以解除阻塞的 RPC，再取消排队请求并回收线程；
+正常结束和 reset 仍先排空请求，避免多个请求同时读写一个 WebSocket。
+预测视频仅在正常结束时导出，导出等待也响应停止文件和信号；若执行因停止或异常退出，不再发起导出请求。
+`report.json` 中 `observation_upload_mode=async_groups` 表示已启用此路径。
+
+Ctrl+C 或网页停止会结束客户端，不再发送后续动作；已下发的目标可能继续到位，
+不会触发电子急停。首次运行用一个块验证实际输出，当前配置支持控制双臂。
+
+### 外部网页接入
+
+本仓库提供 Piper 命令行和 WebSocket 服务，网页部署与服务管理由外部系统负责。
+网页可通过 `--config-file` 传入客户端参数，通过 `--output` 指定运行目录并读取
+`report.json`，通过 `--stop-file` 指定的 JSON 文件写入 `{"emergency_stop": true}` 请求停止。
+仓库不包含 Cobot 网页安装器。

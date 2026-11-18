@@ -21,7 +21,7 @@ back to `policy` if neither is supplied.
 | Sampling budget and seed | `--steps`, `--history`, `--seed` |
 | Observation strategy | `--observation-mode streaming\|window` |
 | KV and NPU graph | `--kv-cache` / `--no-kv-cache`, `--npu-graph` / `--no-npu-graph` |
-| Residual reuse | `--residual-reuse-full-steps 4`, `--residual-reuse-full-steps '[0, 1, 6, 8]'`, or `--residual-reuse-full-steps null` |
+| Residual reuse | `--residual-reuse-full-steps 4`, `--residual-reuse-full-steps '[0, 3, 6, 9]'`, or `--residual-reuse-full-steps null` |
 | UniPC and CFG | `--shift`, `--guidance`, `--guidance-interval LO HI`, `--normalize-cfg` / `--no-normalize-cfg`, `--negative-prompt` |
 | Distilled sampler | `--fixed-step-sigmas SIGMA [SIGMA ...]` sets `sampling.fixed_step_sampler_config` with `sample_type: sde` |
 
@@ -144,7 +144,7 @@ the RoboTwin adjust_bottle run: measured state/action columns, training VAE and
 statistics, resolution 256 and concatenated cameras. The preset explicitly sets
 `task: policy`; `--task` can override it. Sampling defaults to 10
 UniPC steps with [residual reuse](../design/causal_cosmos3_kv_cache.md#optional-residual-reuse),
-refreshing the decoder at zero-based steps `[0, 1, 6, 8]`.
+refreshing the decoder at zero-based steps `[0, 3, 6, 9]`.
 
 ```bash
 bash scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh
@@ -278,12 +278,18 @@ compatibility.
 
 ## Observation, sampling and feedback contract
 
-For the POC, state/target both use `action_unified`, masks use `mask_action`, and
-`target_offset=1`. `state_unified` is a zero placeholder. Targets must represent
-next-step state with complete feedback channels. Initial-observation readers reject incompatible
-column offsets and state/action masks. Use measured
-training statistics. POC XYZ is in millimeters, joints in radians, grippers in
-meters and quaternions in xyzw order; display conversion must not change inputs.
+For the older 1030 model-only rollout example, state/target both use
+`action_unified`, masks use `mask_action`, and `target_offset=1`; `state_unified`
+is a zero placeholder. These action-as-state rollout readers require next-step
+state targets with complete feedback channels and reject incompatible column
+offsets or state/action masks.
+
+The [1104 Piper server config](../../configs/server/causal_cosmos3_server_poc.yaml)
+uses measured `state_unified`, `action_unified` targets, `mask_state` and
+`target_offset=0`, with real state feedback from the client. Choose the contract
+and measured statistics matching the training data and checkpoint. POC XYZ is
+in millimeters, joints in radians, grippers in meters and quaternions in xyzw
+order; display conversion must not change inputs.
 Unit labels are optional metadata. Inference does not validate a unit whitelist
 or convert physical units; input values and normalization statistics must use
 the same conventions as training. Agibot grippers can retain their native scale.
