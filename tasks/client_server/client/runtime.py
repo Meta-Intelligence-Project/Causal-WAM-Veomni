@@ -165,11 +165,24 @@ def append_prediction_video(writer, response, *, action_steps, video_stride):
 
 
 class InferenceClient:
-    def __init__(self, uri="ws://localhost:8000", *, control_mode="joint"):
+    def __init__(self, uri="ws://localhost:8000", *, control_mode="joint", metadata_stop_check=None):
         from websockets.sync.client import connect
 
         self.connection = connect(uri, compression=None, max_size=None, ping_interval=None, close_timeout=5)
-        self.metadata = unpackb(self.connection.recv())
+        try:
+            while True:
+                if metadata_stop_check is not None and metadata_stop_check():
+                    raise KeyboardInterrupt("Stop requested")
+                try:
+                    message = self.connection.recv(**({"timeout": 0.1} if metadata_stop_check is not None else {}))
+                    break
+                except TimeoutError:
+                    if metadata_stop_check is None:
+                        raise
+            self.metadata = unpackb(message)
+        except BaseException:
+            self.close()
+            raise
         if self.metadata.get("protocol") != "cosmos-causal-action-v2":
             self.close()
             raise ValueError("Expected a cosmos-causal-action-v2 server")

@@ -254,16 +254,19 @@ python tasks/infer/infer_causal_cosmos3.py \
 `--steps`, `--history`, `--seed`, `--guidance`, `--prompt`, `--device`, `--dtype`,
 `--attention-backend`, `--guidance-interval LO HI`, `--normalize-cfg` /
 `--no-normalize-cfg` and `--fixed-step-sigmas SIGMA ...` override configuration.
-The CLI always initializes NPU
-and selects the configured `device`, such as `npu:0`. The default Edge Policy
+The CLI initializes the configured device backend
+and selects `device`, such as `npu:0` or `cuda:0`. The default Edge Policy
 configuration uses BF16, 10 UniPC steps, guidance 1 and 32 historical video latent
-frames, with NPU graph and residual reuse enabled. Training evaluation cadence is separate.
+frames, with residual reuse enabled. Training evaluation cadence is separate.
 
-`ops_implementation` must match the training recipe. The NPU example uses
+On the same hardware backend, `ops_implementation` should match the training recipe. The NPU example uses
 `torch_npu` RoPE and RMSNorm, as in `configs/dit/causal_cosmos3_edge_action.yaml`.
 Switching these operations to eager changes BF16 rounding and model predictions.
 The low-level `load_trained_model` API accepts the same mapping; without it,
 that API retains eager operations for standalone CPU checks.
+The CUDA POC server config uses `grouped` attention and eager RoPE/RMSNorm.
+Revalidate predictions when moving an NPU checkpoint to CUDA.
+See the [server launch instructions](causal_cosmos3_robotwin.md#两端启动).
 
 Sampling extensions use the same block sampler for all three teacher-forcing
 tasks and Policy rollout:
@@ -301,15 +304,32 @@ compatibility.
 
 ## Observation, sampling and feedback contract
 
-For the POC, state/target both use `action_unified`, masks use `mask_action`, and
-`target_offset=1`. `state_unified` is a zero placeholder. These are POC data
-settings, not requirements for rollout feedback. Rollout reads the initial
-observation, then feeds generated actions back as state; feedback validation
-does not depend on dataset column names or target offsets. It checks channel
-mappings, masks and statistics geometry. The decoded action must be meaningful
-as the next block's state. Use measured training statistics.
-POC XYZ is in millimeters, joints in radians, grippers in
-meters and quaternions in xyzw order; display conversion must not change inputs.
+For the older 1030 model-only rollout example, state/target both use
+`action_unified`, masks use `mask_action`, and `target_offset=1`; `state_unified`
+is a zero placeholder. These are POC data settings, not requirements for rollout
+feedback. Rollout reads the initial observation, then feeds generated actions
+back as state; feedback validation checks channel mappings, masks and statistics
+geometry, requiring next-step state targets with complete feedback channels and
+rejecting incompatible column offsets or state/action masks. The decoded action
+must be meaningful as the next block's state.
+
+The [1104 Piper server config](../../configs/server/causal_cosmos3_server_poc.yaml)
+uses measured `state_unified`, `action_unified` targets, `mask_state` and
+`target_offset=0`, with real state feedback from the client. Choose the contract
+and measured statistics matching the training data and checkpoint. POC XYZ is
+in millimeters, joints in radians, grippers in meters and quaternions in xyzw
+order; display conversion must not change inputs.
+
+For real Piper runs, `client.save_prediction_video: true` exports the accumulated
+prediction video during client cleanup, including Ctrl+C, SIGTERM, stop-file
+requests and execution errors. Camera/robot resources and observation recordings
+are closed first; the client then drains the active RPC, cancels queued feedback,
+and keeps the server connection open for whole-sequence VAE decoding and MP4
+download. Allow this cleanup to finish after stopping. The file is saved in the
+run directory as `YYYYMMDD_HHMMSS_NN.mp4`; export errors are reported separately
+without replacing the original run error. No prediction means no video. Forced
+process termination, power loss or an unavailable server cannot guarantee export.
+
 Unit labels are optional metadata. Inference does not validate a unit whitelist
 or convert physical units; input values and normalization statistics must use
 the same conventions as training. Agibot grippers can retain their native scale.
