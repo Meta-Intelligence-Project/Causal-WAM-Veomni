@@ -23,6 +23,7 @@ from ..readers.lerobot import (
     read_metadata,
     read_source_fps,
 )
+from ..transforms.color_jitter import ColorJitterConfig, jitter_video
 from ..transforms.layout import VIEW_DESCRIPTION, VIEW_ROLES, camera_layout, format_prompt, resolve_camera_roles
 from ..transforms.processing import Geometry, num_valid_video_latents, video_token_layout
 from .dataset import MODES
@@ -91,6 +92,7 @@ class LeRobotFrameDataset(Dataset, ABC):
         episodes=None,
         prompt_formatter=None,
         video=True,
+        color_jitter=None,
         labels=None,
         video_stride=4,
         seed=0,
@@ -99,6 +101,7 @@ class LeRobotFrameDataset(Dataset, ABC):
         history_range=(1, 32),
         subtask_mode: Literal["task", "subtask_concat", "subtask_single"] = "subtask_concat",
     ):
+        self.color_jitter = ColorJitterConfig(**({} if color_jitter is None else color_jitter))
         self.candidates = candidates or FrameCandidateConfig()
         if subtask_mode not in ("task", "subtask_concat", "subtask_single"):
             raise ValueError("subtask_mode must be 'task', 'subtask_concat' or 'subtask_single'")
@@ -370,7 +373,11 @@ class LeRobotFrameDataset(Dataset, ABC):
         row, anchor = self.locate(index)
         episode = int(self.episodes["episode_index"][row])
         try:
-            return self.make_sample(index)
+            sample = self.make_sample(index)
+            if self.color_jitter.active and "video" in sample:
+                factors = self.color_jitter.sample_factors()
+                sample["video"] = jitter_video(sample["video"], sample["window"].cameras, factors)
+            return sample
         except Exception as error:
             error.add_note(f"source={self.source} root={self.root} episode={episode} t={anchor} index={index}")
             logger.warning("读取样本失败，尝试下一条", exc_info=True)
@@ -426,6 +433,7 @@ class ActionFrameDataset(LeRobotFrameDataset):
         episodes=None,
         prompt_formatter=None,
         video=True,
+        color_jitter=None,
         labels=None,
         video_stride=None,
         seed=0,
@@ -473,6 +481,7 @@ class ActionFrameDataset(LeRobotFrameDataset):
             episodes=episodes,
             prompt_formatter=prompt_formatter,
             video=video,
+            color_jitter=color_jitter,
             labels=labels,
             video_stride=self.geometry.video_stride if video_stride is None else video_stride,
             seed=seed,

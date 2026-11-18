@@ -248,6 +248,7 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
                         seed=seed + subset_number,
                         rank=rank,
                         prompt_formatter=None,
+                        color_jitter=config.get("color_jitter"),
                         **read_options,
                     )
                     if stage == "action":

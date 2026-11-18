@@ -45,6 +45,13 @@ model:
 data:
   train_path: configs/data/posttraining/robotwin.yaml
   stage: action
+  color_jitter:
+    enabled: true
+    # SWAM RoboTwin strengths; all frames and views share the sampled factors.
+    brightness: 0.3
+    contrast: 0.4
+    saturation: 0.5
+    hue: 0.08
   geometry:
     actions_per_block: 32
     video_stride: 4
