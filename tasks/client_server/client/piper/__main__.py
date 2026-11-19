@@ -78,6 +78,8 @@ def stop_requested(path):
 def configuration(args, hardware):
     raw = json.loads(Path(args.config_file).read_text()) if args.config_file else {}
     values = dict(raw.get("client", raw))
+    if {"async_infer", "rtc_enabled", "rtc_delay", "rtc_mode", "rtc_stride"} & values.keys():
+        raise ValueError("Move RTC settings from client JSON to the server YAML async_infer section")
     aliases = {"left_can": "can_left", "right_can": "can_right", "fps": "model_fps"}
     values = {aliases.get(k, k): v for k, v in values.items()}
     mode = args.control_mode or values.get("control_mode", "movej")
@@ -85,8 +87,13 @@ def configuration(args, hardware):
     if hardware_mode not in hardware.CONFIG_MAP:
         raise ValueError("Invalid control mode")
     cfg = SimpleNamespace(**vars(hardware.CONFIG_MAP[hardware_mode]()))
+    for key in ("rtc_enabled", "rtc_delay", "rtc_mode", "rtc_stride", "async_infer"):
+        vars(cfg).pop(key, None)
     cfg.__dict__.update(
         model_family="causal-cosmos",
+        smooth_method="none",
+        action_dt=1 / 30,
+        max_chunks=15,
         model_fps=30.0,
         report_dir="",
         left_gripper_scale=0.8,
@@ -194,7 +201,13 @@ def run(cfg, hardware, stop_file, loop=None):
             raise ValueError("Piper requires six joints per arm")
         protocol = CosmosProtocol(client, cfg)
         report.update(
-            observation_upload_mode="async_groups" if protocol.stream_observations else "full_block",
+            async_infer=dict(rtc_enabled=protocol.rtc_enabled, rtc_delay=protocol.rtc_delay),
+            rtc_history=client.metadata.get("rtc_history"),
+            observation_upload_mode="rtc_async"
+            if protocol.rtc_stride
+            else "async_groups"
+            if protocol.stream_observations
+            else "full_block",
             observation_chunk_steps=protocol.observation_group if protocol.stream_observations else None,
         )
         piper = hardware.PiperController(can_left=cfg.can_left, can_right=cfg.can_right)

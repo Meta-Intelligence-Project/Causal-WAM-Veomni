@@ -391,6 +391,8 @@ def run_episode(
     during a chunk, no further inference is requested or observations padded.
     The server observation mode selects streamed VAE groups or full-block feedback.
     """
+    if client.metadata.get("async_infer", {}).get("rtc_enabled", False):
+        raise ValueError("run_episode requires async_infer.rtc_enabled=false in server YAML; use Piper for RTC")
     stream_observations = client.metadata.get("observation_mode") == "streaming"
     group = client.metadata.get("observation_chunk_steps")
     if stream_observations and (
@@ -460,6 +462,8 @@ def run_episode(
                 block_start = executed
                 try:
                     for action in actions[:count]:
+                        if pending_observation is not None and pending_observation.done():
+                            pending_observation.result()
                         device.execute(action)
                         images, state = device.observe()
                         video.append(images)

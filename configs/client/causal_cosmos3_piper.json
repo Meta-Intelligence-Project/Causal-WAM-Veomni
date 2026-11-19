@@ -6,7 +6,7 @@
     "action_dt": 0.025,
     "movej_speed_percent": 0.06,
     "wait_tol_deg": 3,
-    "smooth_method": "spline",
+    "smooth_method": "none",
     "smooth_factor": 0.1,
     "v_max": 3,
     "outlier_threshold": 10,
