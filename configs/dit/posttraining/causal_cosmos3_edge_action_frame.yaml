@@ -2,7 +2,7 @@
 # Start from a pretrained Cosmos3 WAM root containing transformer/, vae/ and text_tokenizer/.
 # Load the pretrained action/state weights together with the video backbone.
 model:
-  model_path: /path/to/pretrained/Cosmos3-WAM
+  model_path: /mnt/sfs_turbo/public/ckpts/BaseModel/1215/posttraining_init_120k_step
   config_path: configs/model_configs/causal_cosmos3/causal_cosmos3_edge.json
   condition_model_path: configs/model_configs/causal_cosmos3/condition.json
   model_config:
@@ -43,7 +43,7 @@ model:
         reduce_dtype: float32
         cast_forward_inputs: false
 data:
-  train_path: configs/data/posttraining/robotwin.yaml
+  train_path: configs/data/action_datasets.yaml
   stage: action
   color_jitter:
     enabled: true
@@ -63,7 +63,8 @@ data:
     max_blocks: 4  # Up to 128 actions and 33 video frames per sample.
     anchor_stride: 1
   sample:
-    mode: policy
+    mode: joint
+    mode_weights: [1, 1, 1]  # 顺序: [forward_dynamics, inverse_dynamics, policy]
     full_history: true
     subtask_mode: task
   samples_per_pack: 8  # 每个 pack 的样本数；实际 global batch = 此值 × DP 卡数 × grad_accum_iter。
@@ -86,10 +87,10 @@ train:
   bsz_warmup_ratio: 0
   seed: 42
   eval_steps: 0
-  eval_epochs: 0
+  eval_epochs: 1
   checkpoint:
     manager: dcp
-    output_dir: outputs/posttraining/causal_cosmos3_edge_robotwin_c2r
+    output_dir: outputs/posttraining/causal_cosmos3_edge_piper
     save_steps: 0
     save_epochs: 1
     save_hf_weights: true
