@@ -533,13 +533,30 @@ train_episode_fraction: 0.5
 # Keep validation and sources as configured.
 ```
 
+All three Cosmos3 training launchers (`train_action_dist.sh`, `train_action.sh`,
+and `train_video.sh`) accept `TRAIN_EPISODE_FRACTION` without editing the YAML:
+
+```bash
+TRAIN_EPISODE_FRACTION=0.05 \
+OUTPUT_DIR=outputs/action_5_percent \
+DATA_CONFIG=configs/data/action_datasets.yaml \
+bash scripts/causal_cosmos3/training_scripts/train_action_dist.sh
+```
+
+You can also append `--data.train_episode_fraction 0.05` to the launcher or
+Python entry point. Precedence is explicit CLI > nonempty environment variable
+(shell launchers only) > source YAML > default `1.0`. Use `1.0` to override a
+YAML fraction and train on the full training pool. Values must be finite and
+in `(0, 1]`. The effective value is saved in the output `dataset_config.yaml`;
+the source YAML is not modified.
+
 [`CausalCosmos3Trainer._build_dataset`](../../veomni/trainer/causal_cosmos3.py#L165)
 calls [`sample_training_episodes`](../../veomni/data/causal_cosmos3/datasets/split.py#L147)
 after the optional validation split and before building training windows. For each
 resolved LeRobot root with N eligible training episodes, it selects
 `max(1, floor(N * train_episode_fraction))` episodes without replacement. The
 fraction must be a finite number in `(0, 1]`; omitting it or setting `1.0` preserves
-the full training pool. The checked-in Action source config enables `0.5`.
+the full training pool when no per-run override is supplied.
 This is an episode fraction, not a window, frame or token fraction. Odd episode
 counts round down; a root with one eligible episode retains it.
 

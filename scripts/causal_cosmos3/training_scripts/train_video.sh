@@ -23,10 +23,16 @@ export WANDB_DIR="${WANDB_DIR:-$OUTPUT_DIR}"
 mkdir -p "$WANDB_DIR"
 DP_SHARD_SIZE="${DP_SHARD_SIZE:-$NPROC_PER_NODE}"
 
+# Optional source-YAML override; explicit CLI arguments below take precedence.
+EPISODE_ARGS=()
+if [[ -n "${TRAIN_EPISODE_FRACTION:-}" ]]; then
+    EPISODE_ARGS=(--data.train_episode_fraction "$TRAIN_EPISODE_FRACTION")
+fi
+
 exec bash "$REPO_ROOT/train.sh" tasks/train_causal_cosmos3.py \
     configs/dit/causal_cosmos3_edge_video.yaml \
     --model.model_path "$MODEL_PATH" \
     --data.train_path "$DATA_CONFIG" \
     --model.accelerator.dp_shard_size "$DP_SHARD_SIZE" \
     --train.checkpoint.output_dir "$OUTPUT_DIR" \
-    "$@"
+    "${EPISODE_ARGS[@]}" "$@"
