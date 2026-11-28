@@ -243,8 +243,8 @@ FqnToIndexMappingConverter = Callable[[Dict[str, int]], Dict[str, int]]
 
 
 def shard_index_from_filename(filename: str) -> int:
-    """Parse shard index from ``model-00003-of-00014.safetensors`` style names."""
-    return int(filename.split("-")[1])
+    """Parse shard index from ``model-00003[-of-00014].safetensors`` names."""
+    return int(filename.split("-")[1].removesuffix(".safetensors"))
 
 
 def parse_fqn_to_index_mapping_from_json(safetensor_idx_path: str) -> Dict[str, int]:

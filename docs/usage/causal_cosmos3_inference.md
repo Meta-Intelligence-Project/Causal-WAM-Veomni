@@ -52,6 +52,10 @@ All legacy metadata compatibility and parameter mapping live in this tool.
 The inference package loads the resulting complete native/HF checkpoint and
 does not import or run the converter.
 
+The converter emits shards such as `model-00001.safetensors` and a
+`model.safetensors.index.json`. VeOmni's training index loader accepts these
+names as well as `model-00001-of-00027.safetensors`; no shard renaming is needed.
+
 Set `vae` to the matching Diffusers VAE directory containing `config.json` and
 its model weights, using the existing `AutoencoderKLWan.from_pretrained` loader.
 Encoding, normalization, camera layout and RGB resize follow the native training
