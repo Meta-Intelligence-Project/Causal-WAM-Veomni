@@ -4,38 +4,26 @@
 # JSON records contain lerobot_path and episodes; omit source/read.episodes when using JSON.
 sampling: sample_uniform  # or source_weighted; source weights only affect that mode
 validation:
-  split_ratio: 0.05  # held-out episode fraction per source; train uses the complement
-  max_episodes_per_source: 100  # cap each source after pooling all its roots
+  split_ratio: 0.01  # held-out episode fraction per source; train uses the complement
+  max_episodes_per_source: 5  # cap each source after pooling all its roots
   seed: 73
 sources:
-  - name: agibot
+  - name: pick_up_cable
     weight: 1
     roots:
-      - /path/to/agibot.json
-    statistics: '/path/to/causal_action_stats.json'
+      - /mnt/sfs_turbo/public/datasets/posttrain/pick_up_cable/pick_up_cable_*_lerobot_v3_55d
+    statistics: /mnt/sfs_turbo/public/datasets/posttrain/pick_up_cable/stats.json
     columns:
       state: state_unified
-      target: state_unified
+      target: action_unified
       state_mask: mask_state
-      target_mask: mask_state
-      target_offset: 1
-    resolution: "256"  # default; also supports "480"
+      target_mask: mask_action
+      target_offset: 0
+    resolution: "480"  # default; also supports "480"
     viewpoint: concat_view
     read:
       decode_threads: 0  # default: automatic decoder threads; 1 forces single-thread decoding
     cameras:
-      head: observation.images.head
-      left: observation.images.hand_left
-      right: observation.images.hand_right
-  - name: robotwin
-    weight: 1
-    roots:
-      - /path/to/RoboTwin__*/clean
-      - /path/to/RoboTwin__*/randomized
-    statistics: '/path/to/causal_action_stats.json'
-    resolution: "256"
-    viewpoint: concat_view
-    read:
-      decode_threads: 0
-    # cameras omitted: head/left/right are selected from meta/info.json.
-    # Set cameras explicitly to override automatic selection.
+      head: observation.images.cam_high
+      left: observation.images.cam_left_wrist
+      right: observation.images.cam_right_wrist

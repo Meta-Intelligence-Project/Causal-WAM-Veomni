@@ -963,6 +963,39 @@ def test_training_config_uses_overridden_source_path(training_yaml, monkeypatch,
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("source_fraction", [None, 0.5])
+@pytest.mark.parametrize("cli_fraction", [None, 0.05, 1.0])
+def test_training_episode_fraction_cli_override(training_yaml, monkeypatch, source_fraction, cli_fraction):
+    from tasks.train_causal_cosmos3 import parse_causal_cosmos3_args
+
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    source_path = Path(yaml.safe_load(training_yaml.read_text())["data"]["train_path"])
+    source = yaml.safe_load(source_path.read_text())
+    if source_fraction is not None:
+        source["train_episode_fraction"] = source_fraction
+    source_path.write_text(yaml.safe_dump(source))
+    original = source_path.read_bytes()
+    argv = [str(training_yaml), "--data.train_path", str(source_path)]
+    if cli_fraction is not None:
+        argv.extend(["--data.train_episode_fraction", str(cli_fraction)])
+    args, assembled = parse_causal_cosmos3_args(argv)
+    expected = source_fraction if cli_fraction is None else cli_fraction
+    assert assembled.get("train_episode_fraction") == expected
+    assert not hasattr(args.data, "train_episode_fraction")
+    assert source_path.read_bytes() == original
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("fraction", ["0", "-0.1", "1.1", "nan", "inf", "invalid"])
+def test_training_episode_fraction_cli_rejects_invalid_values(training_yaml, fraction):
+    from tasks.train_causal_cosmos3 import parse_causal_cosmos3_args
+
+    with pytest.raises(SystemExit) as error:
+        parse_causal_cosmos3_args([str(training_yaml), "--data.train_episode_fraction", fraction])
+    assert error.value.code == 2
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_training_config_sets_condition_stage_from_recipe(training_yaml, monkeypatch):
     from tasks.train_causal_cosmos3 import parse_causal_cosmos3_args
 

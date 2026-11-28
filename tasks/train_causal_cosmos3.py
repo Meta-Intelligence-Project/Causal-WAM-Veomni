@@ -28,7 +28,15 @@ def parse_causal_cosmos3_args(argv=None):
     parser.add_argument("config_file", nargs="?", help="Path to YAML config file")
     _add_arguments_recursive(parser, VeOmniDiTArguments)
     parser.add_argument("--train.grad_accum_iter", type=int, default=argparse.SUPPRESS)
+    parser.add_argument(
+        "--data.train_episode_fraction",
+        type=float,
+        help="Override the source YAML training episode fraction (0 < fraction <= 1).",
+    )
     parsed = vars(parser.parse_args(argv))
+    episode_fraction = parsed.pop("data.train_episode_fraction")
+    if episode_fraction is not None and not 0 < episode_fraction <= 1:
+        parser.error("--data.train_episode_fraction must be a finite number in (0, 1]")
     config_file = parsed.pop("config_file")
     config = {}
     if config_file and config_file.endswith((".yaml", ".yml")):
@@ -60,6 +68,8 @@ def parse_causal_cosmos3_args(argv=None):
     with open(args.data.train_path) as stream:
         sources = yaml.safe_load(stream)
     dataset_config.update(sources)
+    if episode_fraction is not None:
+        dataset_config["train_episode_fraction"] = episode_fraction
     condition_options = args.model.condition_model_cfg
     condition_options["stage"] = stage
     return args, dataset_config

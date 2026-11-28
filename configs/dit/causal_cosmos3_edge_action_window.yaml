@@ -1,6 +1,6 @@
 # Run from the VeOmni root; replace checkpoint and source paths for your host.
 model:
-  model_path: /path/to/Cosmos3-Edge
+  model_path: /mnt/sfs_turbo/public/ckpts/BaseModel/0930/Veomni_Subtasks
   config_path: configs/model_configs/causal_cosmos3/causal_cosmos3_edge.json
   condition_model_path: configs/model_configs/causal_cosmos3/condition.json
   model_config:
@@ -11,7 +11,7 @@ model:
     video_loss_weight: 10.0
     action_loss_weight: 10.0
     weight_loading:
-      skip_patterns: ["audio_*", "action_*"]
+      skip_patterns: []
   condition_model_cfg:
     attention_backend: npu_tnd
   ops_implementation:
@@ -29,7 +29,7 @@ model:
     lr_decay_style: constant
     lr_warmup_ratio: 0.1
   accelerator:
-    dp_shard_size: 8  # 每个 HSDP 分片组的卡数；复制组数自动推导为 dp_size / dp_shard_size。
+    dp_shard_size: 4  # 每个 HSDP 分片组的卡数；复制组数自动推导为 dp_size / dp_shard_size。
     init_device: meta
     gradient_checkpointing:
       enable: true
@@ -77,7 +77,7 @@ train:
   training_task: online_training
   micro_batch_size: 1
   grad_accum_iter: 2
-  max_steps: 10000
+  max_steps: 5000
   num_train_epochs: 1
   dyn_bsz_runtime: main
   bsz_warmup_ratio: 0
