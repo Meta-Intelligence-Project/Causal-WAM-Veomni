@@ -8,7 +8,7 @@ SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd -- "${SCRIPT_DIR}/../../.." && pwd)"
 cd "$REPO_ROOT"
 
-export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-2,3,4,6}"
+export ASCEND_RT_VISIBLE_DEVICES="${ASCEND_RT_VISIBLE_DEVICES:-0,1,2,3,4,5,6,7}"
 IFS=',' read -r -a VIDEO_DEVICES <<< "$ASCEND_RT_VISIBLE_DEVICES"
 export NPROC_PER_NODE="${NPROC_PER_NODE:-${#VIDEO_DEVICES[@]}}"
 export NNODES="${NNODES:-1}"
@@ -16,9 +16,9 @@ export TOKENIZERS_PARALLELISM=false
 export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export WANDB_MODE=offline
 
-MODEL_PATH="${MODEL_PATH:-/mnt/sfs_turbo/public/ckpts/Cosmos/Cosmos3-Edge}"
+MODEL_PATH="${MODEL_PATH:-/mnt/sfs_turbo/public/ckpts/BaseModel/0930/Veomni_Subtasks}"
 DATA_CONFIG="${DATA_CONFIG:-configs/data/action_datasets.yaml}"
-OUTPUT_DIR="${OUTPUT_DIR:-outputs/causal_cosmos3_action_sample}"
+OUTPUT_DIR="${OUTPUT_DIR:-outputs/pick_up_cable_finetune}"
 export WANDB_DIR="${WANDB_DIR:-$OUTPUT_DIR}"
 export LOG_FILE="$OUTPUT_DIR/log.txt"
 mkdir -p "$OUTPUT_DIR" "$WANDB_DIR"
