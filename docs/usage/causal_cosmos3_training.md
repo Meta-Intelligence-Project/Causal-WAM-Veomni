@@ -665,6 +665,15 @@ and episode split identity; it does not fingerprint all dataset files. If WandB
 is enabled and a run is already initialized, the callback logs `eval/*` with
 `eval/global_step` without changing the existing training history step.
 
+Global rank 0 logs the validation start with the modes, windows per mode and
+round counts. After the first round, at mode boundaries, and at the first round
+completion at least 30 seconds after the previous progress log, it reports the
+current mode, completed/total rounds, elapsed time and estimated remaining time.
+Round counts are per rank and include padding and synchronized skips; they are
+not the supervised-window counts used in the metrics. Progress updates require
+a round to finish, so a blocked read or collective does not emit a heartbeat.
+The final metrics log also includes the total evaluation duration.
+
 Validation restores Python, NumPy, Torch CPU/device RNG, the condition model's
 own generators and each existing submodule's training flag in a `finally` block.
 FSDP modules are explicitly resharded because evaluation has no backward pass.

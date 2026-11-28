@@ -342,6 +342,24 @@ class CausalCosmos3Validator:
     def _synchronize(self, error, what):
         raise_if_any_rank_failed(error, what, group=self.parallel.dp_group)
 
+    def _log_progress(self, state, completed, start, last_logged):
+        if self.trainer.args.train.global_rank != 0:
+            return last_logged
+        now = time.monotonic()
+        mode_id, mode_turn = divmod(completed - 1, self.rounds_per_mode)
+        if completed != 1 and mode_turn + 1 != self.rounds_per_mode and now - last_logged < 30:
+            return last_logged
+        total = len(self.modes) * self.rounds_per_mode
+        elapsed = now - start
+        eta = elapsed / completed * (total - completed)
+        logger.info(
+            f"Validation step={state.global_step} mode={self.modes[mode_id]} "
+            f"round={mode_turn + 1}/{self.rounds_per_mode} "
+            f"progress={completed}/{total} ({completed / total:.1%}) "
+            f"elapsed={elapsed:.1f}s eta={eta:.1f}s"
+        )
+        return now
+
     def _publish(self, state, metrics, duration):
         error = None
         try:
@@ -357,7 +375,10 @@ class CausalCosmos3Validator:
                 )
                 with (self.output_dir / "validation.jsonl").open("a") as stream:
                     stream.write(canonical_json(result) + "\n")
-                logger.info(f"Validation step={state.global_step} id={self.validation_id}: {metrics}")
+                logger.info(
+                    f"Validation step={state.global_step} completed in {duration:.1f}s "
+                    f"id={self.validation_id}: {metrics}"
+                )
                 if self.trainer.args.train.wandb.enable:
                     import wandb
 
@@ -379,13 +400,22 @@ class CausalCosmos3Validator:
     def evaluate(self, state):
         with use_parallel_state(self.parallel), validation_state(self.runtime):
             start = time.monotonic()
+            last_logged = start
+            total_rounds = len(self.modes) * self.rounds_per_mode
+            if self.trainer.args.train.global_rank == 0:
+                logger.info(
+                    f"Validation step={state.global_step} started: modes={','.join(self.modes)}, "
+                    f"windows_per_mode={self.window_count}, dp_size={self.parallel.dp_size}, "
+                    f"rounds_per_mode={self.rounds_per_mode}, total_rounds={total_rounds} "
+                    "(per rank, including padding and skipped rounds)"
+                )
             iterator = iter_validation_batches(
                 self.dataset, self.parallel.dp_rank, self.parallel.dp_size, seed=self.seed
             )
             sums = torch.zeros(len(self.modes), dtype=torch.float32, device=self.trainer.device)
             # Supervised, unsupervised, padding, and globally skipped real windows.
             counts = torch.zeros((len(self.modes), 4), dtype=torch.int64, device=self.trainer.device)
-            for turn in range(len(self.modes) * self.rounds_per_mode):
+            for turn in range(total_rounds):
                 mode_id, mode_turn = divmod(turn, self.rounds_per_mode)
                 error, item = None, None
                 try:
@@ -400,6 +430,7 @@ class CausalCosmos3Validator:
                 if any_rank_failed(not item["batch"]["samples"], group=self.parallel.dp_group):
                     counts[mode_id, 2] += int(padded)
                     counts[mode_id, 3] += int(not padded)
+                    last_logged = self._log_progress(state, turn + 1, start, last_logged)
                     continue
                 error, inputs = None, None
                 try:
@@ -431,6 +462,7 @@ class CausalCosmos3Validator:
                     error = caught
                 self._synchronize(error, "Validation loss collection")
                 del inputs, outputs, batch, encoded, item
+                last_logged = self._log_progress(state, turn + 1, start, last_logged)
             if dist.is_initialized():
                 all_reduce(sums, op="sum", group=self.parallel.dp_group)
                 all_reduce(counts, op="sum", group=self.parallel.dp_group)
