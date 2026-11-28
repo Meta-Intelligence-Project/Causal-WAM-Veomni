@@ -20,7 +20,8 @@ MODEL_PATH="${MODEL_PATH:-/mnt/sfs_turbo/public/ckpts/Cosmos/Cosmos3-Edge}"
 DATA_CONFIG="${DATA_CONFIG:-configs/data/action_datasets.yaml}"
 OUTPUT_DIR="${OUTPUT_DIR:-outputs/causal_cosmos3_action_sample}"
 export WANDB_DIR="${WANDB_DIR:-$OUTPUT_DIR}"
-mkdir -p "$WANDB_DIR"
+export LOG_FILE="$OUTPUT_DIR/log.txt"
+mkdir -p "$OUTPUT_DIR" "$WANDB_DIR"
 DP_SHARD_SIZE="${DP_SHARD_SIZE:-$NPROC_PER_NODE}"
 
 exec bash "$REPO_ROOT/train.sh" tasks/train_causal_cosmos3.py \

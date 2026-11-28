@@ -209,6 +209,9 @@ splitting, variable-pack gradient accumulation and an optimizer update for both
 stages. The Video recipe still requires a real checkpoint/data and multi-device
 training smoke test on the target hardware.
 
+The single-node action wrapper saves console output to `$OUTPUT_DIR/log.txt`.
+The root `train.sh` uses `LOG_FILE` when set, otherwise `log.txt` in its working directory.
+
 Both video and action wrappers use W&B offline mode. With
 `train.wandb.enable=true`, run data is saved under
 `$OUTPUT_DIR/wandb/offline-run-*` by default. The wrappers create the W&B base
