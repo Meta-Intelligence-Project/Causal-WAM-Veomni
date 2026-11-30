@@ -169,12 +169,46 @@ def read_metadata(root, cameras=(), *, info=None):
     return info, episodes
 
 
-def episode_frame_bounds(length, *, columns=None):
-    """Return exclusive frame bounds, restricted by action targets when present."""
+def read_episode_windows(root, relative_path):
+    """Load approved episode-local observation intervals, with exclusive ends."""
+    if relative_path is None:
+        return None
+    windows = {}
+    with (Path(root) / relative_path).open() as stream:
+        for line in stream:
+            record = json.loads(line)
+            episode = record["episode_index"]
+            lo, hi = record["window"]
+            if type(episode) is not int or episode in windows:
+                raise ValueError(f"Invalid or repeated episode in {relative_path}: {episode}")
+            if type(lo) is not int or type(hi) is not int or not 0 <= lo < hi:
+                raise ValueError(f"Invalid observation interval for episode {episode}: {(lo, hi)}")
+            windows[episode] = (lo, hi)
+    return windows
+
+
+def select_episode_ids(root, ids, selection, reviewed):
+    """Resolve physical episode IDs identically for splitting and candidate enumeration."""
+    known = set(map(int, ids))
+    chosen = None if selection is None else set(selection)
+    if chosen is not None and (unknown := chosen - known):
+        raise ValueError(f"Unknown episodes in {root}: {sorted(unknown)}")
+    if reviewed is not None:
+        if not reviewed.keys() <= known or (chosen is not None and not chosen <= reviewed.keys()):
+            raise ValueError(f"Episode selection conflicts with the approved index in {root}")
+        known = set(reviewed)
+    return known if chosen is None else chosen
+
+
+def episode_frame_bounds(length, *, columns=None, window=None):
+    """Frame bounds for T actions and T+1 observations inside the approved interval."""
+    lo, hi = (0, length) if window is None else window
+    if window is not None and not 0 <= lo <= hi <= length:
+        raise ValueError(f"Observation interval {(lo, hi)} exceeds episode length {length}")
     if columns is None:
-        return 0, length
+        return lo, hi
     offset = columns.target_offset
-    return max(0, -offset), min(length, length + 1 - offset)
+    return max(lo, lo - offset), min(hi, hi + 1 - offset)
 
 
 def plan_window(

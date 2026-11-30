@@ -1,0 +1,14 @@
+# Read-only interoperability fixture: one episode, using the existing RoboTwin statistics.
+sampling: sample_uniform
+sources:
+- name: RoboTwin_adjust_bottle
+  roots:
+  - /mnt/sfs_turbo/public/datasets/robotwin_processed/RoboTwin__adjust_bottle/clean
+  episodes:
+  - 0
+  cameras:
+    head: observation.images.cam_high
+    left: observation.images.cam_left_wrist
+    right: observation.images.cam_right_wrist
+  viewpoint: concat_view
+  statistics: /mnt/sfs_turbo/public/datasets/robotwin_processed/causal_action_stats.json

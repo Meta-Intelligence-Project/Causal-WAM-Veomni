@@ -13,7 +13,16 @@ import pyarrow.parquet as pq
 import torch
 from torch.utils.data import ConcatDataset, Dataset, IterableDataset, get_worker_info
 
-from ..readers.lerobot import ActionColumns, episode_frame_bounds, plan_window, read_info, read_metadata, read_window
+from ..readers.lerobot import (
+    ActionColumns,
+    episode_frame_bounds,
+    plan_window,
+    read_episode_windows,
+    read_info,
+    read_metadata,
+    read_window,
+    select_episode_ids,
+)
 from ..transforms.layout import (
     VIEW_DESCRIPTION,
     VIEW_ROLES,
@@ -68,6 +77,10 @@ class LeRobotDataset(Dataset, ABC):
     Subclasses own make_sample and any restrictions on legal frame bounds.
     No action columns, processor or geometry are required by this base.
     """
+
+    # ActionDataset 可配置审核索引，并提供动作列以检查目标帧偏移。
+    episode_window_index = None
+    reviewed_windows = None
 
     def __init__(
         self,
@@ -187,39 +200,50 @@ class LeRobotDataset(Dataset, ABC):
         return 0
 
     def _build_windows(self, selected):
-        """所有模式统一展开窗口索引：一行一个窗口，提前确定起点、有效步数和文本。"""
+        """按集内原始帧号建立候选索引，抽样后再读取 Parquet 和视频。"""
         ids = self.episodes["episode_index"]
         records = []
-        selected = None if selected is None else set(selected)
-        if selected is not None and (unknown := selected - set(map(int, ids))):
-            raise ValueError(f"Unknown episodes in {self.root}: {sorted(unknown)}")
-        self.selected_episodes = set(map(int, ids)) if selected is None else selected
+        if self.episode_window_index is not None:
+            self.reviewed_windows = read_episode_windows(self.root, self.episode_window_index)
+        reviewed = self.reviewed_windows
+        self.window_runs = None
+        self.selected_episodes = select_episode_ids(self.root, ids, selected, reviewed)
         c = self.candidates
+        sliding = c.mode == "frame_window" and c.max_actions != -1
+        compact = reviewed is not None and sliding
         for i, ep in enumerate(ids):
             # selected 使用真实 episode 编号；窗口中保存的 i 是元数据行号。
-            if selected is not None and int(ep) not in selected:
+            if int(ep) not in self.selected_episodes:
                 continue
             length = int(self.episodes["dataset_to_index"][i] - self.episodes["dataset_from_index"][i])
-            # 子类限定合法范围；公共枚举保留 N 个间隔对应 N+1 帧的语义。
-            first, stop = self._episode_bounds(length)
+            # [first, stop) 是可用的集内观测帧范围，动作目标有偏移时还需收紧边界。
+            if reviewed is None:
+                first, stop = self._episode_bounds(length)
+            else:
+                first, stop = episode_frame_bounds(length, columns=self.columns, window=reviewed[int(ep)])
             available = stop - first - 1
             if available < 1:
                 continue
-            if c.mode == "frame_window" and c.max_actions != -1:
-                # 按固定步长展开滑窗，可跨子任务边界；文本只由窗口起点决定。
+            if sliding:
                 frame_intervals = min(available, c.max_actions)
-                # 长 episode 只生成容得下的完整窗口；短 episode 保留一个有效短窗口。
-                window_count = max(1, (available - c.max_actions) // c.start_stride + 1)
-                for k in range(window_count):
-                    start = first + k * c.start_stride
-                    records.append((i, start, frame_intervals, self._subtask_text_id(i, start)))
+                # 从 s 读 T 步动作，最后一帧观测是 s + T，最晚只能到 stop - 1。
+                last_start = stop - 1 - frame_intervals
+                starts = range(first, last_start + 1, c.start_stride)
+                if compact:
+                    records.append((i, starts.start, frame_intervals, len(starts)))
+                else:
+                    for start in starts:
+                        records.append((i, start, frame_intervals, self._subtask_text_id(i, start)))
                 continue
             # segmented 或不限长度时按 subtask 取范围；没有合法 subtask 时使用整个 episode。
-            ranges = self.subtasks.get(i)
-            ranges = ranges if ranges is not None else np.array([[0, length, 0]])
-            for lo, hi, text_id in ranges:
-                subtask = text_id != 0
-                a, b = max(first, int(lo)), min(stop, int(hi) + int(subtask))
+            segments = [
+                (max(first, int(lo)), min(stop, int(hi) + 1), int(text_id))
+                for lo, hi, text_id in self.subtasks.get(i, ())
+            ]
+            # A reviewed segment needs two observations. With no usable label, use the episode task.
+            if not segments or (reviewed is not None and all(b - a < 2 for a, b, _ in segments)):
+                segments = [(first, stop, 0)]
+            for a, b, text_id in segments:
                 if c.max_actions == -1:
                     # 完整范围不切窗；统一由 reader 在尾部补齐到整 block。
                     if b - a > 1:
@@ -229,14 +253,20 @@ class LeRobotDataset(Dataset, ABC):
                 for start, frame_intervals in segment_windows(a, b, c.max_actions, c.overlap):
                     records.append((i, start, frame_intervals, int(text_id)))
         # 所有模式只登记真实范围；block 补齐由 plan_window/read_window 统一处理。
-        # 每行 [episode 元数据行号, 实际起点, 有效原始帧间隔数, 文本编号]；不存视频或 action 内容。
-        self.windows = np.asarray(records, dtype=np.int64).reshape(-1, 4)
-        if not len(self.windows):
+        # 前三列为集的元数据行号、起点和有效间隔数。末列在压缩索引存窗口数，在逐窗索引存文本编号。
+        indexes = np.asarray(records, dtype=np.int64).reshape(-1, 4)
+        if compact:
+            # One run per episode keeps large frame-stride-one sources practical in each worker.
+            self.window_runs = indexes
+            self.run_ends = np.cumsum(indexes[:, 3])
+        else:
+            self.windows = indexes
+        if not len(indexes):
             raise ValueError(f"No legal candidates in {self.root}")
 
     def __len__(self):
         # 返回候选窗口总数，不是 episode 数或原始帧数。
-        return len(self.windows)
+        return int(self.run_ends[-1]) if self.window_runs is not None else len(self.windows)
 
     def get_window_metadata(self, index):
         """Resolve one candidate to episode metadata, start, real intervals and caption."""
@@ -244,8 +274,15 @@ class LeRobotDataset(Dataset, ABC):
             index += len(self)
         if not 0 <= index < len(self):
             raise IndexError(index)
-        # index 直接对应一个窗口，各模式在此使用相同的读取逻辑。
-        episode_row, start, frame_intervals, text_id = map(int, self.windows[index])
+        # 压缩索引先定位该集，再用集内序号和步长还原起点。
+        if self.window_runs is None:
+            episode_row, start, frame_intervals, text_id = map(int, self.windows[index])
+        else:
+            run = int(np.searchsorted(self.run_ends, index, side="right"))
+            episode_row, first, frame_intervals, _ = map(int, self.window_runs[run])
+            local = index - (int(self.run_ends[run - 1]) if run else 0)
+            start = first + local * self.candidates.start_stride
+            text_id = self._subtask_text_id(episode_row, start)
         # 从按列存储的元数据中取出当前 episode，供 plan_window 计算文件位置。
         ep = {c: v[episode_row].item() for c, v in self.episodes.items()}
         return ep, start, frame_intervals, self.texts[text_id]
@@ -350,6 +387,7 @@ class ActionDataset(LeRobotDataset):
         resolution="256",
         viewpoint="concat_view",
         columns=None,
+        episode_window_index=None,
         candidates=None,
         geometry=None,
         seed=0,
@@ -366,6 +404,7 @@ class ActionDataset(LeRobotDataset):
     ):
         self.processor = processor
         self.columns = columns or ActionColumns()
+        self.episode_window_index = episode_window_index
         self.geometry = geometry or Geometry()
         candidates = candidates or CandidateConfig()
         candidates.validate(self.geometry)

@@ -1,0 +1,19 @@
+- source: RoboTwin_adjust_bottle
+  episode: 0
+  observations:
+  - 0
+  - 139
+  data_file: data/chunk-000/file-000.parquet
+  views:
+    head:
+      key: observation.images.cam_high
+      file: videos/observation.images.cam_high/chunk-000/file-000.mp4
+      frame_offset: 0
+    left:
+      key: observation.images.cam_left_wrist
+      file: videos/observation.images.cam_left_wrist/chunk-000/file-000.mp4
+      frame_offset: 0
+    right:
+      key: observation.images.cam_right_wrist
+      file: videos/observation.images.cam_right_wrist/chunk-000/file-000.mp4
+      frame_offset: 0

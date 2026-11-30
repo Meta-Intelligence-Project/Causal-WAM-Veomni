@@ -5,8 +5,15 @@ import hashlib
 import json
 import math
 from decimal import ROUND_CEILING, Decimal
+from pathlib import Path
 
-from ..readers.lerobot import ActionColumns, episode_frame_bounds, read_metadata
+from ..readers.lerobot import (
+    ActionColumns,
+    episode_frame_bounds,
+    read_episode_windows,
+    read_metadata,
+    select_episode_ids,
+)
 from .pipeline import resolve_source_roots, source_read_options
 
 
@@ -19,7 +26,7 @@ def _fingerprint(value):
     return hashlib.sha256(serialized.encode()).hexdigest()
 
 
-def _select_validation(episodes, ratio, seed, max_episodes):
+def _select_validation(episodes, ratio, seed, max_episodes, keep_in_train=()):
     """Select a quota from physical episode identities without consuming RNG."""
     count = (
         min(
@@ -30,8 +37,34 @@ def _select_validation(episodes, ratio, seed, max_episodes):
         if len(episodes) >= 2
         else 0
     )
+    if keep_in_train:
+        available = set(episodes).difference(keep_in_train)
+        if not set(keep_in_train).issubset(episodes) or len(available) < count:
+            raise ValueError("Required train episodes conflict with validation eligibility or quota")
+        episodes = available
     ranked = sorted(episodes, key=lambda item: (_fingerprint([SPLIT_VERSION, seed, *item]), item))
     return set(ranked[:count])
+
+
+def _fixed_episode_partitions(source, stage):
+    """Expand an explicit root-to-{train,validation} manifest for the normal eligibility check."""
+    episodes = source.get("episodes")
+    if not isinstance(episodes, dict) or not any(isinstance(ids, dict) for ids in episodes.values()):
+        return source, None
+    if stage != "action":
+        raise ValueError("Explicit train/validation episode partitions require the action stage")
+    combined, heldout = {}, set()
+    for root, groups in episodes.items():
+        if not isinstance(groups, dict) or groups.keys() != {"train", "validation"}:
+            raise ValueError("Explicit episode partitions require train and validation lists on every root")
+        if not all(isinstance(ids, list) for ids in groups.values()):
+            raise ValueError("Explicit episode partitions require train and validation lists")
+        ids = groups["train"] + groups["validation"]
+        if not ids or any(type(ep) is not int for ep in ids) or len(ids) != len(set(ids)):
+            raise ValueError("Explicit episode IDs must be integers, unique across both partitions")
+        combined[root] = ids
+        heldout.update((root, ep) for ep in groups["validation"])
+    return dict(source, episodes=combined), heldout
 
 
 def split_dataset_config(config):
@@ -41,7 +74,8 @@ def split_dataset_config(config):
     and by N-1 to retain training data. Sources with one episode stay in training.
     Individual roots may fall entirely on either side. Recompute from metadata
     on every call without payload reads, split persistence or global RNG draws.
-    Action applies target offsets; video uses the full episode frame range.
+    Action applies target offsets and accepts explicit per-root train/validation IDs
+    for subsets of a frozen release. Video uses the full episode frame range.
     """
     stage = config.get("stage", "action")
     if stage not in ("action", "video"):
@@ -64,7 +98,7 @@ def split_dataset_config(config):
     evaluation["validation"].pop("max_episodes_per_source", None)
     records, source_records, seen = [], [], set()
     for source in config["sources"]:
-        source = resolve_source_roots(source)
+        source, fixed = _fixed_episode_partitions(resolve_source_roots(source), stage)
         roots = source["roots"]
         partitions = {"train": {}, "validation": {}}
         root_records = []
@@ -73,12 +107,13 @@ def split_dataset_config(config):
             if root in seen:
                 raise ValueError(f"Automatic episode split requires unique roots across sources: {root}")
             seen.add(root)
-            selection = source_read_options(source, root).get("episodes")
+            read_options = source_read_options(source, root)
+            selection = read_options.get("episodes")
+            reviewed = (
+                read_episode_windows(root, read_options.get("episode_window_index")) if stage == "action" else None
+            )
             _, metadata = read_metadata(root)
-            known = set(map(int, metadata["episode_index"]))
-            if selection is not None and (unknown := set(selection) - known):
-                raise ValueError(f"Unknown episodes in {root}: {sorted(unknown)}")
-            selected = known if selection is None else set(selection)
+            selected = select_episode_ids(root, metadata["episode_index"], selection, reviewed)
             eligible, excluded = [], []
             for episode, start, stop in zip(
                 metadata["episode_index"], metadata["dataset_from_index"], metadata["dataset_to_index"], strict=True
@@ -86,7 +121,9 @@ def split_dataset_config(config):
                 episode, length = int(episode), int(stop - start)
                 if episode not in selected:
                     continue
-                first, stop = episode_frame_bounds(length, columns=columns)
+                first, stop = episode_frame_bounds(
+                    length, columns=columns, window=reviewed[episode] if reviewed is not None else None
+                )
                 available = stop - first - 1
                 (eligible if available >= 1 else excluded).append(episode)
             eligible.sort()
@@ -99,7 +136,19 @@ def split_dataset_config(config):
                 )
             )
         identities = [(record["root"], ep) for record in root_records for ep in record["eligible_episodes"]]
-        selected = _select_validation(identities, ratio, seed, max_episodes)
+        keep = ()
+        if stage == "action" and source.get("required_train_episodes"):
+            keep = {
+                (str(Path(root).resolve()), episode)
+                for root, ids in source["required_train_episodes"].items()
+                for episode in ids
+            }
+        if fixed is None:
+            selected = _select_validation(identities, ratio, seed, max_episodes, keep)
+        else:
+            if any(r["excluded_episodes"] for r in root_records) or not set(keep).issubset(set(identities) - fixed):
+                raise ValueError("Explicit partition conflicts with eligible or required training episodes")
+            selected = fixed
         for record in root_records:
             root = record["root"]
             record["validation_episodes"] = [ep for ep in record["eligible_episodes"] if (root, ep) in selected]
@@ -117,6 +166,8 @@ def split_dataset_config(config):
                 validation_count=sum(len(record["validation_episodes"]) for record in root_records),
             )
         )
+        if fixed is not None:
+            source_records[-1]["assignment"] = "explicit"
         for name, destination in (("train", training), ("validation", evaluation)):
             if partitions[name]:
                 child = copy.deepcopy(source)
@@ -125,6 +176,8 @@ def split_dataset_config(config):
                 if "read" in child:
                     child["read"].pop("episodes", None)
                 destination["sources"].append(child)
+    if not training["sources"] and evaluation["sources"]:
+        raise ValueError("Fixed validation assignment leaves no training episodes")
     if not evaluation["sources"]:
         raise ValueError("Automatic validation requires at least one source with two eligible episodes")
     manifest = dict(

@@ -41,7 +41,7 @@ model:
         reduce_dtype: float32
         cast_forward_inputs: false
 data:
-  train_path: configs/data/action_datasets.yaml
+  train_path: /mnt/sfs_turbo/public/datasets/robocoin/control/wam32-mask-profiles-v2/dual_pose.yaml
   # The source YAML owns sampling, validation and sources; this recipe owns sample construction.
   stage: action
   geometry:

@@ -2925,3 +2925,260 @@ def test_inference_exports_measured_gt_before_normalization_clipping(roots, monk
     )
     assert sample["action"][:, 0].eq(1.5).all()
     torch.testing.assert_close(sample["ground_truth_actions"][:, 0], torch.arange(1, 33, dtype=torch.float32))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("mode", ["frame_window", "segmented"])
+def test_reviewed_observation_window_precedes_sampling(roots, mode):
+    root = roots[0]
+    index = root / "meta/review.jsonl"
+    index.write_text(json.dumps({"episode_index": 17, "window": [8, 43]}) + "\n")
+    candidates = CandidateConfig(mode=mode, max_actions=32, use_subtask=False)
+    ds = dataset(root, candidates=candidates, episode_window_index="meta/review.jsonl")
+    starts = [ds.get_window_metadata(i)[1:3] for i in range(len(ds))]
+    expected = [(8, 32), (9, 32), (10, 32)] if mode == "frame_window" else [(8, 32), (10, 32)]
+    assert starts == expected
+    for i in range(len(ds)):
+        plan, _, _ = ds.plan_read_window(i)
+        assert 8 <= plan.start and plan.start + plan.real_actions < 43
+    index.write_text(json.dumps({"episode_index": 17, "window": [8, 10000]}) + "\n")
+    with pytest.raises(ValueError, match="exceeds episode length"):
+        dataset(root, candidates=candidates, episode_window_index="meta/review.jsonl")
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize(
+    "target_offset, expected",
+    [
+        (0, [(17, 8, 32), (17, 12, 32), (17, 16, 32), (29, 3, 7)]),
+        (2, [(17, 8, 32), (17, 12, 32), (29, 3, 6)]),
+        (-2, [(17, 10, 32), (17, 14, 32), (29, 5, 5)]),
+    ],
+)
+def test_reviewed_starts_reach_reader_in_original_episode_frames(roots, target_offset, expected):
+    from veomni.data.causal_cosmos3.readers.lerobot import ActionColumns
+
+    root = roots[0]
+    path = root / "meta/episodes/chunk-000/file-000.parquet"
+    episodes = pq.read_table(path).to_pylist()
+    episodes.append(dict(episodes[0], episode_index=29, dataset_from_index=175, dataset_to_index=216))
+    pq.write_table(pa.Table.from_pylist(episodes), path)
+    (root / "meta/review.jsonl").write_text(
+        '{"episode_index": 17, "window": [8, 49]}\n{"episode_index": 29, "window": [3, 11]}\n'
+    )
+    ds = dataset(
+        root,
+        columns=ActionColumns(target_offset=target_offset),
+        candidates=CandidateConfig(max_actions=32, start_stride=4),
+        episode_window_index="meta/review.jsonl",
+    )
+    plans = [ds.plan_read_window(i)[0] for i in range(len(ds))]
+    assert [(w.episode, w.start, w.real_actions) for w in plans] == expected
+    for w in plans:
+        ep_start = ds.episodes["data/file_from_offset"][ds.episodes["episode_index"] == w.episode].item()
+        assert w.row_start == ep_start + w.start
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_validation_keeps_rare_schema_in_training():
+    from veomni.data.causal_cosmos3.datasets.split import _select_validation
+
+    episodes = [("root", i) for i in range(10)]
+    original = _select_validation(episodes, 0.2, 73, 100)
+    required = {min(original)}
+    held = _select_validation(episodes, 0.2, 73, 100, required)
+    assert len(held) == len(original) == 2
+    assert held.isdisjoint(required)
+    assert original - required <= held
+    with pytest.raises(ValueError, match="eligibility or quota"):
+        _select_validation(episodes, 0.2, 73, 100, episodes)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_native_source_digest_is_checked_during_acceptance(tmp_path):
+    import hashlib
+
+    from scripts.causal_cosmos3.verify_action_data import read_acceptance_sources
+
+    source = tmp_path / "sources.yaml"
+    config = {"sources": [{"name": "fixture", "roots": ["example"]}]}
+    data = yaml.safe_dump(config).encode()
+    source.write_bytes(data)
+    digest = hashlib.sha256(data).hexdigest()
+    assert read_acceptance_sources(source, digest) == config
+    source.write_bytes(data + b"\n")
+    assert read_acceptance_sources(source) == config
+    with pytest.raises(ValueError, match="SHA-256 mismatch"):
+        read_acceptance_sources(source, digest)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("stage", ["action", "video"])
+def test_required_train_episodes_only_affect_action(roots, stage):
+    root = roots[0]
+    add_split_episodes(root, 10)
+    cfg = config([root], "sample_uniform", 0)
+    cfg.update(stage=stage, validation={"split_ratio": 0.2, "seed": 73})
+    original = split_dataset_config(cfg)[2]
+    held = original["roots"][0]["validation_episodes"]
+    cfg["sources"][0]["required_train_episodes"] = {str(root): [held[0]]}
+    with_guard = split_dataset_config(cfg)[2]
+    if stage == "action":
+        assert held[0] in with_guard["roots"][0]["train_episodes"]
+        assert len(with_guard["roots"][0]["validation_episodes"]) == len(held)
+    else:
+        assert with_guard == original
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_legacy_sampling_metadata_is_checked_only_at_acceptance(roots):
+    from scripts.causal_cosmos3.verify_action_data import check_statistics_windows
+    from veomni.data.causal_cosmos3.datasets.pipeline import build_dataset
+
+    cfg = config(roots, "sample_uniform", 0)
+    source = cfg["sources"][1]
+    stats = source["statistics"]
+    stats["provenance"] = {"candidates": {"max_actions": 42}}
+    (roots[1] / "stats.json").write_text(json.dumps(stats))
+    source["statistics"] = "{root}/stats.json"
+    assert len(build_dataset(cfg, tokenize)) > 0
+    with pytest.raises(ValueError, match="source1: statistics max_actions=42, configured 32"):
+        check_statistics_windows(cfg)
+    source["candidates"] = {"max_actions": 42}
+    check_statistics_windows(cfg)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_action_evidence_catches_time_shift_and_wrong_numbers(roots):
+    from scripts.causal_cosmos3.verify_action_data import check_actions, check_window
+    from veomni.data.causal_cosmos3.readers.lerobot import ActionColumns
+
+    root = roots[0]
+    path = root / "data/chunk-000/file-000.parquet"
+    t = pq.read_table(path)
+    t = t.append_column("frame_index", pa.array(range(len(t)))).append_column("episode_index", pa.array([17] * len(t)))
+    pq.write_table(t, path, row_group_size=11)
+    columns = ActionColumns(target="state_unified", target_mask="mask_state", target_offset=1)
+    (root / "bounds.jsonl").write_text('{"episode_index":17,"window":[4,31]}\n')
+    ds = dataset(
+        root, columns=columns, episode_window_index="bounds.jsonl", candidates=CandidateConfig(max_actions=32)
+    )
+    sample = ds.make_sample(0, mode="policy", history=1)
+    source = dict(statistics=statistics())
+    case = dict(data_file=str(path.relative_to(root)), observations=[4, 31], target_equals_next_state=True)
+    check_window(sample, ds, case["observations"], columns)
+    check_actions(sample, case, source, ds.geometry, columns)
+    with pytest.raises(AssertionError):
+        check_window(sample, ds, [5, 31], columns)
+    sample["action"][0, 0] += 0.1
+    with pytest.raises(AssertionError, match="action"):
+        check_actions(sample, case, source, ds.geometry, columns)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_train_mask_guards_cover_rare_state_and_action_separately():
+    from scripts.causal_cosmos3.datasets.train_coverage import required_train_episodes_for_masks
+    from veomni.data.causal_cosmos3.datasets.split import _select_validation
+
+    keys = [("/example", i) for i in range(8)]
+    held = sorted(_select_validation(keys, 0.25, 73, 100))
+    masks = {k: [[True, False], [True, False]] for k in keys}
+    masks[held[0]][0][1] = True
+    masks[held[1]][1][1] = True
+    guards = required_train_episodes_for_masks(masks, split_ratio=0.25, seed=73, max_episodes_per_source=100)
+    assert guards == set(held)
+    new_held = _select_validation(keys, 0.25, 73, 100, guards)
+    assert not new_held & guards and len(new_held) == len(held)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_robocoin_adapter_rejects_reviewed_camera_offset_drift(roots):
+    from scripts.causal_cosmos3.datasets.robocoin.prepare_sources import camera_roles
+
+    root = roots[0]
+    info = json.loads((root / "meta/info.json").read_text())
+    path = next((root / "meta/episodes").glob("*/*.parquet"))
+    table = (
+        pq.read_table(path)
+        .append_column("length", pa.array([75]))
+        .append_column("videos/cam/frame_offset", pa.array([0]))
+    )
+    pq.write_table(table, path)
+    view = {"path": "videos/cam/0/0.mp4", "frame_offset": 0}
+    rows = {17: {"window": [2, 71], "views": [view, None, None]}}
+    assert camera_roles(root, rows, info) == {"head": "cam"}
+    view["frame_offset"] = 1
+    with pytest.raises(ValueError, match="reviewed cameras"):
+        camera_roles(root, rows, info)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_profile_subset_inherits_parent_split(roots):
+    for root in roots:
+        add_split_episodes(root, 10)
+    cfg = config(roots, "sample_uniform", 0)
+    cfg["validation"] = dict(split_ratio=0.2, seed=73)
+    parent = {row["root"]: row for row in split_dataset_config(cfg)[2]["roots"]}
+    # This slice has a source entirely in validation and one entirely in training.
+    for i, src in enumerate(cfg["sources"]):
+        (root,) = src["roots"]
+        ids = parent[root]["validation_episodes" if i == 0 else "train_episodes"][:1]
+        src["episodes"] = {root: {"train": [] if i == 0 else ids, "validation": ids if i == 0 else []}}
+    train, val, child = split_dataset_config(cfg)
+    assert (child["train_count"], child["validation_count"]) == (1, 1)
+    assert [src["name"] for src in train["sources"]] == ["source1"]
+    assert [src["name"] for src in val["sources"]] == ["source0"]
+    for row in child["roots"]:
+        for key in ("train_episodes", "validation_episodes"):
+            assert set(row[key]) <= set(parent[row["root"]][key])
+    cfg["sources"][0]["episodes"][str(roots[0])]["train"] = list(val["sources"][0]["episodes"][str(roots[0])])
+    with pytest.raises(ValueError, match="unique across both partitions"):
+        split_dataset_config(cfg)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_mask_profile_arm_tool_and_rotation_groups():
+    from scripts.causal_cosmos3.datasets.robocoin.mask_profiles import classify
+
+    joints6 = 63 | (63 << 7)
+    xyz = (7 << 14) | (7 << 21)
+    quat = (15 << 17) | (15 << 24)
+    grips = 3 << 28
+    hands = 4095 << 30
+    assert classify(joints6 | xyz | quat | grips, [6, 6]) == "dual_pose_gripper"
+    assert classify(joints6 | xyz | quat, [6, 6]) == "dual_pose_no_tool"
+    assert classify(joints6 | xyz | hands, [6, 6]) == "dual_position_hand"
+    assert classify(63 | (7 << 14), [6, 6]) == "single_position_no_tool"
+    assert classify(joints6 | (7 << 14), [6, 6]) == "mixed"
+    assert classify(joints6 | xyz | quat | grips, [7, 7]) == "mixed"
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("maximum", [32, -1])
+def test_reviewed_subtasks_fall_back_to_episode_task(roots, maximum):
+    root = roots[0]
+    # The labelled subtask ends at 20: a single shared observation cannot supervise an action.
+    annotations = dict(episode_index=17, action_config=[dict(start_frame=0, end_frame=20, action_text="first")])
+    (root / "meta/episodes.jsonl").write_text(json.dumps(annotations))
+    index = root / "meta/review.jsonl"
+    candidates = CandidateConfig(mode="segmented", max_actions=maximum)
+    for lo, expected in ((20, (20, 12, "")), (16, (16, 4, "first"))):
+        index.write_text(json.dumps({"episode_index": 17, "window": [lo, 33]}))
+        ds = dataset(root, candidates=candidates, episode_window_index="meta/review.jsonl")
+        assert len(ds) == 1
+        assert ds.get_window_metadata(0)[1:] == expected
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize(
+    "maximum, field, value", [(32, "overlap", 31), (32, "use_subtask", False), (-1, "use_subtask", False)]
+)
+def test_statistics_check_segment_boundaries(maximum, field, value):
+    from scripts.causal_cosmos3.verify_action_data import check_statistics_windows
+
+    source = {"name": "fixture", "statistics": {"provenance": {"candidates": {field: value}}}}
+    config = {"sources": [source], "candidates": {"mode": "segmented", "max_actions": maximum}}
+    with pytest.raises(ValueError, match=f"statistics {field}"):
+        check_statistics_windows(config)
+    source["candidates"] = {field: value}
+    check_statistics_windows(config)

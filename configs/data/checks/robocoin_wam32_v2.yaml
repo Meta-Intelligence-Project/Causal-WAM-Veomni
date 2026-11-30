@@ -1,0 +1,60 @@
+# Fixed source frames and camera offsets for the episode-targets-v2 release.
+- source: Agilex_Cobot_Magic_close_drawer_top
+  episode: 3
+  observations:
+  - 53
+  - 230
+  data_file: data/chunk-000/file-000.parquet
+  views:
+    head:
+      key: observation.images.head
+      file: videos/observation.images.head/chunk-000/file-000.mp4
+      frame_offset: 735
+    left:
+      key: observation.images.right_wrist
+      file: videos/observation.images.right_wrist/chunk-000/file-000.mp4
+      frame_offset: 735
+    right:
+      key: observation.images.left_wrist
+      file: videos/observation.images.left_wrist/chunk-000/file-000.mp4
+      frame_offset: 735
+  stats_sha256: f33b0611dba804ffedab8784b878162ea8eed3092acaccb1909ce28bca41d093
+- source: AIRBOT_MMK2_beauty_sponge_and_cake_to_place
+  episode: 2
+  observations:
+  - 0
+  - 148
+  data_file: data/chunk-000/file-000.parquet
+  views:
+    head:
+      key: observation.images.head
+      file: videos/observation.images.head/chunk-000/file-000.mp4
+      frame_offset: 396
+    left:
+      key: observation.images.left_wrist
+      file: videos/observation.images.left_wrist/chunk-000/file-000.mp4
+      frame_offset: 396
+    right:
+      key: observation.images.right_wrist
+      file: videos/observation.images.right_wrist/chunk-000/file-000.mp4
+      frame_offset: 396
+  stats_sha256: 31e93418d9291fa8c5e91814e96b34e539bd77013cb41c2b49878cbe3d954a44
+  target_equals_next_state: true
+  probe:
+    start: 0
+    step: 33
+    dim: 4
+    normalized: 0.0405955
+- source: G1edu-u3_little_tray_storage_apple_b
+  episode: 0
+  observations:
+  - 0
+  - 226
+  data_file: data/chunk-000/file-000.parquet
+  views:
+    head:
+      key: observation.images.head
+      file: videos/observation.images.head/chunk-000/file-000.mp4
+      frame_offset: 0
+  stats_sha256: 9e936e8fb8231d95cb455c4f46e7b92719019de0440d69486d4588b3d6e381b0
+  target_equals_next_state: true

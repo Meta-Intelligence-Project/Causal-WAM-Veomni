@@ -79,18 +79,20 @@ Causal-WAM-Veomni/
 └── vae/               # 训练 VAE
 ```
 
-先修改以下两份 YAML：
+action 配方默认读取 RoboCOIN 双臂完整位姿。下表列出配方字段，以及自定义源 YAML 时使用的字段。
 
 | 配置文件 | 字段 | 修改内容 |
 | --- | --- | --- |
 | `configs/dit/causal_cosmos3_edge_action.yaml` | `model.model_path` | 完整预训练目录；当前机器可用 `/mnt/sfs_turbo/public/ckpts/Cosmos/Cosmos3-Edge` |
 | 同上 | `model.config_path` / `model.condition_model_path` | 网络结构 / condition JSON；换 Nano、Super 时同步更换结构和权重 |
-| 同上 | `data.train_path` | 数据源 YAML 路径 |
+| 同上 | `data.train_path` | 默认为共享发布的 `wam32-mask-profiles-v2/dual_pose.yaml`；可通过 CLI 指向其他源 YAML |
 | 同上 | `train.checkpoint.output_dir` | 本次训练输出目录 |
-| `configs/data/action_datasets.yaml` | `sources[].roots` | LeRobot v3 数据集根目录，支持列表和 glob |
+| 自定义源 YAML（示例 `configs/data/action_datasets.yaml`） | `sources[].roots` | LeRobot v3 数据集根目录，支持列表和 glob |
 | 同上 | `sources[].statistics` | 实测动作归一化统计；支持 `'{root}/meta/causal_action_stats.json'` |
 | 同上 | `sources[].cameras` | 可选；省略时按 OpenWAM 命名规则从 `meta/info.json` 自动选 head/left/right，也可显式覆盖 |
 | 同上 | `sources[].columns` | state、target、mask 列及 `target_offset`；按机器人数据语义配置 |
+
+**接入新的 action 数据集。** 数据供给方提供标准数据和原生 WAM 源 YAML。现有配置无法表达的读取语义可通过可选字段扩展 dataloader，旧配置沿用原行为。全量 RoboCOIN 使用 `--data.train_path /mnt/sfs_turbo/public/datasets/robocoin/control/wam32-episode-targets-v2/action_datasets.yaml`。同一入口可选按有效 mask 分组的 RoboCOIN 清单，沿用全量训练与验证归属。通用验收命令使用真实 batch 对齐审核窗口、相机像素和动作。详见[数据集接入与复核](docs/data/causal_cosmos3/action_dataset_onboarding.md)。
 
 数据 YAML 只配置 `sampling / validation / sources`；`stage / geometry / candidates / sample` 在 DiT YAML 的 `data` 块中配置。入口函数组装完整数据配置后显式传给 Trainer；输出目录的 `dataset_config.yaml` 保存组装结果，`veomni_cli.yaml` 保存框架参数。
 

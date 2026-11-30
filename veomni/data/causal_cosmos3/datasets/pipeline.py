@@ -81,6 +81,8 @@ def source_read_options(source, root):
         selection = source["episodes"]
         if isinstance(selection, dict):
             selection = selection[root]
+        if isinstance(selection, dict):
+            raise ValueError("Call split_dataset_config before building explicit train/validation episode partitions")
         options["episodes"] = selection
     if (selection := options.get("episodes")) is not None:
         if not isinstance(selection, list) or not selection or any(type(ep) is not int for ep in selection):

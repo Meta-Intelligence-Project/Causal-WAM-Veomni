@@ -17,7 +17,10 @@ export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 export WANDB_MODE=offline
 
 MODEL_PATH="${MODEL_PATH:-/mnt/sfs_turbo/public/ckpts/Cosmos/Cosmos3-Edge}"
-DATA_CONFIG="${DATA_CONFIG:-configs/data/action_datasets.yaml}"
+# Inherit the recipe by default. Explicit CLI arguments still take precedence over DATA_CONFIG.
+if [[ -n "${DATA_CONFIG:-}" ]]; then
+    set -- --data.train_path "$DATA_CONFIG" "$@"
+fi
 OUTPUT_DIR="${OUTPUT_DIR:-outputs/causal_cosmos3_action_sample}"
 export WANDB_DIR="${WANDB_DIR:-$OUTPUT_DIR}"
 mkdir -p "$WANDB_DIR"
@@ -26,7 +29,6 @@ DP_SHARD_SIZE="${DP_SHARD_SIZE:-$NPROC_PER_NODE}"
 exec bash "$REPO_ROOT/train.sh" tasks/train_causal_cosmos3.py \
     configs/dit/causal_cosmos3_edge_action.yaml \
     --model.model_path "$MODEL_PATH" \
-    --data.train_path "$DATA_CONFIG" \
     --model.accelerator.dp_shard_size "$DP_SHARD_SIZE" \
     --train.checkpoint.output_dir "$OUTPUT_DIR" \
     "$@"
