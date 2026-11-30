@@ -42,6 +42,88 @@ def frame(index):
     }
 
 
+@pytest.fixture
+def measured_piper():
+    def arm(pose):
+        return SimpleNamespace(get_flange_pose=lambda: SimpleNamespace(msg=pose))
+
+    def gripper(width):
+        return SimpleNamespace(
+            get_gripper_status=lambda: SimpleNamespace(msg=SimpleNamespace(mode="width", value=width))
+        )
+
+    return SimpleNamespace(
+        get_joint_angles=lambda: np.arange(12) / 10,
+        robot_l=arm([0.05, -0.02, 0.20, 0, 0, np.pi / 2]),
+        robot_r=arm([0.30, 0.10, 0.40, 0, 0, 0]),
+        gripper_l=gripper(0.03),
+        gripper_r=gripper(0.06),
+    )
+
+
+@pytest.mark.parametrize("position_scale", [None, 1.0, 1000.0])
+def test_piper_eef_positions_use_dataset_units(measured_piper, position_scale):
+    from tasks.client_server.client.piper.protocol import cosmos_state
+
+    kwargs = {} if position_scale is None else dict(position_scale=position_scale)
+    state = cosmos_state(measured_piper, **kwargs)
+    scale = 1.0 if position_scale is None else position_scale
+    left_q = [0, 0, np.sqrt(0.5), np.sqrt(0.5)]
+    right_q = [0, 0, 0, 1]
+    np.testing.assert_allclose(state["endpose"]["left_endpose"], [0.05 * scale, -0.02 * scale, 0.20 * scale, *left_q])
+    np.testing.assert_allclose(state["endpose"]["right_endpose"], [0.30 * scale, 0.10 * scale, 0.40 * scale, *right_q])
+    np.testing.assert_allclose(state["joint_action"]["left_arm"], np.arange(6) / 10)
+    np.testing.assert_allclose(state["joint_action"]["right_arm"], np.arange(6, 12) / 10)
+    assert state["joint_action"]["left_gripper"] == 0.03
+    assert state["joint_action"]["right_gripper"] == 0.06
+
+    # Independent absolute targets catch a matching error in upload and decode.
+    p = protocol()
+    p.cfg.control_mode = "eef"
+    p.cfg.eef_position_scale = scale
+    target = [0.05 * scale, -0.02 * scale, 0.20 * scale, *left_q, 0.03]
+    target += [0.30 * scale, 0.10 * scale, 0.40 * scale, *right_q, 0.06]
+    result = dict(action=dict(eef=np.tile(target, (32, 1))), execute_steps=32)
+    actions, start, count = p.plan(result, first=True, remaining=32)
+    expected = [0.05, -0.02, 0.20, 0, 0, np.pi / 2, 0.03, 0.30, 0.10, 0.40, 0, 0, 0, 0.06]
+    np.testing.assert_allclose(actions, np.tile(expected, (32, 1)), atol=1e-15)
+    assert (start, count) == (0, 32)
+
+
+@pytest.mark.parametrize("position_scale", [None, 1.0, 1000.0])
+def test_piper_configuration_position_units(tmp_path, measured_piper, position_scale):
+    import json
+
+    from tasks.client_server.client.piper.__main__ import configuration
+    from tasks.client_server.client.piper.protocol import cosmos_state
+
+    config_file = tmp_path / "client.json"
+    client = {} if position_scale is None else dict(eef_position_scale=position_scale)
+    config_file.write_text(json.dumps(dict(client=client)))
+    args = SimpleNamespace(
+        config_file=str(config_file),
+        control_mode=None,
+        prompt="pick cable",
+        max_chunks=None,
+        host=None,
+        port=None,
+        output=None,
+    )
+    hardware = SimpleNamespace(
+        CONFIG_MAP=dict(
+            movej=lambda: SimpleNamespace(
+                can_left="left", can_right="right", max_chunks=32, action_dt=0.025, wait_tol_deg=3
+            )
+        )
+    )
+    cfg = configuration(args, hardware)
+    assert cfg.control_mode == "movej"
+    # Joint control also uploads EEF state; omitted configuration must use metres.
+    state = cosmos_state(measured_piper, cfg.eef_position_scale)
+    expected = [50, -20, 200] if position_scale == 1000 else [0.05, -0.02, 0.20]
+    np.testing.assert_allclose(state["endpose"]["left_endpose"][:3], expected)
+
+
 def test_piper_full_block_feedback_and_reset():
     p = protocol()
     p.reset()

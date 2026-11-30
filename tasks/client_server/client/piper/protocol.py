@@ -91,8 +91,8 @@ class RunReport:
             temp.replace(self.path)
 
 
-def cosmos_state(piper, position_scale=1000.0):
-    """Read Lingbot joint feedback and the EEF/gripper fields Cosmos requires."""
+def cosmos_state(piper, position_scale=1.0):
+    """Read joint/gripper feedback and EEFs in dataset units (metres by default)."""
     from scipy.spatial.transform import Rotation
 
     joints = np.asarray(piper.get_joint_angles(), dtype=float)
@@ -108,7 +108,7 @@ def cosmos_state(piper, position_scale=1000.0):
         xyzrpy = np.asarray(pose.msg)
         state["joint_action"][side + "_arm"] = joints[index * 6 : (index + 1) * 6].tolist()
         state["joint_action"][side + "_gripper"] = float(grip.msg.value)
-        # Old Piper SDK EEF positions were mm; pyAgxArm reports metres.
+        # pyAgxArm reports metres; legacy mm checkpoints explicitly use scale=1000.
         state["endpose"][side + "_endpose"] = (xyzrpy[:3] * position_scale).tolist() + Rotation.from_euler(
             "xyz", xyzrpy[3:]
         ).as_quat().tolist()

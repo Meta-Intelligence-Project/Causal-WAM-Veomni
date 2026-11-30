@@ -93,7 +93,7 @@ def configuration(args, hardware):
         right_gripper_scale=0.9,
         gripper_close_threshold=0.02,
         save_prediction_video=False,
-        eef_position_scale=1000.0,
+        eef_position_scale=1.0,
         server_port=8000,
         cpv_acc=0.5,
         cpv_dcc=0.5,

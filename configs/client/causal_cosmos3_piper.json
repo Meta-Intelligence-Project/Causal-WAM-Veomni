@@ -22,7 +22,7 @@
     "left_gripper_scale": 0.8,
     "right_gripper_scale": 0.9,
     "gripper_close_threshold": 0.02,
-    "eef_position_scale": 1000.0,
+    "eef_position_scale": 1.0,
     "save_prediction_video": false
   }
 }
