@@ -143,6 +143,14 @@ veomni/
 └── utils/              Shared utilities (logging, device, constants, helpers)
 ```
 
+Causal Cosmos3 training optionally applies source-YAML `train_episode_fraction`
+after the validation split: `datasets/split.py::sample_training_episodes` keeps
+at least one eligible episode per training root, rounding the fraction down.
+Membership is fixed by `train.seed`, resolved root and episode ID across ranks,
+workers, epochs and restarts with unchanged inputs. Omitted/1.0 keeps the full
+pool; validation and optimizer step counts are unaffected. The Action source
+config enables 0.5.
+
 Causal Cosmos3 source resolution (`datasets/pipeline.py::resolve_source_roots`) accepts
 directories, directory globs and explicit JSON manifests in the existing `roots`
 list. Manifests supply `lerobot_path` and episode-ID whitelists; both dataset

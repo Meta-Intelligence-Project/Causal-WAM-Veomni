@@ -3,6 +3,7 @@
 import copy
 import hashlib
 import json
+import logging
 import math
 from decimal import ROUND_CEILING, Decimal
 
@@ -11,6 +12,7 @@ from .pipeline import resolve_source_roots, source_read_options
 
 
 SPLIT_VERSION = "causal-cosmos3-episode-split-v3"
+logger = logging.getLogger(__name__)
 
 
 def _fingerprint(value):
@@ -140,3 +142,64 @@ def split_dataset_config(config):
     )
     manifest["split_id"] = _fingerprint(manifest)
     return training, evaluation, manifest
+
+
+def sample_training_episodes(config, *, seed):
+    """Select a fixed fraction of eligible training episodes independently per root.
+
+    Call after the optional validation split, on the training configuration only.
+    Membership depends on seed/root/episode, never rank, worker or epoch. Keep at
+    least one eligible episode per root; metadata reads never load payloads.
+    """
+    fraction = config.get("train_episode_fraction", 1.0)
+    if type(fraction) not in (int, float) or not math.isfinite(fraction) or not 0 < fraction <= 1:
+        raise ValueError("train_episode_fraction must be a finite number in (0, 1]")
+    if fraction == 1:
+        return config
+    if type(seed) is not int or not 0 <= seed < 2**63:
+        raise ValueError("Training episode seed must be an integer in [0, 2**63)")
+    stage = config.get("stage", "action")
+    if stage not in ("action", "video"):
+        raise ValueError("stage must be action or video")
+    sampled = copy.deepcopy(config)
+    sampled["sources"] = []
+    for source in config["sources"]:
+        source = resolve_source_roots(copy.deepcopy(source))
+        columns = ActionColumns(**source.get("columns", {})) if stage == "action" else None
+        selections = {}
+        for root in source["roots"]:
+            selection = source_read_options(source, root).get("episodes")
+            _, metadata = read_metadata(root)
+            known = set(map(int, metadata["episode_index"]))
+            if selection is not None and (unknown := set(selection) - known):
+                raise ValueError(f"Unknown episodes in {root}: {sorted(unknown)}")
+            selected = known if selection is None else set(selection)
+            eligible = []
+            for episode, start, stop in zip(
+                metadata["episode_index"], metadata["dataset_from_index"], metadata["dataset_to_index"], strict=True
+            ):
+                episode = int(episode)
+                first, end = episode_frame_bounds(int(stop - start), columns=columns)
+                if episode in selected and end - first >= 2:
+                    eligible.append(episode)
+            if not eligible:
+                raise ValueError(f"No eligible training episodes in {root}")
+            count = max(1, int(Decimal(str(fraction)) * len(eligible)))
+            ranked = sorted(
+                eligible, key=lambda ep: (_fingerprint(["causal-cosmos3-training-sample-v1", seed, root, ep]), ep)
+            )
+            selections[root] = sorted(ranked[:count])
+            logger.info(
+                "Training episode selection source=%s root=%s: %s/%s (fraction=%s, seed=%s)",
+                source["name"],
+                root,
+                count,
+                len(eligible),
+                fraction,
+                seed,
+            )
+        source["episodes"] = selections
+        if "read" in source:
+            source["read"].pop("episodes", None)
+        sampled["sources"].append(source)
+    return sampled

@@ -28,7 +28,7 @@ from veomni.data.causal_cosmos3 import (
 )
 from veomni.data.causal_cosmos3.datasets.dataset import segment_windows
 from veomni.data.causal_cosmos3.datasets.pipeline import ActionBatchingStrategy, build_dataset, resolve_source_roots
-from veomni.data.causal_cosmos3.datasets.split import split_dataset_config
+from veomni.data.causal_cosmos3.datasets.split import sample_training_episodes, split_dataset_config
 from veomni.data.causal_cosmos3.datasets.validation import (
     dataset_subsets,
     fingerprint,
@@ -2925,3 +2925,150 @@ def test_inference_exports_measured_gt_before_normalization_clipping(roots, monk
     )
     assert sample["action"][:, 0].eq(1.5).all()
     torch.testing.assert_close(sample["ground_truth_actions"][:, 0], torch.arange(1, 33, dtype=torch.float32))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("stage", ["action", "video"])
+@pytest.mark.parametrize("selection", ["all", "source", "read", "mapping", "json"])
+def test_training_episode_fraction_respects_selections(roots, tmp_path, stage, selection):
+    ids = {str(root): add_split_episodes(root, 10) for root in roots}
+    cfg = config(roots[:1], "sample_uniform", 0)
+    cfg.update(stage=stage, train_episode_fraction=0.5)
+    source = cfg["sources"][0]
+    source["roots"] = list(ids)
+    if selection != "all":
+        ids = {root: episodes[::2] for root, episodes in ids.items()}
+        if selection == "source":
+            source["episodes"] = next(iter(ids.values()))
+        elif selection == "read":
+            source["read"] = dict(episodes=next(iter(ids.values())), decode_threads=1)
+        elif selection == "mapping":
+            source["episodes"] = ids
+        else:
+            source["roots"] = [write_source_manifest(tmp_path / "selected.json", ids)]
+    original = copy.deepcopy(cfg)
+    sampled = sample_training_episodes(cfg, seed=42)
+    assert cfg == original
+    selected = sampled["sources"][0]["episodes"]
+    for root, episodes in ids.items():
+        assert len(selected[root]) == len(episodes) // 2
+        assert set(selected[root]) <= set(episodes)
+        assert selected[root] == sorted(set(selected[root]))
+    assert "episodes" not in sampled["sources"][0].get("read", {})
+    if selection == "read":
+        assert sampled["sources"][0]["read"]["decode_threads"] == 1
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_training_episode_fraction_is_stable_and_does_not_consume_rng(roots):
+    import random
+
+    for root in roots:
+        add_split_episodes(root, 30)
+    cfg = config(roots, "sample_uniform", 0)
+    cfg["train_episode_fraction"] = 0.5
+    python_rng, numpy_rng = random.getstate(), np.random.get_state()
+    sampled = sample_training_episodes(cfg, seed=42)
+    assert sample_training_episodes(cfg, seed=42) == sampled
+    assert sample_training_episodes(cfg, seed=43) != sampled
+    reordered = copy.deepcopy(cfg)
+    reordered["sources"].reverse()
+    assert sample_training_episodes(reordered, seed=42)["sources"] == sampled["sources"][::-1]
+    assert random.getstate() == python_rng
+    np.testing.assert_equal(np.random.get_state(), numpy_rng)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("count,fraction,expected", [(1, 0.5, 1), (3, 0.5, 1), (10, 0.5, 5), (100, 0.29, 29)])
+def test_training_episode_fraction_rounding(roots, count, fraction, expected):
+    add_split_episodes(roots[0], count)
+    cfg = config(roots[:1], "sample_uniform", 0)
+    cfg["train_episode_fraction"] = fraction
+    selected = sample_training_episodes(cfg, seed=42)["sources"][0]["episodes"][str(roots[0])]
+    assert len(selected) == expected
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("fraction", [0, -0.5, 1.01, True, None, "0.5", float("nan"), float("inf")])
+def test_training_episode_fraction_rejects_invalid_values(fraction):
+    with pytest.raises(ValueError, match="train_episode_fraction"):
+        sample_training_episodes(dict(train_episode_fraction=fraction), seed=42)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("options", [{}, {"train_episode_fraction": 1.0}])
+def test_training_episode_fraction_default_does_not_resolve_or_read(options):
+    cfg = dict(sources=[dict(roots=["/not/a/dataset"])], **options)
+    assert sample_training_episodes(cfg, seed=42) is cfg
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_training_episode_fraction_rejects_unknown_ids_before_sampling(roots):
+    cfg = config(roots[:1], "sample_uniform", 0)
+    cfg["train_episode_fraction"] = 0.5
+    cfg["sources"][0]["episodes"] = [17, 999]
+    with pytest.raises(ValueError, match="Unknown episodes.*999"):
+        sample_training_episodes(cfg, seed=42)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("stage,expected", [("action", [103]), ("video", [100, 103])])
+def test_training_episode_fraction_uses_stage_frame_bounds(roots, stage, expected):
+    ids = add_split_episodes(roots[0], 4)
+    path = roots[0] / "meta/episodes/chunk-000/file-000.parquet"
+    records = pq.read_table(path).to_pylist()
+    for record, length in zip(records, (2, 3, 4, 1), strict=True):
+        record["dataset_to_index"] = record["dataset_from_index"] + length
+    pq.write_table(pa.Table.from_pylist(records), path)
+    cfg = config(roots[:1], "sample_uniform", 0)
+    cfg.update(stage=stage, train_episode_fraction=0.5)
+    cfg["sources"][0].update(episodes=ids[:2], columns=dict(target_offset=2))
+    # Action's first selected episode is too short after target-offset trimming.
+    selected = sample_training_episodes(cfg, seed=42)["sources"][0]["episodes"][str(roots[0])]
+    assert len(selected) == 1 and set(selected) <= set(expected)
+    cfg["sources"][0]["episodes"] = [ids[-1]]
+    with pytest.raises(ValueError, match="No eligible training episodes"):
+        sample_training_episodes(cfg, seed=42)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("stage", ["action", "video"])
+@pytest.mark.parametrize("sampling", ["sample_uniform", "source_weighted"])
+@pytest.mark.parametrize("validation", [False, True])
+def test_trainer_training_episode_fraction_preserves_validation_and_steps(
+    tmp_path, roots, monkeypatch, stage, sampling, validation
+):
+    for root, count in zip(roots, (20, 7), strict=True):
+        add_split_episodes(root, count)
+    args, cfg = action_args(tmp_path, roots[:1], monkeypatch, sampling)
+    cfg["sources"][0]["roots"] = [str(root) for root in roots]
+    cfg.update(stage=stage, train_episode_fraction=0.5)
+    if stage == "video":
+        args.model.model_config.update(action_interface="none", state_dim=0)
+    if validation:
+        cfg["validation"] = dict(split_ratio=0.2, seed=73)
+        baseline, evaluation, _ = split_dataset_config(cfg)
+        expected_validation = _split_episode_keys(build_dataset(evaluation, tokenize))
+    else:
+        baseline = cfg
+        expected_validation = set()
+    full = {ds.root: ds.selected_episodes for ds in _split_subsets(build_dataset(baseline, tokenize))}
+    # Exercise the real dataset hook without model/validation-runtime construction.
+    trainer = CausalCosmos3Trainer.__new__(CausalCosmos3Trainer)
+    trainer.dataset_config = copy.deepcopy(cfg)
+    trainer.base = SimpleNamespace(args=args, data_transform=tokenize)
+    trainer._build_dataset()
+    for ds in _split_subsets(trainer.base.train_dataset):
+        assert len(ds.selected_episodes) == max(1, len(full[ds.root]) // 2)
+        assert ds.selected_episodes <= full[ds.root]
+    actual_validation = (
+        _split_episode_keys(trainer.base.validation_dataset) if trainer.base.validation_dataset is not None else set()
+    )
+    assert actual_validation == expected_validation
+    train_keys = _split_episode_keys(trainer.base.train_dataset)
+    assert train_keys.isdisjoint(actual_validation)
+    assert trainer.base.train_steps == args.train_steps == 3
+    # Rebuilding on another DP rank keeps the same global episode pool.
+    patch_rank(monkeypatch, 1)
+    rebuilt = build_dataset(sample_training_episodes(baseline, seed=args.train.seed), tokenize)
+    assert _split_episode_keys(rebuilt) == train_keys

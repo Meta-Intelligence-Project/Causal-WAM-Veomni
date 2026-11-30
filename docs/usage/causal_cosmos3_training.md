@@ -144,7 +144,7 @@ stage. Condition, Packing, model loss and the validation executor support both
 stages. `parse_causal_cosmos3_args()` in `tasks/train_causal_cosmos3.py` reads
 the DiT recipe and CLI overrides, extracts `data.stage`, `data.geometry`,
 `data.candidates` and `data.sample`, and loads the source YAML once. Configure
-`sampling`, optional `validation`, and `sources` in that file; keep experiment
+`sampling`, optional `validation` and `train_episode_fraction`, and `sources` in that file; keep experiment
 parameters in the DiT recipe. The function returns `(args, dataset_config)`
 using the existing DiT argument classes and sets
 `model.condition_model_cfg.stage` from the recipe's `data.stage`.
@@ -304,7 +304,7 @@ sample may still form a singleton pack; this setting is not a hard memory
 limit. `data.dyn_bsz_buffer_size` controls packing lookahead.
 Cosmos3 source YAML has its own schema; the causal trainer disables the
 generic text multisource tracker that expects a `names` field.
-It owns only `sampling`, `validation` and `sources`. The DiT recipe owns
+It owns `sampling`, `validation`, `train_episode_fraction` and `sources`. The DiT recipe owns
 `data.stage`, `data.geometry`, `data.candidates`, `data.sample`, packing and
 dataloader options, plus the optimizer-step, accumulation and seed settings in
 `train`. Set `stage`, `geometry`, `candidates` and `sample` directly in the DiT
@@ -485,11 +485,11 @@ rank and world size do not change membership. Source names must be unique,
 and the same physical root cannot occur twice across automatic-split sources.
 Copies at different paths are not detected as duplicates.
 
-The trainer uses the held-out episodes' exact complement for training. It
+By default, the trainer uses the held-out episodes' exact complement for training. It
 retains the held-out source configuration as `trainer.base.validation_config`
 and the split summary as `trainer.base.episode_split_manifest`. When
 `validation.split_ratio` is absent, all configured episodes remain available
-for training and `validation_config` is `None`. With a held-out dataset, the
+before optional training subsampling, and `validation_config` is `None`. With a held-out dataset, the
 Cosmos3 evaluation callback computes the selected stage's validation loss at the
 configured cadence. Validation and Condition stages must match; validation does
 not change the Condition stage automatically.
@@ -522,6 +522,48 @@ or checkpoint sidecar is read or written; old `data_split.json` files are
 ignored. The in-memory summary records per-source/root counts, episode
 membership and a split ID. Dataset-construction errors are synchronized across
 the model's DP group.
+
+## Fixed training episode subsampling
+
+Set `train_episode_fraction` in the source YAML referenced by `data.train_path`:
+
+```yaml
+sampling: sample_uniform
+train_episode_fraction: 0.5
+# Keep validation and sources as configured.
+```
+
+[`CausalCosmos3Trainer._build_dataset`](../../veomni/trainer/causal_cosmos3.py#L165)
+calls [`sample_training_episodes`](../../veomni/data/causal_cosmos3/datasets/split.py#L147)
+after the optional validation split and before building training windows. For each
+resolved LeRobot root with N eligible training episodes, it selects
+`max(1, floor(N * train_episode_fraction))` episodes without replacement. The
+fraction must be a finite number in `(0, 1]`; omitting it or setting `1.0` preserves
+the full training pool. The checked-in Action source config enables `0.5`.
+This is an episode fraction, not a window, frame or token fraction. Odd episode
+counts round down; a root with one eligible episode retains it.
+
+Selection respects existing JSON manifests, `source.episodes` mappings/lists and
+`read.episodes` lists. Eligibility uses the same readable frame bounds as the
+validation split, including Action target offsets. A root with no eligible
+selected episodes fails explicitly. Both Action and Video stages and both source
+sampling modes use the same selection. Validation membership and enumeration
+are unchanged, and subsampling also works with validation disabled. A root
+assigned entirely to validation has no training pool to subsample.
+
+Membership is fixed for the entire run, including subsequent epochs, using a
+stable hash of `train.seed`, resolved root and episode ID. All DP ranks choose
+the same episode pool. Restarting with the same seed, paths, metadata and input
+selections reproduces the pool; change `train.seed` for a new experiment to draw
+another pool. Selection does not consume the training RNG. It reads metadata
+only, before any training payload decoding; startup logs report the selected
+and eligible counts for each root. The saved `dataset_config.yaml` includes the
+fraction but does not persist selected episode lists. The automatic split
+summary describes the full training/validation partition before subsampling.
+
+`train.max_steps` remains the configured optimizer updates per epoch; shrinking
+the episode pool does not shorten the run. Normalization statistics are reused
+as configured and are not recomputed from the selected episodes.
 
 ## Fixed validation data
 
