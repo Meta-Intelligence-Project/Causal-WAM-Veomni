@@ -1,0 +1,47 @@
+# Action pretraining sources for configs/dit/pretraining/causal_cosmos3_edge_action.yaml.
+# Use LeRobot v3 datasets converted to the unified 55D state/action layout.
+# Replace roots and statistics with your dataset paths and measured normalization statistics.
+sampling: sample_uniform
+validation:
+  split_ratio: 0.05
+  max_episodes_per_source: 100
+  seed: 73
+sources:
+  # AGIBOT：以相邻时刻的 state 作为 action 目标；JSON manifest 选择训练所需 episode。
+  - name: agibot
+    weight: 1
+    roots:
+      - /path/to/agibot.json
+    statistics: /path/to/agibot/causal_action_stats.json
+    columns:
+      state: state_unified
+      target: state_unified
+      state_mask: mask_state
+      target_mask: mask_state
+      target_offset: 1
+    resolution: "256"
+    viewpoint: concat_view
+    cameras:
+      head: observation.images.head
+      left: observation.images.hand_left
+      right: observation.images.hand_right
+    read:
+      decode_threads: 0
+
+  # RoboTwin：读取 action_unified 目标；省略 cameras 时从 meta/info.json 自动匹配三路相机。
+  - name: robotwin
+    weight: 1
+    roots:
+      - /path/to/robotwin/RoboTwin__*/clean
+      - /path/to/robotwin/RoboTwin__*/randomized
+    statistics: /path/to/robotwin/causal_action_stats.json
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: "256"
+    viewpoint: concat_view
+    read:
+      decode_threads: 0

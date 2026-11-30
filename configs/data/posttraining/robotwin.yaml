@@ -1,0 +1,24 @@
+# RoboTwin action posttraining sources for configs/dit/posttraining/causal_cosmos3_edge_robotwin.yaml.
+# Use LeRobot v3 data converted to the unified 55D state/action layout.
+# Replace roots and statistics with your dataset paths and measured normalization statistics.
+sampling: sample_uniform
+sources:
+  - name: robotwin
+    roots:
+      - /path/to/robotwin/RoboTwin__*/clean # Clean
+      - /path/to/robotwin/RoboTwin__*/randomized # All 如果训练C2R把这里删除
+    weight: 1
+    statistics: /path/to/robotwin/causal_action_stats.json # 指向统一地址
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: "256"
+    viewpoint: concat_view
+    read:
+      decode_threads: 1 # 这里为了控制内存占用，设置了解码线程为1，如果发现dataloader瓶颈，设置成0
+
+    # Omit cameras to auto-select head/left/right from meta/info.json.
+    # Set an explicit {head, left, right} mapping to override automatic selection.

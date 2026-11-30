@@ -1,0 +1,50 @@
+# Video pretraining sources for configs/dit/pretraining/causal_cosmos3_edge_video.yaml.
+# Replace roots and camera keys with those of your LeRobot v3 video dataset.
+# Video training reads videos and captions; action/state columns and statistics are not required.
+# 以下三个来源会共同参与训练；使用时保留需要的条目并替换路径。
+sampling: sample_uniform
+validation:
+  split_ratio: 0.05
+  max_episodes_per_source: 100 # 每个来源最多留出 100 个 episode 作为验证集
+  seed: 73
+sources:
+  # 示例 1：ego_view 单视角，只使用 head 对应的视频字段。
+  - name: ego_view_explicit
+    roots:
+      - /path/to/ego_view_lerobot_root
+    weight: 1
+    resolution: "256"
+    viewpoint: ego_view
+    cameras:
+      head: observation.images.head
+    read:
+      decode_threads: 1 # 这里为了控制内存占用，设置了解码线程为1，如果发现dataloader瓶颈，设置成0
+
+  # 示例 2：concat_view 三视角拼接，上排为 head，下排左侧为 left、右侧为 right。
+  # 显式指定各角色对应的视频字段；字段名须与 meta/info.json 的 features 一致。
+  - name: concat_view_explicit
+    roots:
+      - /path/to/concat_view_lerobot_root
+    weight: 1
+    resolution: "256"
+    viewpoint: concat_view
+    cameras:
+      head: observation.images.head
+      left: observation.images.hand_left
+      right: observation.images.hand_right
+    read:
+      decode_threads: 1 # 这里为了控制内存占用，设置了解码线程为1，如果发现dataloader瓶颈，设置成0
+
+  # 示例 3：省略 cameras，按 meta/info.json 中的视频字段名自动匹配相机角色。
+  # 例如 observation.images.camera_front -> head，
+  # observation.images.left_wrist -> left，observation.images.right_wrist -> right。
+  # concat_view 需要匹配完整的 head/left/right；无法匹配时需显式指定 cameras。
+  # 若改用 ego_view，则只自动选择 head，无需左右相机。
+  - name: concat_view_auto
+    roots:
+      - /path/to/auto_camera_lerobot_root
+    weight: 1
+    resolution: "256"
+    viewpoint: concat_view
+    read:
+      decode_threads: 1 # 这里为了控制内存占用，设置了解码线程为1，如果发现dataloader瓶颈，设置成0

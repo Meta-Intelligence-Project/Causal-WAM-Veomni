@@ -1,0 +1,90 @@
+# Cosmos3-Edge action posttraining on Ascend NPUs, using RoboTwin as an example.
+# Run from the repository root; replace model.model_path and the source paths in data.train_path.
+# model.model_path should contain trained shared 55D action/state weights in transformer/.
+model:
+  model_path: /path/to/Cosmos3-Edge
+  config_path: configs/model_configs/causal_cosmos3/causal_cosmos3_edge.json
+  condition_model_path: configs/model_configs/causal_cosmos3/condition.json
+  model_config:
+    action_interface: shared
+    action_dim: 55
+    state_dim: 55
+    train_generation_only: true
+    video_loss_weight: 10.0
+    action_loss_weight: 10.0
+    weight_loading:
+      skip_patterns: []  # 继承权重时不跳过参数；缺失参数的处理由 initialize_missing_patterns 控制。
+  condition_model_cfg:
+    attention_backend: npu_tnd
+  ops_implementation:
+    attn_implementation: eager
+    rotary_pos_emb_implementation: torch_npu
+    rms_norm_implementation: torch_npu
+  optimizer:
+    type: adamw
+    lr: 5.0e-5
+    lr_start: 1.0e-5
+    betas: [0.9, 0.99]
+    eps: 1.0e-8
+    weight_decay: 0.05
+    max_grad_norm: 1.0
+    lr_decay_style: constant
+    lr_warmup_ratio: 0.1
+  accelerator:
+    dp_shard_size: 8  # Set to the number of devices in each HSDP shard group.
+    init_device: meta
+    gradient_checkpointing:
+      enable: true
+    fsdp_config:
+      fsdp_mode: fsdp2
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        reduce_dtype: float32
+        cast_forward_inputs: false
+data:
+  train_path: configs/data/posttraining/robotwin.yaml
+  stage: action
+  geometry:
+    actions_per_block: 32
+    video_stride: 4
+    temporal_compression: 4
+    spatial_compression: 16
+    patch_size: 2
+  candidates:
+    mode: segmented  # 按子任务范围构造窗口；没有子任务标注时使用整 episode。
+    max_actions: -1  # 不限制窗口长度；长样本不会被 max_seq_len 截断。
+    start_stride: 1  # 仅 frame_window 模式生效。
+    overlap: 0  # max_actions=-1 时不切窗，此字段不生效。
+    use_subtask: true  # 如需始终使用整 episode，设为 false。
+  sample:
+    mode: policy  # 后训练示例仅采样 policy 任务。
+    full_history: false  # 随机选择下方范围内的历史，不截断窗口。
+    history_range: [1, 32]  # Latent frames.
+  # Token budget per pack; oversized single samples are packed without truncation.
+  max_seq_len: 96000
+  dyn_bsz_buffer_size: 8
+  log_sample: false
+  dataloader:
+    type: native
+    num_workers: 8
+    pin_memory: false
+    use_background_prefetcher: true
+train:
+  training_task: online_training
+  micro_batch_size: 1
+  grad_accum_iter: 1
+  max_steps: 5000  # 按训练规模调整每个 epoch 的 optimizer 步数。
+  num_train_epochs: 1
+  dyn_bsz_runtime: main
+  bsz_warmup_ratio: 0
+  seed: 42
+  eval_steps: 1000  # 数据源 YAML 配置 validation.split_ratio 后才会执行验证。
+  checkpoint:
+    manager: dcp
+    output_dir: outputs/causal_cosmos3_posttraining_robotwin
+    save_steps: 1000
+    save_epochs: 0
+    save_hf_weights: false
+  wandb:
+    enable: true
