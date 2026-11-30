@@ -3,13 +3,14 @@
 import numpy as np
 
 
-def decode_into(path, timestamps, output, *, tolerance_s=1e-4, threads=0):
+def decode_into(path, timestamps, output, *, tolerance_s=1e-4, threads=1):
     """Match nearest PTS (earlier frame on ties), resize selected frames only.
 
     The caller owns output, including a non-contiguous camera region in a larger
     canvas. No decoded frame list, decoder cache, or persistent file descriptor.
     Repeated timestamps (tail padding) reuse the last converted RGB frame.
-    threads=0 lets the decoder choose its thread count automatically.
+    One decoder thread by default limits per-worker decoder memory; threads=0
+    explicitly lets the decoder choose its thread count automatically.
     """
     import av
     from av.video.reformatter import Interpolation

@@ -152,6 +152,9 @@ processor_config.json
 # trace file
 *.pt.trace.json
 
+# Local profiling scripts, reports, and experiment artifacts
+/profiling/
+
 # zip file
 *.zip
 *.gz

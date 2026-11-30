@@ -293,7 +293,7 @@ def plan_window(
     )
 
 
-def read_window(window: Window, *, video=True, tolerance_s=None, decode_threads=0):
+def read_window(window: Window, *, video=True, tolerance_s=None, decode_threads=1):
     """Read one timeline and optional absolute targets; all modalities share tail padding."""
     tolerance_s = 1 / window.fps if tolerance_s is None else tolerance_s
     c, n, total = window.columns, window.real_intervals, window.intervals
@@ -345,7 +345,7 @@ def read_window(window: Window, *, video=True, tolerance_s=None, decode_threads=
     return result
 
 
-def decode_window_video(window, timestamps, *, tolerance_s=None, decode_threads=0):
+def decode_window_video(window, timestamps, *, tolerance_s=None, decode_threads=1):
     """Decode explicit episode-local timestamps into the window's camera canvas."""
     tolerance_s = 1 / window.fps if tolerance_s is None else tolerance_s
     queries = np.asarray(timestamps, dtype=np.float64)
@@ -400,7 +400,7 @@ def read_frame_window(
     subtask_column=None,
     video=True,
     tolerance_s=None,
-    decode_threads=0,
+    decode_threads=1,
     block_size=None,
 ):
     """Read one projected range; clamp placeholders within this episode and expose masks.

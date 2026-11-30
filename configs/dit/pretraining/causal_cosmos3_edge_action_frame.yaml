@@ -1,0 +1,89 @@
+# AgiBot action/video pretraining: 1 finite epoch, paired with the RoboTwin C2R post-training recipe.
+# Start from a Cosmos3-Edge root containing transformer/, vae/ and text_tokenizer/.
+model:
+  model_path: /path/to/Cosmos3-Edge
+  config_path: configs/model_configs/causal_cosmos3/causal_cosmos3_edge.json
+  condition_model_path: configs/model_configs/causal_cosmos3/condition.json
+  model_config:
+    action_interface: shared
+    action_dim: 55
+    state_dim: 55
+    train_generation_only: true
+    video_loss_weight: 10.0
+    action_loss_weight: 10.0
+    weight_loading:
+      skip_patterns: ["audio_*", "action_*"]
+  condition_model_cfg:
+    attention_backend: npu_tnd
+  ops_implementation:
+    attn_implementation: eager
+    rotary_pos_emb_implementation: torch_npu
+    rms_norm_implementation: torch_npu
+  optimizer:
+    type: adamw
+    lr: 5.0e-5
+    lr_start: 0.0
+    betas: [0.9, 0.99]
+    eps: 1.0e-8
+    weight_decay: 0.05
+    max_grad_norm: 1.0
+    lr_decay_style: constant
+    lr_warmup_ratio: 0.05
+  accelerator:
+    dp_shard_size: 8
+    init_device: meta
+    gradient_checkpointing:
+      enable: true
+    fsdp_config:
+      fsdp_mode: fsdp2
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        reduce_dtype: float32
+        cast_forward_inputs: false
+data:
+  train_path: configs/data/pretraining/action_datasets.yaml
+  stage: action
+  geometry:
+    actions_per_block: 32
+    video_stride: 4
+    temporal_compression: 4
+    spatial_compression: 16
+    patch_size: 2
+  candidates:
+    mode: frame_anchor
+    max_blocks: 4  # Up to 128 actions and 33 video frames per sample.
+    anchor_stride: 1
+  sample:
+    mode: policy
+    full_history: true
+    subtask_mode: task
+  samples_per_pack: 8  # 每个 pack 的样本数；实际 global batch = 此值 × DP 卡数 × grad_accum_iter。
+  max_seq_len: -1
+  log_sample: false
+  dataloader:
+    type: native
+    num_workers: 8
+    prefetch_factor: 1
+    pin_memory: false
+    use_background_prefetcher: true
+train:
+  gc_steps: 0
+  training_task: online_training
+  micro_batch_size: 1  # 固定为 1 个 pack；每个 pack 的样本数通过 data.samples_per_pack 调整。
+  grad_accum_iter: 1  # 每张 DP 卡每次更新累积的 pack 数；按需手动调整。
+  max_steps: null
+  num_train_epochs: 1
+  dyn_bsz_runtime: main
+  bsz_warmup_ratio: 0
+  seed: 42
+  eval_steps: 0
+  eval_epochs: 0
+  checkpoint:
+    manager: dcp
+    output_dir: outputs/pretraining/causal_cosmos3_edge_action_frame
+    save_steps: 0
+    save_epochs: 1
+    save_hf_weights: true
+  wandb:
+    enable: true

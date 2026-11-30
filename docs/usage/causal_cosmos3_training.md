@@ -13,6 +13,12 @@ optional: omit it to select `head`/`left`/`right` from the dataset's
 `{head, left, right}` mapping still overrides automatic selection, and datasets
 whose names do not form one anatomical triple must set it explicitly.
 
+Video decoding defaults to one decoder thread per DataLoader worker to limit
+decoder memory residency. Override it with `sources[].read.decode_threads` in
+the source YAML; `0` selects automatic decoder threading. This applies to both
+Action and Video datasets, including frame sampling, and does not change the
+number of DataLoader workers.
+
 Cosmos3 action/video data recovery always uses **restart**, without a mode flag
 or YAML switch. Model, optimizer, scheduler, training step and training RNG
 state are restored; data starts from a fresh stream in the resumed epoch.
@@ -195,6 +201,64 @@ torchrun --standalone --nproc_per_node=8 tasks/train_causal_cosmos3.py \
 ```
 
 For video pretraining, use `configs/dit/causal_cosmos3_edge_video.yaml` instead.
+
+For action/video pretraining before RoboTwin C2R, use
+[the frame pretraining recipe](../../configs/dit/pretraining/causal_cosmos3_edge_action_frame.yaml)
+with [its AgiBot-only source template](../../configs/data/pretraining/action_datasets.yaml).
+Set the base Cosmos3-Edge checkpoint, AgiBot episode manifest and measured
+statistics paths before launching. The source follows the existing AgiBot
+convention: action targets are next-frame `state_unified` values with
+`target_offset: 1`; fit the statistics with those same columns and block geometry.
+Training uses policy mode, full history, task captions and one finite candidate
+epoch. Task captions also avoid relying on complete subtask annotations: the
+local AgiBot example manifest includes unknown subtask IDs such as `-1`.
+Switch to `subtask_concat` only with matching subtask tables covering the sampled
+labels. The learning rate warms up from zero to `5e-5`
+over the first 5% of updates, then stays constant. The shared 55D interfaces,
+block geometry, multiview layout and optimizer settings match the C2R recipe.
+The base-model loading policy skips the original audio/action interfaces;
+new action/state parameters follow the model's initialization rules.
+
+```bash
+torchrun --standalone --nproc_per_node=8 tasks/train_causal_cosmos3.py \
+  configs/dit/pretraining/causal_cosmos3_edge_action_frame.yaml \
+  --model.model_path /path/to/Cosmos3-Edge
+```
+
+The pretraining recipe exports HF weights under
+`outputs/pretraining/causal_cosmos3_edge_action_frame/checkpoints/global_step_N/hf_ckpt/`.
+For post-training, assemble a pretrained root with that export as `transformer/`
+and the matching base checkpoint's `vae/` and `text_tokenizer/` directories.
+Copying or linking these directories is sufficient. Point the C2R recipe's
+`model.model_path` at this assembled root and leave
+`train.checkpoint.load_path` unset to start a new optimizer and learning-rate
+schedule. The HF export alone does not contain the VAE/tokenizer directories.
+
+For RoboTwin Clean-to-Random post-training, use
+[the C2R recipe](../../configs/dit/posttraining/causal_cosmos3_edge_action_frame.yaml)
+with [its Clean-only sources](../../configs/data/posttraining/robotwin.yaml).
+The source glob selects all 50 tasks and 2,500 Clean demonstrations without an
+episode validation split; Randomized data is reserved for simulator evaluation.
+Both recipes use ViGAR Policy's betas `(0.9, 0.99)` and weight decay `0.05`,
+with the current peak LR set to `5e-5`. Post-training uses 5% linear warmup
+and cosine decay to zero.
+It trains for 5 finite candidate epochs, rather than SWAM's fixed 20k updates.
+Adjust `data.samples_per_pack` for samples per pack and `train.grad_accum_iter`
+for packs accumulated per rank. The actual global sample batch is their product
+times the DP size: both recipes currently use 8 samples per pack and 1
+accumulation step, giving 64 samples per update on 8 DP ranks. Keep `train.micro_batch_size: 1`
+because each microbatch is one pack. The Cosmos3 model, block geometry,
+action processing, multiview layout and loss settings follow the existing frame
+recipe. Set `model.model_path` to a compatible pretrained WAM root containing
+`transformer/`, `vae/` and `text_tokenizer/`; pretrained action/state weights are
+loaded together with the video backbone. This starts a new post-training schedule.
+
+```bash
+torchrun --standalone --nproc_per_node=8 tasks/train_causal_cosmos3.py \
+  configs/dit/posttraining/causal_cosmos3_edge_action_frame.yaml \
+  --model.model_path /path/to/pretrained/Cosmos3-WAM
+```
+
 The Bash wrapper `scripts/causal_cosmos3/training_scripts/train_video.sh` reuses the root `train.sh`
 launcher with `configs/data/video_datasets.yaml` sources. Set `DATA_CONFIG`
 to use another source YAML.

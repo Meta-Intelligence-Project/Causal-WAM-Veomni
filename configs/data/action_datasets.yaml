@@ -22,7 +22,7 @@ sources:
     resolution: "256"  # default; also supports "480"
     viewpoint: concat_view
     read:
-      decode_threads: 0  # default: automatic decoder threads; 1 forces single-thread decoding
+      decode_threads: 1  # default: one decoder thread per worker; 0 enables automatic threads
     cameras:
       head: observation.images.head
       left: observation.images.hand_left
@@ -36,6 +36,6 @@ sources:
     resolution: "256"
     viewpoint: concat_view
     read:
-      decode_threads: 0
+      decode_threads: 1
     # cameras omitted: head/left/right are selected from meta/info.json.
     # Set cameras explicitly to override automatic selection.

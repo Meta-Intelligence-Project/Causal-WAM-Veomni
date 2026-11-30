@@ -1,0 +1,13 @@
+# RoboTwin C2R: all 50 tasks x 50 Clean demonstrations; Randomized is evaluation-only.
+# No held-out episode split: all 2,500 Clean demonstrations are used for training.
+# Geometry, window construction, task text selection and packing live in the DiT recipe.
+sampling: sample_uniform
+sources:
+  - name: robotwin
+    roots:
+      - /path/to/robotwin_processed/RoboTwin__*/clean
+    statistics: "/path/to/causal_action_stats.json"
+    resolution: "256"
+    viewpoint: concat_view
+    read:
+      decode_threads: 1  # One decoder thread per DataLoader worker.

@@ -1325,7 +1325,10 @@ def test_training_recipes_resolve_stage_and_preserve_validation(tmp_path, roots,
         },
     }
     assert trainer.dataset_config.get("validation") == source_config.get("validation")
-    assert args.train.eval_steps > 0
+    assert args.train.eval_steps > 0 or args.train.eval_epochs > 0
+    if suffix == "_frame":
+        assert args.train.eval_steps == 0
+        assert args.train.eval_epochs == 1
     assert args.model.model_config == original_model_options
     condition_config = CausalCosmos3ConditionConfig.from_pretrained(
         args.model.condition_model_path, **args.model.condition_model_cfg
