@@ -13,6 +13,74 @@ optional: omit it to select `head`/`left`/`right` from the dataset's
 `{head, left, right}` mapping still overrides automatic selection, and datasets
 whose names do not form one anatomical triple must set it explicitly.
 
+## Pretraining and posttraining examples
+
+The paired examples keep dataset sources in `configs/data/` and training settings
+in `configs/dit/`, with separate `pretraining/` and `posttraining/` subdirectories:
+
+| Stage | Training recipe | Data sources |
+| --- | --- | --- |
+| Video pretraining | [causal_cosmos3_edge_video.yaml](../../configs/dit/pretraining/causal_cosmos3_edge_video.yaml) | [video_datasets.yaml](../../configs/data/pretraining/video_datasets.yaml) |
+| Action pretraining | [causal_cosmos3_edge_action.yaml](../../configs/dit/pretraining/causal_cosmos3_edge_action.yaml) | [action_datasets.yaml](../../configs/data/pretraining/action_datasets.yaml) |
+| RoboTwin action posttraining | [causal_cosmos3_edge_robotwin.yaml](../../configs/dit/posttraining/causal_cosmos3_edge_robotwin.yaml) | [robotwin.yaml](../../configs/data/posttraining/robotwin.yaml) |
+
+Video pretraining provides three LeRobot v3 video source examples without action/state
+statistics: `ego_view` with an explicit head camera, `concat_view` with explicit
+head/left/right cameras, and `concat_view` with `cameras` omitted for automatic
+matching from `meta/info.json`. The concatenated layout places the head view
+above the left/right wrist views. Keep the desired source entries and replace
+their paths before training; all retained sources participate in the mixture.
+
+Action pretraining uses a mixture of AGIBOT and RoboTwin sources in the unified
+55D state/action layout, with measured normalization statistics for each source.
+It samples forward dynamics, inverse dynamics and policy tasks with equal weights,
+using segmented windows of up to 1792 action steps and random history in `[1, 32]`
+latent frames.
+
+Posttraining uses RoboTwin clean/randomized datasets converted to the unified
+55D state/action layout, with measured normalization statistics, and trains only
+the policy task. `max_actions: -1` keeps each subtask whole when subtask annotations
+are available (`use_subtask: true`); otherwise it keeps the episode whole.
+Set `use_subtask: false` to use whole episodes regardless of annotations.
+Both pretraining examples reserve 5% of episodes for validation, capped at 100
+per source. The posttraining example uses all selected episodes without validation;
+its `eval_steps` takes effect only after adding `validation.split_ratio` to the
+data source YAML.
+
+For all recipes, `full_history: false` selects random history in `[1, 32]` latent
+frames. This does not shorten the sampled window. `max_seq_len` is a packing
+budget; oversized single samples are kept without truncation. Adjust the window
+length and packing budget for the dataset and device memory.
+
+Replace the `/path/to/...` placeholders in the training and data YAMLs before
+launching. The checkpoint root must contain `transformer/`, `text_tokenizer/`
+and `vae/`. These examples use Ascend NPU backends and an eight-device FSDP2
+shard group. Run from the repository root in an activated torch_npu/CANN
+environment:
+
+```bash
+NPROC_PER_NODE=8 WANDB_MODE=offline bash train.sh tasks/train_causal_cosmos3.py \
+  configs/dit/pretraining/causal_cosmos3_edge_video.yaml --model.model_path /path/to/Cosmos3-Edge
+
+NPROC_PER_NODE=8 WANDB_MODE=offline bash train.sh tasks/train_causal_cosmos3.py \
+  configs/dit/pretraining/causal_cosmos3_edge_action.yaml --model.model_path /path/to/Cosmos3-Edge
+
+NPROC_PER_NODE=8 WANDB_MODE=offline bash train.sh tasks/train_causal_cosmos3.py \
+  configs/dit/posttraining/causal_cosmos3_edge_robotwin.yaml --model.model_path /path/to/Trained-Causal-Cosmos3-Edge
+```
+
+Posttraining expects a root whose `transformer/` contains the trained shared 55D
+action/state weights. These examples save DCP checkpoints; use
+[HF export](checkpoint_conversion.md) to prepare model weights for a new training
+stage and retain the matching tokenizer and VAE in the root. Use
+`train.checkpoint.load_path` for full training-state recovery.
+
+For a different device count, set `NPROC_PER_NODE` and override
+`--model.accelerator.dp_shard_size` to match the intended shard group size.
+The recipes write checkpoints to separate output directories.
+
+## Training and data contracts
+
 Cosmos3 action/video data recovery always uses **restart**, without a mode flag
 or YAML switch. Model, optimizer, scheduler, training step and training RNG
 state are restored; data starts from a fresh stream in the resumed epoch.
