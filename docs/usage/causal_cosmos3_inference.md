@@ -150,10 +150,13 @@ compatibility.
 ## Observation, sampling and feedback contract
 
 For the POC, state/target both use `action_unified`, masks use `mask_action`, and
-`target_offset=1`. `state_unified` is a zero placeholder. Targets must represent
-next-step state with complete feedback channels. Initial-observation readers reject incompatible
-column offsets and state/action masks. Use measured
-training statistics. POC XYZ is in millimeters, joints in radians, grippers in
+`target_offset=1`. `state_unified` is a zero placeholder. These are POC data
+settings, not requirements for rollout feedback. Rollout reads the initial
+observation, then feeds generated actions back as state; feedback validation
+does not depend on dataset column names or target offsets. It checks channel
+mappings, masks and statistics geometry. The decoded action must be meaningful
+as the next block's state. Use measured training statistics.
+POC XYZ is in millimeters, joints in radians, grippers in
 meters and quaternions in xyzw order; display conversion must not change inputs.
 Unit labels are optional metadata. Inference does not validate a unit whitelist
 or convert physical units; input values and normalization statistics must use

@@ -560,14 +560,10 @@ def test_feedback_does_not_require_or_interpret_unit_labels(units):
     torch.testing.assert_close(initial.state, before, atol=0, rtol=0)
 
 
-@pytest.mark.parametrize("change", ["offset", "field", "mask", "mapping"])
+@pytest.mark.parametrize("change", ["mask", "mapping"])
 def test_invalid_feedback_contract_is_rejected(change):
     initial, processor, source = feedback_fixture()
     pipe = CausalCosmos3Pipeline(ConstantVelocity(), None, processor, lambda text: [1], dict(source=source))
-    if change == "offset":
-        source["columns"]["target_offset"] = 0
-    if change == "field":
-        source["columns"]["state"] = "state_unified"
     if change == "mask":
         initial.action_mask[1] = True
     if change == "mapping":

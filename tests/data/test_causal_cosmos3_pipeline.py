@@ -3108,7 +3108,8 @@ def test_validation_distributed_means_skips_and_prepare_failure(roots, tmp_path,
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_inference_initial_reader_requests_only_one_observation(roots, monkeypatch):
+@pytest.mark.parametrize("column_mode", ["next_state", "same_step", "separate"])
+def test_inference_initial_reader_requests_only_one_observation(roots, monkeypatch, column_mode):
     import veomni.data.causal_cosmos3.readers.observation as observation
     from veomni.data.causal_cosmos3.transforms.processing import ActionProcessor, Geometry
 
@@ -3125,12 +3126,22 @@ def test_inference_initial_reader_requests_only_one_observation(roots, monkeypat
             target_offset=1,
         ),
     )
+    if column_mode == "same_step":
+        source["columns"]["target_offset"] = 0
+    elif column_mode == "separate":
+        source["columns"].update(state="state_unified", state_mask="mask_state", target_offset=0)
     calls = []
     real_read = observation.read_rows
 
     def checked(path, start, stop, columns):
         assert stop == start + 1
-        assert set(columns) == {"action_unified", "mask_action", "timestamp", "task_index"}
+        assert set(columns) == {
+            source["columns"]["state"],
+            source["columns"]["state_mask"],
+            "mask_action",
+            "timestamp",
+            "task_index",
+        }
         calls.append((start, stop))
         return real_read(path, start, stop, columns)
 
@@ -3146,7 +3157,7 @@ def test_inference_initial_reader_requests_only_one_observation(roots, monkeypat
         roots[0], 17, 5, 37, source=source, processor=ActionProcessor(statistics()), geometry=Geometry()
     )
     assert calls == [(5, 6)]
-    assert initial.state[0] == 6
+    assert initial.state[0] == (5 if column_mode == "separate" else 6)
     assert initial.horizon == 37
     assert initial.caption == "fallback"
     assert initial.fps == 25
@@ -3207,13 +3218,6 @@ def test_inference_npz_uses_native_layout_and_preserves_physical_units(tmp_path)
         viewpoint="concat_view",
         position_unit="mm",
         gripper_unit="m",
-        columns=dict(
-            state="action_unified",
-            target="action_unified",
-            state_mask="mask_action",
-            target_mask="mask_action",
-            target_offset=1,
-        ),
     )
     initial = read_npz_observation(
         path, source=source, processor=ActionProcessor(statistics()), geometry=Geometry(), fps=30, horizon=35
