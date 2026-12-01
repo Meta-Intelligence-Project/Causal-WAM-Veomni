@@ -4,6 +4,7 @@ import pytest
 import torch
 from diffusers import AutoencoderKLWan
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.models.diffusers.causal_cosmos3.cosmos3_core.patching import patchify_video, unpatchify_video
 from veomni.models.diffusers.causal_cosmos3.cosmos3_core.vae import (
     ENCODE_CHUNK_FRAMES,
@@ -58,6 +59,25 @@ def test_vae_normalization_shapes_and_patches(encoder, frames):
     patches = patchify_video(latent, 2)
     assert patches.shape == (latent.shape[1] * 2, 8)
     torch.testing.assert_close(unpatchify_video(patches, latent.shape, 2), latent)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_streaming_state_is_session_owned_and_reset_discards_all_features(encoder):
+    """Exercise lifecycle only; numerical streaming/full-window parity is separate."""
+    stream = encoder.stream_encoder()
+    video = torch.randint(0, 256, (3, 9, 16, 16), dtype=torch.uint8)
+    assert stream.encode(video[:, :1]).shape[1] == 1
+    assert any(feature is not None for feature in stream.features)
+    features = stream.features
+    encoder(video[:, :5])  # An unrelated encode clears the model-owned cache only.
+    assert stream.features is features and any(feature is not None for feature in features)
+    assert stream.encode(video[:, 1:]).shape[1] == 2
+    stream.reset()
+    assert stream.shape is None and all(feature is None for feature in stream.features)
+    assert stream.features is not features
+    with pytest.raises(ValueError, match="one initial RGB frame"):
+        stream.encode(video[:, 1:])
+    assert stream.encode(video[:, -1:]).shape[1] == 1
 
 
 def test_vae_pack_and_future_frames_do_not_contaminate_prefix(encoder):
