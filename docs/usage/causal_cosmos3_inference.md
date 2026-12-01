@@ -192,7 +192,11 @@ not read future ground truth.
 
 The [server](../../tasks/client_server/server/server.py) uses the same DCP loader,
 action processor and non-KV `sample_block()` as offline inference. It supports
-Policy generation with a session-owned streaming VAE. Install the additional
+Policy generation with a session-owned streaming VAE. Each block shows a
+terminal denoising progress bar with the global block number, completed/total
+scheduler steps and estimated remaining time. The same bar is shown in offline
+inference; fixed-step sampling uses the checkpoint's actual sigma schedule.
+Install the additional
 transport dependencies in the inference environment, then launch one process:
 
 ```bash
