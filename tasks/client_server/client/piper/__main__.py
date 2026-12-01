@@ -275,22 +275,6 @@ def run(cfg, hardware, stop_file, loop=None):
             check_stop,
             report,
         )
-        if getattr(cfg, "save_prediction_video", False) and protocol.predicted_chunks:
-            previous_status = report.data["status"]
-            report.update(status="saving_video")
-            try:
-                destination = prediction_video_path(directory, started_at)
-                temporary = destination.with_name("." + destination.name)
-                metrics = protocol.save_prediction_video(temporary, stop_check=check_stop)
-                temporary.replace(destination)
-                metrics["prediction_video_path"] = str(destination)
-                report.update(**metrics)
-                print("模型生成视频已保存：" + metrics["prediction_video_path"], flush=True)
-            except Exception as exc:
-                report.update(prediction_video_error=str(exc))
-                traceback.print_exc()
-            finally:
-                report.update(status=previous_status)
     except BaseException as exc:
         code = 130 if isinstance(exc, KeyboardInterrupt) else 1
         error = str(exc) or type(exc).__name__
@@ -306,19 +290,7 @@ def run(cfg, hardware, stop_file, loop=None):
                 hardware.restore_movej_mode(robot)
             except Exception:
                 traceback.print_exc()
-        # The worker shares the inference socket: no video/close RPC may overlap it.
-        if protocol is not None:
-            try:
-                protocol.close(abort=bool(code))
-            except Exception as exc:
-                if not code:
-                    code, error = 1, str(exc)
-                    report.update(status="failed", error=error)
-                else:
-                    report.update(observation_upload_error=str(exc))
-                traceback.print_exc()
         for resource, method, args in [
-            (client, "close", ()),
             (camera, "stop", ()),
             (piper, "close", ()),
             (logger if logger_started else None, "finish", (report.data["robot_commands_sent"], not code, error)),
@@ -328,6 +300,40 @@ def run(cfg, hardware, stop_file, loop=None):
                     getattr(resource, method)(*args)
                 except Exception:
                     traceback.print_exc()
+        save_video = protocol is not None and getattr(cfg, "save_prediction_video", False)
+        export_video = save_video and (protocol.predicted_chunks or protocol._request is not None)
+        # The worker shares the inference socket: no video/close RPC may overlap it.
+        if protocol is not None:
+            try:
+                protocol.close(abort=bool(code) and not save_video)
+            except Exception as exc:
+                if not code:
+                    code, error = 1, str(exc)
+                    report.update(status="failed", error=error)
+                else:
+                    report.update(observation_upload_error=str(exc))
+                traceback.print_exc()
+        if export_video:
+            previous_status = report.data["status"]
+            report.update(status="saving_video")
+            try:
+                destination = prediction_video_path(directory, started_at)
+                temporary = destination.with_name("." + destination.name)
+                metrics = protocol.save_prediction_video(temporary)
+                temporary.replace(destination)
+                metrics["prediction_video_path"] = str(destination)
+                report.update(**metrics)
+                print("模型生成视频已保存：" + metrics["prediction_video_path"], flush=True)
+            except Exception as exc:
+                report.update(prediction_video_error=str(exc))
+                traceback.print_exc()
+            finally:
+                report.update(status=previous_status)
+        if client is not None:
+            try:
+                client.close()
+            except Exception:
+                traceback.print_exc()
         lock.close()
         for sig, handler in handlers.items():
             signal.signal(sig, handler)
