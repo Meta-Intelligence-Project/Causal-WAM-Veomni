@@ -19,6 +19,7 @@ from pathlib import Path
 
 import numpy as np
 import torch
+from tqdm import tqdm
 
 from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.checkpoint import layout as checkpoint_layout
@@ -298,7 +299,7 @@ def sample_block(
         seeds["sampler"] = noise_seed(seed, sid, "sampler")
         step_options = dict(generator=torch.Generator(device=video.device).manual_seed(seeds["sampler"]))
     scheduler.set_timesteps(steps, device=video.device, shift=float(shift))
-    for timestep in scheduler.timesteps:
+    for timestep in tqdm(scheduler.timesteps, desc=f"Denoising block {sid + 1}", unit="step", dynamic_ncols=True):
         current = torch.where(active, latent, reference)
         velocity = predict(current, timestep, None)
         use_cfg = guidance != 1 and (
