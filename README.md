@@ -235,44 +235,68 @@ python tasks/infer/infer_causal_cosmos3.py \
 - 初始 NPZ：将 `--dataset ... --episode ... --start ...` 换成 `--input-npz /path/to/initial.npz --fps 30`。内容为物理量 `state[55]`、RGB/HWC uint8 相机图像和非空 prompt；自定义机器人需配置有效通道 mask，详见推理文档。
 - 输出包含 `generated.mp4`、`actions.npz`、`actions.svg`、`run.json`、`blocks.jsonl`（同时开启 `--cfg --cfg-diagnostics` 时，`run.json` 附加 `cfg_diagnostics_summary`，`blocks.jsonl` 附加逐时间步归一化前后残差留存诊断 `cfg_diagnostics`）；`--task all` 按任务创建子目录。已完成的输出目录不可重复使用。
 
-## 6. 指令跟随增强（`main-cfg-txt-steering` 分支 Best Practice）
+## 6. 指令跟随增强（`main-cfg-txt-steering` 分支 目前的Best Practice）
 
-针对多视角 / 长历史后训练中视觉与历史帧先验过强、有效指令 token 被稀释导致的 Policy“不跟指令”问题，本分支提供两套正交互补机制：
+针对多视角 / 长历史后训练中视觉与历史帧先验过强、有效指令 token 被稀释导致的 Policy“不跟指令”问题，本分支提供两套正交互补机制，并遵循 **“训练期无偏对齐、推理期加性引导”** 的分工原则：
 
-- **CFG（外部残差引导）**：训练期按 `caption_dropout_prob=0.15` 将 Policy 样本的任务描述随机置空为同构 JSON（`"actions": []`，保留相机画幅 / FPS 元数据，验证集固定不置空）；推理期分离视频与动作引导强度（默认 `video_guidance=3.0`、`action_guidance=1.5`，防止动作超调抖动），配合 `guidance_interval=[250, 1000]` 与 `normalize_cfg=true`。
-- **Text Steering（内部跨模态注意力引导）**：仅对预测块（`role=1`）在模型时间 $t \in (250, 1000]$ 内线性缩放**任务指令区间**（`text_steering_mask=True`）的 `gen -> text` 跨模态 logits $\gamma(t)$（峰值默认 `1.3`）。对话模板特殊 token（Attention Sink）、固定的多视角 / 分辨率 JSON 壳子、无条件空指令分支（`"actions": []`），以及 $t \le 250$ 低噪细化阶段和所有历史 / 条件 / 状态块均保持 `1.0`，避免 Sink 膨胀挤占视觉/状态预算或固定视角文本稀释动作指令。
+- **CFG（外部速度场残差引导）**：训练期按 `caption_dropout_prob=0.15` 将 Policy 样本的任务描述随机置空为同构 JSON（`"actions": []`，保留相机画幅 / FPS 元数据，验证集固定不置空）；推理期分离视频与动作引导强度（默认 `video_guidance=3.0`、`action_guidance=1.5`，防止动作超调抖动），配合 `guidance_interval=[250, 1000]` 与 `normalize_cfg=true`。
+- **Text Steering（内部跨模态注意力引导，推理推荐首选 `addition`）**：仅对预测块（`role=1`）在模型时间 $t \in (250, 1000]$ 内增强**纯任务指令区间**（`text_steering_mask=True`）的 `gen -> text` 跨模态注意力。支持两种形式：
+  - **`addition`（推荐）**：通过 RoPE 后 `+1` 常数增广通道注入对数偏置 $\ell'_{ij} = \ell_{ij} + \beta(t)\,\mathbf{1}[j \in \text{cmd}]$（峰值 $\beta_{\max} = \ln(\text{txt\_steering\_scale})$），无需物化 2D 掩码即可对任意正负原始 logits 将指令词指数权重一致放大 $\text{scale}$ 倍；
+  - **`multiplication`（兼容保留）**：按 $\gamma(t) \in [1.0, \text{scale}]$ 线性缩放指令词 logits（在原始点积为负的注意力头上会产生反向抑制，仅作历史实验对照）。
+  对话模板特殊 token（Attention Sink）、固定的多视角 / 分辨率 JSON 壳子、无条件空指令分支（`"actions": []`），以及 $t \le 250$ 低噪细化阶段和所有历史 / 条件 / 状态块均严格保持无偏（`bias=0` / `scale=1`）。
 
 ### 推荐训练与评测配方
 
-1. **标准 Policy 后训练 + 评测（推荐）**
-   - 训练同时开启 `--cfg --txt-steering`，窗口模式保持 `candidates.mode: segmented`（按子任务边界切窗，避免跨阶段图文错位）；若任务存在明显多目标视觉歧义，可将 `data.sample.mode_weights` 中 Policy 权重适当调高（如 `[0.5, 0.5, 2.0]`）：
+1. **标准 Policy 后训练 + 推理分层引导（推荐主线）**
+   - **核心做法**：训练期**仅开启 `--cfg`（保持 `enable_txt_steering=false` 关闭常驻注意力偏置）**，训练一个无偏对齐的纯净 `Vanilla-CFG` 基座；窗口模式保持 `candidates.mode: segmented`（按子任务边界切窗，避免跨阶段图文错位）。推理期再按算力预算外挂 `addition` 或 `addition + CFG`：
    ```bash
-   # 1) 训练：开启 Policy CFG 指令置空 + 跨模态 Text Steering
+   # 1) 训练：仅开启 Policy CFG 指令置空，保持 enable_txt_steering=false 避免训练期反向吸收
    ASCEND_RT_VISIBLE_DEVICES=0,1,2,3,4,5,6,7 WANDB_MODE=offline \
    python -m torch.distributed.run --standalone --nproc_per_node=8 \
      tasks/train_causal_cosmos3.py configs/dit/causal_cosmos3_edge_action.yaml \
      --cfg --caption-dropout-prob 0.15 \
-     --txt-steering --txt-steering-scale 1.3 \
-     --train.checkpoint.output_dir outputs/causal_cosmos3_cfg_steered
+     --train.checkpoint.output_dir outputs/causal_cosmos3_vanilla_cfg
 
-   # 2) 导出：务必同步拷贝 model_assets/config.json（保留训练时的 txt_steering 配置供推理自动继承）
+   # 2) 导出：同步拷贝 model_assets/config.json
    python scripts/merge_dcp_to_hf.py \
-     --load-dir outputs/causal_cosmos3_cfg_steered/checkpoints/global_step_10000 \
-     --save-dir outputs/causal_cosmos3_cfg_steered_10000_hf
-   cp outputs/causal_cosmos3_cfg_steered/model_assets/config.json \
-     outputs/causal_cosmos3_cfg_steered_10000_hf/config.json
+     --load-dir outputs/causal_cosmos3_vanilla_cfg/checkpoints/global_step_10000 \
+     --save-dir outputs/causal_cosmos3_vanilla_cfg_10000_hf
+   cp outputs/causal_cosmos3_vanilla_cfg/model_assets/config.json \
+     outputs/causal_cosmos3_vanilla_cfg_10000_hf/config.json
 
-   # 3) 推理评测：开启 --cfg 与分辨率匹配的 --shift（txt_steering 自动继承 config.json）
+   # 3a) 推理评测（1x 算力主力模式）：零额外 NFE 开销，单路加性 Text Steering 同时增强视频与动作
    ASCEND_RT_VISIBLE_DEVICES=0 python tasks/infer/infer_causal_cosmos3.py \
      --config configs/infer/causal_cosmos3.yaml \
-     --checkpoint outputs/causal_cosmos3_cfg_steered_10000_hf \
+     --checkpoint outputs/causal_cosmos3_vanilla_cfg_10000_hf \
      --mode rollout --task policy \
-     --cfg --shift 3.0 \
+     --shift 3.0 --txt-steering --txt-steering-method addition --txt-steering-scale 1.5 \
      --dataset /path/to/lerobot_v3 --episode 0 --start 0 --max-actions 160 \
-     --output outputs/rollout_cfg_steered_ep0
+     --output outputs/rollout_addsteer1p5_ep0
+
+   # 3b) 推理评测（2x 算力高难多目标歧义上限）：CFG 外部残差 + 温和加性 Text Steering 内外互补
+   ASCEND_RT_VISIBLE_DEVICES=0 python tasks/infer/infer_causal_cosmos3.py \
+     --config configs/infer/causal_cosmos3.yaml \
+     --checkpoint outputs/causal_cosmos3_vanilla_cfg_10000_hf \
+     --mode rollout --task policy \
+     --cfg --shift 3.0 --txt-steering --txt-steering-method addition --txt-steering-scale 1.3 \
+     --dataset /path/to/lerobot_v3 --episode 0 --start 0 --max-actions 160 \
+     --output outputs/rollout_cfg_addsteer1p3_ep0
    ```
-2. **存量旧 Checkpoint（未经 CFG 训练）零重训调优**
-   - 旧权重未学习过空指令无条件分支，不建议直接开高倍率 `--cfg`；可单独开启 `--shift 3.0 --txt-steering --txt-steering-scale 1.2`（在 `1.15 ~ 1.35` 范围内扫描）做 Training-Free 指令敏感度验证，需要去掉时传 `--no-txt-steering` 即可对照。
+2. **存量权重（未经 CFG 训练的 `Vanilla` / 已带 Text Steering 训练的权重）推理策略**
+   - **未经 CFG 训练的 `Vanilla` 权重**：未学习过空指令无条件分支，不建议开高倍率 `--cfg`；直接开启 `--shift 3.0 --txt-steering --txt-steering-method addition --txt-steering-scale 1.5`（在 `1.3 ~ 2.0` 范围内扫描）即可获得最稳健的零重训指令跟随提升。
+   - **已在训练期开启 `addition`（如 `scale=1.3`）的权重**：推理时切勿传 `--no-txt-steering`（否则会暴露被训练期部分对冲下调的基础点积）；除评测原生训练尺度外，建议将推理 `--txt-steering-scale` 适当上调一档（如 `1.6 ~ 2.0`），跨过训练吸收基准线以释放净推理引导增益。
+
+### 为什么推荐“训练无偏对齐 + 推理加性引导（`addition`）”？（机理与实测依据）
+
+对 `Cosmos3-Edge` 全部 `448` 个注意力头（`28 层 × 16 头`）的跨模态原始点积 $s = \frac{q \cdot k}{\sqrt{d}}$ 逐层探针与百余组闭环 Rollout 评测表明，具身因果双流模型与文生图 MM-DiT（如 TACA 针对的 FLUX / SD3）存在本质差异：
+
+1. **为什么推理首选 `addition` 而非 `multiplication`？（避免近半数注意力头反向抑制）**
+   - **四段式正负层级结构**：在单向冻结 `und` 文本流、`RMSNorm(128)` 球面约束及跨模态大偏移 `mRoPE`（`temporal_modality_margin=15000`）下，全网仅极浅入口层 `L00–L01`（承担约 `65%` 直接文本读取，其中 `L01` 全头为正）与浅中层 `L06–L09` 的少数专职路由头为正，中深层（`L10–L27`）负责局部时空去噪与关节平滑而天然呈负（`L21–L27` 负值率达 `80%~98%`）。全网约 **`64%`（Video）与 `69%`（Action）** 的原始指令 logits 为负，约 `48%`（Video）和 `56%`（Action）的 Query 满足指令内加权均值 $\mathbb{E}_{\text{cmd}}[s] < 0$（即 $\partial P_{\text{cmd}}/\partial\gamma < 0$）。
+   - **乘性内耗 vs 加性同向放大**：乘性缩放（$\gamma > 1$）会将 $s < 0$ 的点积推向更负，导致 **`~203 / 448` 个头及 `L02–L05`、`L21–L27` 整层文本注意力被反向压制**，形成跨层分布撕裂；同时由于 Action 正值头原始幅值较小（均值约 `+0.55`，不到 Video 的一半），$(\gamma - 1)s$ 对动作分支撬动极弱。而加性偏置 $s + \ln(\text{scale})$ 恒满足 $e^{s + \ln(\text{scale})} = \text{scale}\cdot e^s$，全网 **`0 / 448` 头反向抑制**，在 `t=950` 高噪规划期可提供比 `Mult(1.3)` 高 **4~11 倍**且跨层一致的净指令注意力增益。
+2. **为什么训练期应关闭常驻 Text Steering？（防止中层语义峰被反向补偿吸收）**
+   - **任务信噪比与全参数自适应**：TACA 在文生图中从纯高斯噪声生成图像（100% 依赖文本）且仅挂极低秩短步 LoRA，主干无法回调跨模态点积。而在具身 Policy 训练中，上下文包含多达 32 帧干净历史视频（原始点积均值约 `+1.49`）与 55D 当前状态，单步 Flow-Matching MSE Loss 中超过 `99.8%` 由物理连续性与短时惯性主导（验证集 `loss_uncond - loss_cond` 仅约 `0.16%`）。
+   - **实测退化现象**：当全量放开 GEN + Action 参数长程训练（如 10k 步）且常驻注入正向文本偏置时，优化器（`add_q_proj`、`norm_added_q`、`k_norm_und_for_gen`）为保住占绝对主导的物理连续性 Loss，会主动下调原始跨模态点积进行反向对冲——实测带 `Mult(1.3)` 训练 10k 步后，负责“视觉目标—动作意图”跨模态绑定的 **`L06–L09` 第二语义路由峰缩水了 `50%~74%`**；且在 `action_proj_in` 随机初始化起步阶段，乘性缩放还会使落入负半轴的注意力头梯度指数级衰减锁死。
+   - **若需从训练侧进一步强化原生指令依赖**：① 若仿照 TACA 做高引导工作点后适应，应在已收敛的无偏 `Vanilla-CFG` 权重上**冻结跨模态 $QK$ 层（`add_q_proj`、`norm_added_q`、`k_norm_und_for_gen`）**，仅微调下游 `to_add_out / mlp_moe_gen / action_proj_out` `500~1000` 步以杜绝点积回调；② 或在数据采样中适当提高短历史（如 `history=1` 仅初帧条件、无历史运动趋势可抄）的比例，从信息源头迫使模型利用文本降低 Loss。
 
 ### 实验调参必看注意事项
 
