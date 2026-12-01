@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 import torch
 import yaml
-from safetensors.torch import save_file
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import eager_ops_config, ops_config_scope
@@ -305,30 +304,75 @@ def test_real_model_cannot_read_current_clean_targets_or_future_ground_truth():
     torch.testing.assert_close(first["action"][:32], second["action"][:32], atol=1e-6, rtol=1e-6)
 
 
-def test_complete_checkpoint_loads_and_missing_action_or_state_fails(tmp_path):
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_native_dcp_loads_without_export(tmp_path, dtype):
+    from torch.distributed.checkpoint import FileSystemWriter, save
+    from torch.distributed.checkpoint.state_dict import get_model_state_dict
+
     config = tiny_config(
         action_dim=55, state_dim=55, fixed_step_sampler_config=dict(t_list=[0.999, 0.5], sample_type="sde")
     )
     with ops_config_scope(eager_ops_config()):
         model = Cosmos3Model(config)
-    config.save_pretrained(tmp_path)
-    state = model.state_dict()
-    save_file(state, tmp_path / "model.safetensors")
-    restored = load_trained_model(tmp_path, dtype=torch.float32)
-    assert restored.weight_loading_report["mode"] == "complete"
+    assets = tmp_path / "model_assets"
+    config.save_pretrained(assets)
+    step = tmp_path / "checkpoints/global_step_17"
+    weights = step / "model/ckpt"
+    # Same model namespace and state dict API as the training ModelState wrapper.
+    save(
+        {"model": get_model_state_dict(model)},
+        storage_writer=FileSystemWriter(weights, single_file_per_rank=False),
+        no_dist=True,
+    )
+    assert len(list(weights.glob("*.distcp"))) > 1
+    before = sorted(tmp_path.rglob("*"))
+    restored = load_trained_model(step, dtype=dtype)
     assert restored.config.fixed_step_sampler_config == config.fixed_step_sampler_config
-    for key, value in state.items():
-        torch.testing.assert_close(restored.state_dict()[key], value, atol=0, rtol=0)
-    for key in ("state_proj_in.weight", "action_proj_out.weight"):
-        broken = {name: value for name, value in state.items() if name != key}
-        save_file(broken, tmp_path / "model.safetensors")
-        with pytest.raises(ValueError, match="Missing Cosmos3 weights"):
-            load_trained_model(tmp_path, dtype=torch.float32)
+    assert sorted(tmp_path.rglob("*")) == before  # No HF export or copied config.
+    assert not torch.distributed.is_initialized()
+    assert not restored.training and not any(parameter.requires_grad for parameter in restored.parameters())
+    report = restored.weight_loading_report
+    assert report["format"] == "dcp" and report["mode"] == "complete"
+    assert report["initialized"] == report["skipped"] == []
+    assert report["checkpoint"] == str(weights)
+    assert report["model_config"] == str(assets / "config.json")
+    for key, value in model.state_dict().items():
+        torch.testing.assert_close(restored.state_dict()[key], value.to(dtype), atol=0, rtol=0)
+    for key, value in model.named_buffers():
+        torch.testing.assert_close(restored.get_buffer(key), value.to(restored.get_buffer(key)), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("fault", ["state", "action", "shape", "extra"])
+def test_native_dcp_rejects_incomplete_or_incompatible_weights(tmp_path, fault):
+    from torch.distributed.checkpoint import save
+
+    config = tiny_config(action_dim=55, state_dim=55)
+    # Inference must ignore the training-time permission to initialize missing weights.
+    config.weight_loading = dict(initialize_missing_patterns=["*"])
+    with ops_config_scope(eager_ops_config()):
+        model = Cosmos3Model(config)
+    config.save_pretrained(tmp_path / "model_assets")
+    step = tmp_path / "checkpoints/global_step_17"
+    state = model.state_dict()
+    if fault in ("state", "action"):
+        del state[f"{fault}_proj_in.weight"]
+        error = "Missing key.*" + f"{fault}_proj_in.weight"
+    elif fault == "shape":
+        state["action_proj_in.weight"] = state["action_proj_in.weight"][:1]
+        error = "size mismatch for action_proj_in.weight"
+    else:
+        state["unexpected.weight"] = torch.ones(1)
+        error = "Unexpected key.*unexpected.weight"
+    save({"model": state}, checkpoint_id=step / "model/ckpt", no_dist=True)
+    with pytest.raises(RuntimeError, match=error):
+        load_trained_model(step, dtype=torch.float32)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec())
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires NPU")
 def test_inference_preserves_training_ops_on_npu(tmp_path):
+    from torch.distributed.checkpoint import save
+
     root = Path(__file__).parents[3]
     training_ops = yaml.safe_load((root / "configs/dit/causal_cosmos3_edge_action.yaml").read_text())["model"][
         "ops_implementation"
@@ -346,11 +390,11 @@ def test_inference_preserves_training_ops_on_npu(tmp_path):
     )
     with ops_config_scope(OpsImplementationConfig(**training_ops)):
         trained = Cosmos3Model(config).to(device="npu", dtype=torch.bfloat16).train()
-    config.save_pretrained(tmp_path)
-    save_file(
-        {key: value.cpu().contiguous() for key, value in trained.state_dict().items()}, tmp_path / "model.safetensors"
-    )
-    restored = load_trained_model(tmp_path, device="npu", dtype=torch.bfloat16, ops_implementation=inference_ops)
+    checkpoint = tmp_path / "checkpoints/global_step_17"
+    state = {key: value.cpu().contiguous() for key, value in trained.state_dict().items()}
+    config.save_pretrained(tmp_path / "model_assets")
+    save({"model": state}, checkpoint_id=checkpoint / "model/ckpt", no_dist=True)
+    restored = load_trained_model(checkpoint, device="npu", dtype=torch.bfloat16, ops_implementation=inference_ops)
     inputs = fixed_inputs(device="npu", dtype=torch.bfloat16)
     for key in ("action_tokens", "state_tokens", "action_mask", "state_mask"):
         inputs[key] = torch.nn.functional.pad(inputs[key], (0, 51))

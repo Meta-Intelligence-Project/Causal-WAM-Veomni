@@ -1,10 +1,9 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """Independent causal Cosmos3 teacher forcing and pixel-feedback policy rollout.
 
-CausalCosmos3Pipeline loads complete native/HF weights and native data assets.
+CausalCosmos3Pipeline loads complete VeOmni DCP weights and native data assets.
 The same block sampler serves FD/ID/Policy teacher forcing and Policy rollout.
 Result helpers export physical actions, RGB video and block feedback records.
-Legacy checkpoint conversion is a separate tool executed before inference.
 """
 
 import copy
@@ -22,6 +21,7 @@ import numpy as np
 import torch
 
 from veomni.arguments.arguments_types import OpsImplementationConfig
+from veomni.checkpoint import layout as checkpoint_layout
 from veomni.data.causal_cosmos3.readers.observation import (
     make_sample,
     read_initial_observation,
@@ -31,7 +31,7 @@ from veomni.data.causal_cosmos3.readers.observation import (
 from veomni.data.causal_cosmos3.transforms.processing import ActionProcessor, Geometry
 from veomni.data.causal_cosmos3.transforms.tokenization import build_prompt_tokenizer, tokenize_prompt
 from veomni.models import build_foundation_model
-from veomni.models.checkpoint.weights import load_model_weights
+from veomni.models.checkpoint.weights import post_process_after_weight_loading
 
 from .cosmos3_core.fixed_step import FixedStepSampler
 from .cosmos3_core.packing import pack_model_inputs
@@ -60,15 +60,33 @@ def _empty_model(config, dtype, ops_implementation=None):
 
 
 def load_trained_model(checkpoint, *, config_path=None, device="cpu", dtype=torch.bfloat16, ops_implementation=None):
-    """Missing trained parameters, including action/state, are always errors."""
+    """Load VeOmni DCP from RUN/checkpoints/global_step_N; require all trained parameters."""
+    from veomni.checkpoint.dcp_checkpointer import dcp_to_torch_state_dict
+
     checkpoint = pathlib.Path(checkpoint)
-    config = Cosmos3Config.from_json_file(str(config_path or checkpoint / "config.json"))
+    config_path = config_path or checkpoint.parent.parent / checkpoint_layout.ASSETS_DIRNAME / "config.json"
+    checkpoint = pathlib.Path(checkpoint_layout.weights_dir(str(checkpoint)))
+    config = Cosmos3Config.from_json_file(str(config_path))
     if config.action_interface != "shared" or config.action_dim != 55 or config.state_dim != 55:
         raise ValueError("Causal action inference requires the trained shared 55D action/state configuration")
     model = _empty_model(config, dtype, ops_implementation)
-    load_model_weights(model, str(checkpoint), init_device=device)
-    if model.weight_loading_report["mode"] != "complete":
-        raise ValueError("Inference requires complete trained weights")
+    state = dcp_to_torch_state_dict(checkpoint)
+    # to_empty also replaces config-derived buffers absent from the checkpoint.
+    buffers = {name: buffer.clone() for name, buffer in model.named_buffers()}
+    model.to_empty(device=device)
+    post_process_after_weight_loading(model, buffers)
+    model.load_state_dict(state, strict=True)
+    del state
+    model.config.weight_loading = {}
+    model.weight_loading_report = dict(
+        mode="complete",
+        loaded_count=len(list(model.named_parameters())),
+        initialized=[],
+        skipped=[],
+        format="dcp",
+        checkpoint=str(checkpoint),
+        model_config=str(config_path),
+    )
     return model.eval().requires_grad_(False)
 
 

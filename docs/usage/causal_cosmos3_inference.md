@@ -30,27 +30,19 @@ The pipeline, block sampling, generation loops and result export share the
 single `inference.py` entrypoint, following MiniMax H3's organization. The UniPC
 scheduler lives in `cosmos3_core/unipc.py`.
 
-For VeOmni DCP, use the existing [HF export](checkpoint_conversion.md), retaining
-its matching model assets. For legacy Cosmos-framework DCP, run the standalone
-[conversion tool](../../scripts/causal_cosmos3/convert_inference_checkpoint.py)
-before starting inference:
+VeOmni training DCP checkpoints load directly, without an HF export. Pass a
+specific `--checkpoint RUN/checkpoints/global_step_N`. The loader reads
+`global_step_N/model/ckpt` and `RUN/model_assets/config.json` using the fixed
+training directory layout. It reads only model weights, validates all parameter
+names and shapes, and restores them in one process at the requested dtype/device.
+No optimizer state or training process group is needed. This reuses
+`dcp_to_torch_state_dict` to read the full weights into CPU memory, then applies
+`load_state_dict(strict=True)` to the inference model. Allow host memory for
+the full state dict and temporary copies, and device memory for the full model.
 
-```bash
-python scripts/causal_cosmos3/convert_inference_checkpoint.py \
-  --checkpoint /path/to/cosmos/checkpoints/iter_000001000 \
-  --model-config configs/model_configs/causal_cosmos3/causal_cosmos3_edge.json \
-  --output outputs/poc_iter_1000_hf
-```
-
-The converter reads the run's `config.yaml` with a primitive YAML loader;
-`--training-config` overrides its location. It combines the architecture with
-trained action/state dimensions, checks every name and shape, and exports model
-tensors in bounded safetensors shards. It never opens optimizer/trainer state.
-`conversion_report.json` records source identity, mappings, shapes, dtypes and
-dtype conversion errors. The destination must be new; source files are retained.
-All legacy metadata compatibility and parameter mapping live in this tool.
-The inference package loads the resulting complete native/HF checkpoint and
-does not import or run the converter.
+This inference entry accepts VeOmni DCP step directories only.
+The existing `model_config` inference YAML setting can explicitly override the
+model config path. There is no search across alternative config locations.
 
 Set `vae` to the matching Diffusers VAE directory containing `config.json` and
 its model weights, using the existing `AutoencoderKLWan.from_pretrained` loader.
@@ -66,7 +58,7 @@ recipe). Run it in an activated `torch_npu`/CANN environment:
 ```bash
 bash scripts/causal_cosmos3/inference_scripts/infer_action.sh \
   --config /path/to/matched_inference.yaml \
-  --checkpoint /path/to/trained_hf_checkpoint \
+  --checkpoint outputs/1130-causal-wam-c2r-500h-from-scratch/checkpoints/global_step_17184 \
   --dataset /path/to/lerobot_v3 --episode 2 --start 0 \
   --prompt "Task instruction" --output outputs/rollout_episode2
 ```
@@ -83,27 +75,27 @@ working directory.
 
 Edit [the configuration](../../configs/infer/causal_cosmos3.yaml) for the
 tokenizer, VAE, measured statistics, cameras and device. Its resource paths
-refer to the authorized 1030 POC example. Keep the exported model's `config.json`
-with its weights.
+refer to the authorized 1030 POC example. Use the trained run's DCP step directory
+and matching `model_assets/config.json`.
 
 ```bash
 python tasks/infer/infer_causal_cosmos3.py \
   --config configs/infer/causal_cosmos3.yaml \
-  --checkpoint outputs/poc_iter_1000_hf \
+  --checkpoint outputs/my_run/checkpoints/global_step_1000 \
   --mode teacher_forcing --task all \
   --dataset /path/to/lerobot_v3 --episode 2 --start 0 --max-actions 64 \
   --output outputs/teacher_episode2
 
 python tasks/infer/infer_causal_cosmos3.py \
   --config configs/infer/causal_cosmos3.yaml \
-  --checkpoint outputs/poc_iter_1000_hf \
+  --checkpoint outputs/my_run/checkpoints/global_step_1000 \
   --mode rollout --task policy \
   --dataset /path/to/lerobot_v3 --episode 2 --start 0 --max-actions 366 \
   --output outputs/rollout_episode2
 
 python tasks/infer/infer_causal_cosmos3.py \
   --config configs/infer/causal_cosmos3.yaml \
-  --checkpoint outputs/poc_iter_1000_hf \
+  --checkpoint outputs/my_run/checkpoints/global_step_1000 \
   --mode rollout --task policy \
   --input-npz /path/to/initial_observation.npz --fps 30 --max-actions 64 \
   --output outputs/rollout_npz

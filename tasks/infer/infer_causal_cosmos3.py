@@ -10,7 +10,11 @@ import yaml
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/infer/causal_cosmos3.yaml")
-    parser.add_argument("--checkpoint", required=True, help="Complete native/HF trained checkpoint directory")
+    parser.add_argument(
+        "--checkpoint",
+        required=True,
+        help="VeOmni DCP RUN/checkpoints/global_step_N directory",
+    )
     parser.add_argument("--mode", choices=("teacher_forcing", "rollout"), required=True)
     parser.add_argument("--task", choices=("policy", "forward_dynamics", "inverse_dynamics", "all"), default="policy")
     inputs = parser.add_mutually_exclusive_group(required=True)
