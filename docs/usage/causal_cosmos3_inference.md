@@ -262,7 +262,9 @@ An inference request contains:
 | `obs` | Dictionary of `cam_high`, `cam_left_wrist`, `cam_right_wrist`; each is RGB uint8 `[T,H,W,3]`, with T=1 initially and T=32 subsequently. Initial `[H,W,3]` is also accepted. |
 | `state` | Current physical state in the named dictionaries below. |
 | `control_mode` | Optional `joint` or `eef`, selected from metadata and fixed until explicit reset. |
-| `reset` | Optional true to clear the entire session. With no `obs`, acknowledges reset; the next observation must be step 0. |
+| `reset` | Optional true to clear the entire session, including recorded predictions. With no `obs`, acknowledges reset; the next observation must be step 0. |
+| `record_video` | Set true together with `reset` to record predicted video until export or explicit reset. Defaults to false. |
+| `finish_video` | Send true as a standalone request to export recorded predictions; no observation/state is required. |
 
 Joint state uses `state.joint_action.left_arm`, `right_arm`, `left_gripper` and
 `right_gripper`. EEF state uses `state.endpose.left_endpose` and `right_endpose`
@@ -283,7 +285,44 @@ gripper, right arm/pose, right gripper. With 6-DOF arms, joint actions have shap
 `block_index` is zero-based within the segment, and `segment_start_step` is
 0, 128, 256, ... under defaults. `context_reset` is true on an automatic
 segment restart, not on the first request. Errors return `error` and
-`reset_required`. Prediction-video recording is not supported by this server.
+`reset_required`. Successful responses also contain `server_timing.infer_ms`;
+the first inference response includes `structured_prompt`.
+
+### Prediction video export
+
+The server implements PR #21's recording protocol. Connection metadata includes
+`video_decode_mode: whole_sequence` and `prediction_video_fps` (action FPS divided
+by `video_stride`). Send `{"reset": true, "prompt": "...", "record_video": true}`
+before inference, or include those fields with the initial observation. After
+the last prediction, send `{"finish_video": true}`. The response contains:
+
+| Field | Meaning |
+|---|---|
+| `video_mp4` | Binary H.264 MP4 payload, ready for the caller to write to a file. |
+| `video_frames` | Number of frames in that MP4. |
+| `video_fps` | Playback FPS, default 30 / 4 = 7.5. |
+| `server_timing.infer_ms` | Time spent decoding and exporting this request. |
+
+Recording copies each predicted block's future latents to CPU. It retains one
+measured initial latent per segment, separately from live inference history.
+Automatic 128-action restarts clear the streaming encoder and measured history
+but preserve recorded segments. Export decodes each segment independently, then
+drops the initial frame of every segment after the first before concatenation.
+The first segment's endpoint is therefore retained once; the next measured
+anchor conditions decoding without adding a duplicate timestamp. Under default
+geometry, N predicted blocks produce `1 + 8 * N` video frames. These are complete
+predictions, including an unexecuted tail if the robot stops partway through its
+last block; they are not an execution recording.
+
+Successful export clears recorded latents and disables recording, while leaving
+live inference history, encoder state and revision intact. Decode/MP4 failures
+retain the recording for retry. Explicit reset, disconnect and inference failure
+clear both inference state and recording. Export with no recorded predictions
+returns an error. Recording is off by default; CPU storage grows with the number
+of recorded blocks, and export temporarily materializes the episode's decoded
+pixels. No MP4 remains on the server after its bytes are returned. Normal inference
+responses retain actions, prompt and timing; client-side file writing and task
+success metrics are outside this server.
 
 A minimal exchange, using real observations supplied by the robot client:
 

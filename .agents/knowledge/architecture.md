@@ -89,6 +89,8 @@ veomni/
 │   │   tasks/infer/infer_causal_cosmos3.py provides teacher forcing and pixel-feedback rollout.
 │   │   tasks/client_server/server/ serves real feedback with streaming VAE, non-KV sampling,
 │   │   and max_blocks-bounded segments (latest-image/state re-anchor; default 128 actions).
+│   │   Optional prediction recording keeps separate CPU latent segments; finish_video returns an MP4
+│   │   after independent per-segment decoding and removal of duplicate boundary frames.
 │   ├── text_dpo_trainer.py  DPO training for text models
 │   ├── base_rl_trainer.py   Base RL trainer for RLHF
 │   ├── omni/           SeedOmni orchestrators (not BaseTrainer subclasses):
