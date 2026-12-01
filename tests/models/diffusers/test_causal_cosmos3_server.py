@@ -1,0 +1,333 @@
+"""Measured serving: segment boundaries, native sampling, and WebSocket lifetime."""
+
+import copy
+import sys
+import threading
+from contextlib import contextmanager
+from pathlib import Path
+from types import SimpleNamespace
+
+import numpy as np
+import pytest
+import torch
+import yaml
+
+from scripts.ci.accelerator.launch_plan import LaunchSpec
+from tasks.client_server.server import session as session_module
+from tasks.client_server.server.adapter import Unified55Adapter
+from tasks.client_server.server.session import CAMERA_KEYS, CausalInferenceSession, build_adapter
+from tests.models.compare import eager_ops_config, ops_config_scope
+from tests.models.diffusers.test_causal_cosmos3 import tiny_config
+from tests.models.diffusers.test_causal_cosmos3_inference import ConstantVelocity
+from veomni.data.causal_cosmos3.transforms.processing import ActionProcessor
+from veomni.models.diffusers.causal_cosmos3.cosmos3_transformer.modeling_cosmos3_transformer import Cosmos3Model
+from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeline
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+class ObservedVAE:
+    """Stateful encoder double that requires explicit reset before a new first frame."""
+
+    def __init__(self):
+        self.inputs = []
+        self.resets = 0
+
+    def stream_encoder(self):
+        owner = self
+
+        class Stream:
+            def reset(self):
+                self.features = None
+                owner.resets += 1
+
+            def encode(self, video):
+                first = self.features is None
+                assert video.shape[1] == (1 if first else 8)
+                owner.inputs.append(video.clone())
+                self.features = video[:, -1:].clone()
+                selected = video if first else video[:, 3::4]
+                return selected[:2, :, ::16, ::16].float() / 255
+
+        return Stream()
+
+
+def serving_session(*, max_blocks=4, real_model=False):
+    mask = torch.zeros(55, dtype=torch.bool)
+    mask[list(range(6)) + list(range(7, 13)) + [28, 29]] = True
+    statistics = dict(
+        state=dict(low=[-100.0] * 55, high=[100.0] * 55, valid=mask.tolist()),
+        action=dict(low=[-1.0] * 55, high=[1.0] * 55, valid=mask.tolist()),
+        provenance=dict(sources=[dict(state_mask=mask.tolist(), action_mask=mask.tolist())]),
+    )
+    config = dict(
+        source=dict(viewpoint="concat_view", resolution="256"),
+        statistics=statistics,
+        sampling=dict(steps=1, seed=42, fixed_step_sampler_config=dict(t_list=[0.5])),
+    )
+    model = ConstantVelocity()
+    if real_model:
+        torch.manual_seed(63)
+        with ops_config_scope(eager_ops_config()):
+            model = Cosmos3Model(tiny_config(action_dim=55, state_dim=55))
+    pipe = CausalCosmos3Pipeline(model, ObservedVAE(), ActionProcessor(statistics), lambda text: [1, 2], config)
+    session = CausalInferenceSession(pipe, fps=30, max_blocks=max_blocks)
+    compose = session._compose
+    # Keep real camera composition, but reduce the canvas for CPU model tests.
+    session._compose = lambda cameras: compose(cameras)[:, :, ::12, ::14].contiguous()
+    return session
+
+
+def observation(step=0):
+    frames = range(step - 31, step + 1) if step else [0]
+    return dict(
+        obs={key: np.stack([np.full((4, 6, 3), i % 256, dtype=np.uint8) for i in frames]) for key in CAMERA_KEYS},
+        state=dict(
+            joint_action=dict(left_arm=[step / 10] * 6, right_arm=[0] * 6, left_gripper=0.1, right_gripper=0.2)
+        ),
+        observation_step=step,
+        executed_steps=32 if step else 0,
+    )
+
+
+@pytest.fixture
+def sampled(monkeypatch):
+    seen = []
+
+    def zero_delta(model, sample, block, **options):
+        seen.append((copy.deepcopy(sample), block, options["seed_block"]))
+        return dict(
+            action=torch.zeros_like(sample["action"]), video_latents=torch.full_like(sample["video_latents"], 999)
+        )
+
+    monkeypatch.setattr(session_module, "sample_block", zero_delta)
+    return seen
+
+
+@pytest.mark.parametrize("max_blocks", [1, 2, 4])
+def test_segment_restart_resets_vae_history_and_positions_but_preserves_global_steps(sampled, max_blocks):
+    session = serving_session(max_blocks=max_blocks)
+    session.infer(dict(reset=True, prompt="Move the bottle.", control_mode="joint"))
+    resets = session.pipe.vae.resets
+    for index in range(2 * max_blocks + 1):
+        step = index * 32
+        result = session.infer(observation(step))
+        block = index % max_blocks
+        start = step - block * 32
+        assert result["revision"] == index + 1
+        assert result["observation_step"] == step
+        assert result["segment_start_step"] == start
+        assert result["block_index"] == block
+        assert result["context_reset"] == (index > 0 and block == 0)
+        assert session.pipe.vae.resets == resets + index // max_blocks
+        assert session.latents.shape[1] == 1 + 2 * block
+        sample, sampled_block, seed_block = sampled[-1]
+        assert sampled_block == block and seed_block == index
+        assert sample["video_latents"].shape[1] == 1 + 2 * (block + 1)
+        assert sample["condition_frame_indexes_vision"] == list(range(1 + 2 * block))
+        assert sample["state_latent_indexes"] == list(range(0, 2 * block + 1, 2))
+        assert sample["action_frame_ids"][-1] == 2 * (block + 1)
+        assert sample["history_blocks"] == 1 + 2 * (max_blocks - 1)
+        # State and output actions re-anchor to the current observation, even at rollover.
+        np.testing.assert_allclose(result["action"]["joint"][:, :6], step / 10, atol=1e-5)
+        pixels = session.pipe.vae.inputs[-1]
+        expected = [step % 256] if block == 0 else [i % 256 for i in range(step - 28, step + 1, 4)]
+        assert pixels[0, :, 0, 0].tolist() == expected
+        # Only measured endpoint latents survive; generated video is never committed.
+        expected_history = [start % 256] + [i % 256 for i in range(start + 16, step + 1, 16)]
+        torch.testing.assert_close(session.latents[0, :, 0, 0] * 255, torch.tensor(expected_history).float())
+        assert not sample["video_latents"][:, -2:].any()
+    assert session.metadata["segment_steps"] == max_blocks * 32
+    assert not session.metadata["kv_cache"]
+
+
+@pytest.mark.parametrize(
+    "change,match",
+    [
+        (dict(observation_step=96), "observation_step=128"),
+        (dict(observation_step=True), "observation_step=128"),
+        (dict(executed_steps=16), "exactly 32"),
+        (dict(prompt="Another task"), "requires reset"),
+        (dict(control_mode="eef"), "Unsupported control_mode"),
+        (dict(action_mask=[1] * 55), "Masks"),
+        (dict(obs=[]), "32 RGB frames"),
+    ],
+)
+def test_invalid_boundary_feedback_does_not_clear_or_advance_context(sampled, change, match):
+    session = serving_session()
+    for step in range(0, 128, 32):
+        session.infer(dict(observation(step), prompt="Move."))
+    before = session.latents.clone()
+    resets = session.pipe.vae.resets
+    with pytest.raises(ValueError, match=match):
+        session.infer(dict(observation(128), **change))
+    assert session.revision == 4 and session.observation_step == 96
+    assert session.pipe.vae.resets == resets and not session.needs_reset
+    torch.testing.assert_close(session.latents, before)
+    assert session.infer(observation(128))["context_reset"]
+
+
+@pytest.mark.parametrize("failure", ["encode", "sample"])
+def test_inference_failure_clears_vae_and_requires_explicit_reset(sampled, monkeypatch, failure):
+    session = serving_session()
+    session.infer(dict(observation(), prompt="Move."))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("broken")
+
+    with monkeypatch.context() as patch:
+        if failure == "encode":
+            patch.setattr(session.encoder, "encode", fail)
+        else:
+            patch.setattr(session_module, "sample_block", fail)
+        with pytest.raises(RuntimeError, match="broken"):
+            session.infer(observation(32))
+    assert session.needs_reset and session.latents is None and session.encoder.features is None
+    with pytest.raises(ValueError, match="send reset"):
+        session.infer(observation())
+    assert session.infer(dict(observation(), reset=True, prompt="Move."))["revision"] == 1
+
+
+def test_native_model_sampling_runs_across_segment_boundary():
+    session = serving_session(max_blocks=2, real_model=True)
+    for step in (0, 32, 64):
+        result = session.infer(dict(observation(step), prompt="Move."))
+        assert result["action"]["joint"].shape == (32, 14)
+        assert np.isfinite(result["action"]["joint"]).all()
+    assert result["context_reset"] and result["block_index"] == 0
+
+
+def test_adapter_requires_exact_source_masks_and_matching_statistics():
+    session = serving_session()
+    pipe = session.pipe
+    pipe.config["statistics"]["provenance"]["sources"].append(dict(state_mask=[0] * 55, action_mask=[0] * 55))
+    with pytest.raises(ValueError, match="identical source masks"):
+        build_adapter(pipe)
+    pipe.config["adapter"] = dict(
+        state_mask=session.adapter.state_mask.tolist(), action_mask=session.adapter.action_mask.tolist()
+    )
+    assert build_adapter(pipe).available_control_modes == ["joint"]
+    pipe.processor.statistics_geometry["actions_per_block"] = 16
+    with pytest.raises(ValueError, match="actions_per_block"):
+        build_adapter(pipe)
+
+
+def test_eef_adapter_preserves_xyzw_poses_and_interleaved_grippers():
+    template = serving_session().pipe.processor.template
+    mask = torch.zeros(55, dtype=torch.bool)
+    mask[14:30] = True
+    adapter = Unified55Adapter(template, state_mask=mask, action_mask=mask)
+    state = adapter.assemble_state(
+        dict(
+            endpose=dict(
+                left_endpose=[1, 2, 3, 0, 0, 0, 1],
+                right_endpose=[4, 5, 6, 0, 0, 0, 1],
+                left_gripper=0.1,
+                right_gripper=0.2,
+            )
+        )
+    )
+    result = adapter.split_actions(state[None])["eef"]
+    np.testing.assert_allclose(result[0], [1, 2, 3, 0, 0, 0, 1, 0.1, 4, 5, 6, 0, 0, 0, 1, 0.2])
+
+
+@pytest.mark.parametrize("fps", [None, 0, -30, float("nan"), float("inf"), True, "30"])
+def test_server_rejects_invalid_fps_before_loading(tmp_path, monkeypatch, fps):
+    from tasks.client_server.server import server as module
+
+    config = tmp_path / "server.yaml"
+    config.write_text(yaml.safe_dump(dict(device="cpu", fps=fps)))
+    monkeypatch.setattr(sys, "argv", ["server", "--config", str(config), "--checkpoint", "unused"])
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    monkeypatch.setattr(CausalCosmos3Pipeline, "from_pretrained", lambda *args: pytest.fail("must not load weights"))
+    with pytest.raises(ValueError, match="fps"):
+        module.main()
+
+
+def test_server_cli_preserves_checkpoint_loader_and_overrides(monkeypatch):
+    from tasks.client_server.server import server as module
+
+    config = Path(__file__).resolve().parents[3] / "configs/server/causal_cosmos3_server.yaml"
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "server",
+            "--config",
+            str(config),
+            "--checkpoint",
+            "RUN/checkpoints/global_step_1",
+            "--device",
+            "cpu",
+            "--max-blocks",
+            "2",
+            "--fps",
+            "60",
+            "--model-config",
+            "trained.json",
+        ],
+    )
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    loaded, served = [], []
+
+    def load(checkpoint, options):
+        loaded.append((checkpoint, options))
+        return serving_session().pipe
+
+    @contextmanager
+    def server(session, **kwargs):
+        served.append(session)
+        yield SimpleNamespace(
+            socket=SimpleNamespace(getsockname=lambda: ("127.0.0.1", 8000)), serve_forever=lambda: None
+        )
+
+    monkeypatch.setattr(CausalCosmos3Pipeline, "from_pretrained", load)
+    monkeypatch.setattr(module, "create_server", server)
+    module.main()
+    assert loaded[0][0] == "RUN/checkpoints/global_step_1"
+    assert loaded[0][1]["model_config"] == "trained.json"
+    assert served[0].max_blocks == 2 and served[0].fps == 60
+
+
+def test_websocket_boundary_errors_single_client_and_reconnect(sampled):
+    pytest.importorskip("websockets", minversion="15")
+    pytest.importorskip("msgpack")
+    from websockets.exceptions import ConnectionClosed
+    from websockets.sync.client import connect
+
+    from tasks.client_server.server.server import create_server
+    from tasks.client_server.wire import packb, unpackb
+
+    session = serving_session(max_blocks=1)
+    with create_server(session, host="127.0.0.1", port=0) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        uri = f"ws://127.0.0.1:{server.socket.getsockname()[1]}"
+        try:
+            with connect(uri, proxy=None) as client:
+                assert unpackb(client.recv(timeout=5))["segment_steps"] == 32
+                with connect(uri, proxy=None) as busy:
+                    with pytest.raises(ConnectionClosed):
+                        busy.recv(timeout=5)
+                    assert busy.close_code == 1013
+                client.send(packb(dict(observation(), prompt="Move.")))
+                assert unpackb(client.recv(timeout=5))["revision"] == 1
+                client.send(packb(observation()))
+                error = unpackb(client.recv(timeout=5))
+                assert "observation_step=32" in error["error"] and not error["reset_required"]
+                client.send(packb(observation(32)))
+                result = unpackb(client.recv(timeout=5))
+                assert result["context_reset"] and result["segment_start_step"] == 32
+                assert isinstance(result["action"]["joint"], np.ndarray)
+            # Wait on the actual session reservation, not an arbitrary reconnect sleep.
+            with server._lifecycle:
+                assert server._lifecycle.wait_for(lambda: not server._connections, timeout=5)
+            with connect(uri, proxy=None) as client:
+                client.recv(timeout=5)
+                client.send(packb(dict(observation(), prompt="New task.")))
+                assert unpackb(client.recv(timeout=5))["revision"] == 1
+        finally:
+            server.shutdown()
+            thread.join(timeout=5)
+            assert not thread.is_alive()

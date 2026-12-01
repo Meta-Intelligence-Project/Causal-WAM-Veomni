@@ -437,6 +437,50 @@ def rollout_sample(initial, state, history, *, source, processor, geometry, toke
 
 
 @torch.no_grad()
+def observation_sample(pipe, initial, observed_history, *, history_blocks):
+    """Pack a segment's measured latents with one unknown Policy target block.
+
+    Reuse training preprocessing for current state/actions and native packing
+    for local positions. Only measured RGB enters the caller's streaming VAE;
+    the unknown future is represented by zero latents, never encoded pixels.
+    """
+    size = pipe.geometry.actions_per_block // pipe.geometry.actions_per_latent
+    block, remainder = divmod(observed_history.shape[1] - 1, size)
+    if block < 0 or remainder:
+        raise ValueError("Observed history must contain an initial latent and complete blocks")
+    sample, _ = rollout_sample(
+        initial,
+        initial.state,
+        initial.image,
+        source=pipe.source,
+        processor=pipe.processor,
+        geometry=pipe.geometry,
+        tokenize=pipe.tokenize,
+        history_blocks=history_blocks,
+        valid=pipe.geometry.actions_per_block,
+    )
+    sample.pop("video")
+    actions = pipe.geometry.actions_per_block
+    past = block * actions
+    future = observed_history.new_zeros((observed_history.shape[0], size, *observed_history.shape[2:]))
+    sample.update(
+        video_latents=torch.cat((observed_history, future), dim=1),
+        action=torch.cat((sample["action"].new_zeros(past, sample["action"].shape[1]), sample["action"])),
+        states=sample["states"].expand(block + 1, -1).clone(),
+        action_frame_ids=[1 + i // pipe.geometry.actions_per_latent for i in range(past + actions)],
+        state_latent_indexes=[i * size for i in range(block + 1)],
+        condition_frame_indexes_vision=list(range(observed_history.shape[1])),
+        action_valid_steps=torch.cat((sample["action_valid_steps"].new_ones(past), sample["action_valid_steps"])),
+        num_valid_video_latents=1 + (block + 1) * size,
+        token_length=sum(
+            pipe.geometry.token_layout(past + actions, *sample["image_size"], len(sample["text_token_ids"])).values()
+        ),
+    )
+    for key in ("video_latents", "action", "states", "action_mask", "state_mask"):
+        sample[key] = sample[key].to(pipe.device)
+    return sample, block
+
+
 def rollout(pipe, initial):
     """Model-only open-loop rollout: generated pixels and absolute action feedback."""
     size = pipe.geometry.actions_per_block

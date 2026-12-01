@@ -188,6 +188,119 @@ Feedback selects the final valid action before padding. Video is sampled every
 observation 364, and retain all 366 action outputs. Autonomous generation does
 not read future ground truth.
 
+## Online server with real feedback
+
+The [server](../../tasks/client_server/server/server.py) uses the same DCP loader,
+action processor and non-KV `sample_block()` as offline inference. It supports
+Policy generation with a session-owned streaming VAE. Install the additional
+transport dependencies in the inference environment, then launch one process:
+
+```bash
+uv pip install -r tasks/client_server/requirements.txt
+bash scripts/causal_cosmos3/inference_scripts/serve_action.sh \
+  --config configs/server/causal_cosmos3_server.yaml \
+  --checkpoint /path/to/run/checkpoints/global_step_17184 \
+  --host 0.0.0.0 --port 8000
+```
+
+The [example configuration](../../configs/server/causal_cosmos3_server.yaml)
+must use the checkpoint's tokenizer, VAE, training statistics, geometry and
+action/control FPS. DCP resolves `config.json` from `RUN/model_assets`; pass
+`--model-config` for an explicit override. `max_blocks` (or `--max-blocks`) must
+match the training recipe's `candidates.max_blocks`. The default is four blocks
+of 32 actions. This is a serving segment policy, not an inferred model limit.
+The server derives full within-segment attention history from `max_blocks`;
+offline `sampling.history` does not control this server. Only streaming VAE,
+non-KV Transformer inference and Policy generation are currently supported.
+
+### Feedback and the 128-step boundary
+
+The [session](../../tasks/client_server/server/session.py) accepts one initial
+RGB frame per camera at step 0. Each subsequent request supplies 32 RGB frames
+per camera, captured **after** each executed action, and the latest measured
+state. It selects endpoints 4, 8, ..., 32 for the VAE. Predicted video and
+predicted actions never substitute for real feedback.
+
+Within a segment, the VAE retains its convolution features across requests and
+the session retains only measured latents. The Transformer recomputes the whole
+segment with native packing and local positions. After predicting four blocks
+at steps 0, 32, 64 and 96, the next request at step 128 starts a new segment:
+
+1. Validate the complete 32-step feedback before changing session state.
+2. Select the latest image, `O128`, and the corresponding measured `S128`.
+3. Clear streaming VAE features/shape and all measured latents; reset the local
+   block index to zero. No Transformer KV exists in this implementation.
+4. Encode only `O128` as a fresh initial frame and predict actions 129–160.
+
+The old segment's final eight sampled frames are not encoded into the old
+history. Prompt, camera geometry, global request revision and environment step
+survive the automatic restart. Noise uses the global revision, so segment
+restarts do not repeat the same per-block seeds. Step 256 repeats this process.
+Explicit reset, disconnect and inference failure also clear VAE and latent
+history. An inference failure requires an explicit reset before continuing;
+input validation errors leave a healthy session available for corrected input.
+
+### Wire protocol
+
+The server uses binary WebSocket messages with the NumPy-aware MessagePack
+[codec](../../tasks/client_server/wire.py). It sends metadata immediately on
+connection, including `execute_steps`, `camera_keys`, `segment_steps`, supported
+control modes and `kv_cache: false`. One active client owns the model session;
+a second connection is closed with code 1013. Reconnection starts a fresh session.
+
+An inference request contains:
+
+| Field | Meaning |
+|---|---|
+| `prompt` | Nonempty task instruction, required initially; remains fixed until explicit reset. |
+| `observation_step` | Integer environment step: 0, 32, 64, ..., including across segment boundaries. |
+| `executed_steps` | Exactly 32 after the first response; use the advertised `execute_steps` for other geometry. |
+| `obs` | Dictionary of `cam_high`, `cam_left_wrist`, `cam_right_wrist`; each is RGB uint8 `[T,H,W,3]`, with T=1 initially and T=32 subsequently. Initial `[H,W,3]` is also accepted. |
+| `state` | Current physical state in the named dictionaries below. |
+| `control_mode` | Optional `joint` or `eef`, selected from metadata and fixed until explicit reset. |
+| `reset` | Optional true to clear the entire session. With no `obs`, acknowledges reset; the next observation must be step 0. |
+
+Joint state uses `state.joint_action.left_arm`, `right_arm`, `left_gripper` and
+`right_gripper`. EEF state uses `state.endpose.left_endpose` and `right_endpose`
+as dataset-frame `[x,y,z,qx,qy,qz,qw]`, with grippers in either dictionary.
+Supply all channels required by the configured **state** mask, even when only
+one execution mode is used. The [adapter](../../tasks/client_server/server/adapter.py)
+resolves exact source masks from statistics provenance. If sources have
+different masks, supply both `adapter.state_mask` and `adapter.action_mask`
+(canonical 55-element masks) in YAML or via `--adapter-config JSON_FILE`.
+Default arm DOFs are 6/6; configure them for the robot. Coordinate transforms
+between dataset/world/robot frames remain the client's responsibility.
+
+Responses contain physical absolute actions in `action.joint` and/or
+`action.eef`; unsupported modes are `null`. Each row is left arm/pose, left
+gripper, right arm/pose, right gripper. With 6-DOF arms, joint actions have shape
+`[32,14]`; EEF actions have shape `[32,16]`. Execute the chosen mode only.
+`observation_step` echoes the input, `revision` counts successful predictions,
+`block_index` is zero-based within the segment, and `segment_start_step` is
+0, 128, 256, ... under defaults. `context_reset` is true on an automatic
+segment restart, not on the first request. Errors return `error` and
+`reset_required`. Prediction-video recording is not supported by this server.
+
+A minimal exchange, using real observations supplied by the robot client:
+
+```python
+from websockets.sync.client import connect
+from tasks.client_server.wire import packb, unpackb
+
+with connect("ws://127.0.0.1:8000", compression=None, max_size=128 * 1024 * 1024, proxy=None) as socket:
+    metadata = unpackb(socket.recv())
+    socket.send(packb({
+        "prompt": "Pick up the bottle.",
+        "control_mode": "joint",
+        "observation_step": 0,
+        "obs": initial_cameras,  # Actual RGB images from the three cameras.
+        "state": initial_state,
+    }))
+    response = unpackb(socket.recv())
+    # Execute response["action"]["joint"], recording RGB after every action.
+    # Send those frames and the measured endpoint state at observation_step=32.
+```
+
 ## Artifacts and verification
 
 Each new output directory contains `run.json`, `blocks.jsonl`, `generated.mp4`,
@@ -213,5 +326,11 @@ CPU and tiny-model checks establish contracts. NPU regression coverage also
 compares training and inference BF16 predictions with their configured operations.
 Full-checkpoint hardware acceptance records are kept in
 `dev-docs/causal_cosmos3_train_infer_audit_20261028/` in the surrounding workspace.
-KV caching, graph compilation, EMA, multi-device inference
-and environment control are outside this implementation.
+Server lifecycle, boundary handling and native tiny-model sampling are covered
+by [server tests](../../tests/models/diffusers/test_causal_cosmos3_server.py).
+The real WebSocket case requires `tasks/client_server/requirements.txt`;
+session tests run independently of those optional transport packages.
+Streaming VAE tests cover cache ownership/reset; they do not establish
+full-checkpoint numerical equivalence with training's VAE chunk schedule.
+KV caching, graph compilation, EMA, multi-device inference and robot/environment
+control are outside this implementation.
