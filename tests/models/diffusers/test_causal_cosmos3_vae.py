@@ -66,11 +66,17 @@ def test_streaming_state_is_session_owned_and_reset_discards_all_features(encode
     """Exercise lifecycle only; numerical streaming/full-window parity is separate."""
     stream = encoder.stream_encoder()
     video = torch.randint(0, 256, (3, 9, 16, 16), dtype=torch.uint8)
-    assert stream.encode(video[:, :1]).shape[1] == 1
+    first = stream.encode(video[:, :1])
+    assert first.shape[1] == 1
     assert any(feature is not None for feature in stream.features)
     features = stream.features
     encoder(video[:, :5])  # An unrelated encode clears the model-owned cache only.
     assert stream.features is features and any(feature is not None for feature in features)
+    saved = [feature.clone() if feature is not None else None for feature in features]
+    assert encoder.decode(first).shape == (3, 1, 16, 16)
+    assert stream.features is features
+    for before, after in zip(saved, features, strict=True):
+        torch.testing.assert_close(before, after)  # Video export must preserve the live stream.
     assert stream.encode(video[:, 1:]).shape[1] == 2
     stream.reset()
     assert stream.shape is None and all(feature is None for feature in stream.features)

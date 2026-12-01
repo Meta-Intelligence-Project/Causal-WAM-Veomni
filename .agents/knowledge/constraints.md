@@ -333,6 +333,10 @@ Core files:
   outputs, timestep gradients and parameter gradients with an independent FP32
   MLP oracle. A raw source `TimestepEmbedder` call without the VFM caller's
   precision context is not a valid native BF16 reference.
+  Prediction recording owns separate CPU latent segments: automatic rollover must
+  preserve them; explicit reset/disconnect/inference failure clears them. Decode
+  segments independently and drop subsequent initial frames when exporting MP4.
+  Successful export clears recording only, never the live streaming encoder.
 
 ## FlexAttention
 

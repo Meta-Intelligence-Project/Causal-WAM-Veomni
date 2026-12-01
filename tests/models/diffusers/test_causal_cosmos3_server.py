@@ -1,6 +1,7 @@
 """Measured serving: segment boundaries, native sampling, and WebSocket lifetime."""
 
 import copy
+import io
 import sys
 import threading
 from contextlib import contextmanager
@@ -51,6 +52,10 @@ class ObservedVAE:
                 return selected[:2, :, ::16, ::16].float() / 255
 
         return Stream()
+
+    def decode(self, latents):
+        # Native temporal expansion: one initial frame, then four per latent.
+        return torch.zeros(3, 1 + 4 * (latents.shape[1] - 1), 4, 6, dtype=torch.uint8)
 
 
 def serving_session(*, max_blocks=4, real_model=False):
@@ -171,7 +176,8 @@ def test_invalid_boundary_feedback_does_not_clear_or_advance_context(sampled, ch
 @pytest.mark.parametrize("failure", ["encode", "sample"])
 def test_inference_failure_clears_vae_and_requires_explicit_reset(sampled, monkeypatch, failure):
     session = serving_session()
-    session.infer(dict(observation(), prompt="Move."))
+    session.infer(dict(observation(), prompt="Move.", reset=True, record_video=True))
+    assert session.video_segments
 
     def fail(*args, **kwargs):
         raise RuntimeError("broken")
@@ -184,6 +190,7 @@ def test_inference_failure_clears_vae_and_requires_explicit_reset(sampled, monke
         with pytest.raises(RuntimeError, match="broken"):
             session.infer(observation(32))
     assert session.needs_reset and session.latents is None and session.encoder.features is None
+    assert not session.record_video and not session.video_segments
     with pytest.raises(ValueError, match="send reset"):
         session.infer(observation())
     assert session.infer(dict(observation(), reset=True, prompt="Move."))["revision"] == 1
@@ -196,6 +203,94 @@ def test_native_model_sampling_runs_across_segment_boundary():
         assert result["action"]["joint"].shape == (32, 14)
         assert np.isfinite(result["action"]["joint"]).all()
     assert result["context_reset"] and result["block_index"] == 0
+
+
+@pytest.mark.parametrize("max_blocks", [1, 2, 4])
+def test_recorded_predictions_survive_restarts_and_decode_with_separate_anchors(sampled, monkeypatch, max_blocks):
+    session = serving_session(max_blocks=max_blocks)
+    session.infer(dict(reset=True, record_video=True, prompt="Move."))
+    for index in range(2 * max_blocks + 1):
+        session.infer(observation(index * 32))
+    assert [len(segment) for segment in session.video_segments] == [max_blocks + 1, max_blocks + 1, 2]
+    decoded, written = [], []
+
+    def decode(latents):
+        decoded.append(latents.clone())
+        return torch.full((3, 1 + 4 * (latents.shape[1] - 1), 4, 6), len(decoded), dtype=torch.uint8)
+
+    def write(path, pixels, fps):
+        written.append((pixels.clone(), fps))
+        path.write_bytes(b"encoded-mp4")
+
+    monkeypatch.setattr(session.pipe.vae, "decode", decode)
+    monkeypatch.setattr(session_module, "write_video", write)
+    history = session.latents.clone()
+    features = session.encoder.features.clone()
+    revision = session.revision
+    response = session.infer(dict(finish_video=True))
+    assert response == dict(video_mp4=b"encoded-mp4", video_frames=1 + 8 * (2 * max_blocks + 1), video_fps=7.5)
+    assert [latent.shape[1] for latent in decoded] == [1 + 2 * max_blocks, 1 + 2 * max_blocks, 3]
+    for index, latent in enumerate(decoded):
+        assert latent.device.type == "cpu"
+        torch.testing.assert_close(
+            latent[:, :1], torch.full_like(latent[:, :1], (index * max_blocks * 32) % 256 / 255)
+        )
+        assert (latent[:, 1:] == 999).all()  # Record predictions, not real-feedback history.
+    pixels, fps = written[0]
+    assert pixels[0, :, 0, 0].tolist() == [1] * (1 + 8 * max_blocks) + [2] * (8 * max_blocks) + [3] * 8
+    assert fps == 7.5
+    assert not session.video_segments and not session.record_video
+    torch.testing.assert_close(session.latents, history)
+    torch.testing.assert_close(session.encoder.features, features)
+    assert session.revision == revision
+    assert session.infer(observation(revision * 32))["revision"] == revision + 1
+    assert not session.video_segments
+
+
+def test_recording_opt_in_empty_finish_and_explicit_reset(sampled):
+    session = serving_session()
+    session.infer(dict(observation(), prompt="Move."))
+    assert not session.video_segments
+    with pytest.raises(ValueError, match="No prediction video"):
+        session.infer(dict(finish_video=True))
+    session.infer(dict(reset=True, prompt="Move.", record_video=True))
+    with pytest.raises(ValueError, match="No prediction video"):
+        session.infer(dict(finish_video=True))
+    session.infer(observation())
+    assert session.video_segments
+    session.infer(dict(reset=True))
+    assert not session.record_video and not session.video_segments
+    assert session.latents is None and session.encoder.features is None
+
+
+@pytest.mark.parametrize("failure", ["decode", "write"])
+def test_failed_video_export_can_retry_without_resetting_inference(sampled, monkeypatch, failure):
+    session = serving_session()
+    session.infer(dict(observation(), reset=True, record_video=True, prompt="Move."))
+    history = session.latents.clone()
+    features = session.encoder.features.clone()
+
+    def fail(*args):
+        raise RuntimeError("export failed")
+
+    with monkeypatch.context() as patch:
+        if failure == "decode":
+            patch.setattr(session.pipe.vae, "decode", fail)
+        else:
+            patch.setattr(session_module, "write_video", fail)
+        with pytest.raises(RuntimeError, match="export failed"):
+            session.infer(dict(finish_video=True))
+    assert session.record_video and session.video_segments and not session.needs_reset
+    torch.testing.assert_close(session.latents, history)
+    torch.testing.assert_close(session.encoder.features, features)
+    result = session.infer(dict(finish_video=True))
+    import av
+
+    with av.open(io.BytesIO(result["video_mp4"])) as container:
+        assert len(list(container.decode(video=0))) == result["video_frames"] == 9
+        assert float(container.streams.video[0].average_rate) == result["video_fps"] == 7.5
+    with pytest.raises(ValueError, match="No prediction video"):
+        session.infer(dict(finish_video=True))
 
 
 def test_adapter_requires_exact_source_masks_and_matching_statistics():
@@ -306,13 +401,18 @@ def test_websocket_boundary_errors_single_client_and_reconnect(sampled):
         uri = f"ws://127.0.0.1:{server.socket.getsockname()[1]}"
         try:
             with connect(uri, proxy=None) as client:
-                assert unpackb(client.recv(timeout=5))["segment_steps"] == 32
+                metadata = unpackb(client.recv(timeout=5))
+                assert metadata["segment_steps"] == 32
+                assert metadata["video_decode_mode"] == "whole_sequence"
+                assert metadata["prediction_video_fps"] == 7.5
                 with connect(uri, proxy=None) as busy:
                     with pytest.raises(ConnectionClosed):
                         busy.recv(timeout=5)
                     assert busy.close_code == 1013
-                client.send(packb(dict(observation(), prompt="Move.")))
-                assert unpackb(client.recv(timeout=5))["revision"] == 1
+                client.send(packb(dict(observation(), prompt="Move.", reset=True, record_video=True)))
+                first = unpackb(client.recv(timeout=5))
+                assert first["revision"] == 1 and "structured_prompt" in first
+                assert first["server_timing"]["infer_ms"] >= 0
                 client.send(packb(observation()))
                 error = unpackb(client.recv(timeout=5))
                 assert "observation_step=32" in error["error"] and not error["reset_required"]
@@ -320,9 +420,18 @@ def test_websocket_boundary_errors_single_client_and_reconnect(sampled):
                 result = unpackb(client.recv(timeout=5))
                 assert result["context_reset"] and result["segment_start_step"] == 32
                 assert isinstance(result["action"]["joint"], np.ndarray)
+                client.send(packb(dict(finish_video=True)))
+                video = unpackb(client.recv(timeout=5))
+                assert isinstance(video["video_mp4"], bytes) and video["video_mp4"]
+                assert video["video_frames"] == 17 and video["video_fps"] == 7.5
+                assert video["server_timing"]["infer_ms"] >= 0
+                # Disconnect discards even an unfinished recording.
+                client.send(packb(dict(observation(), prompt="Move.", reset=True, record_video=True)))
+                assert unpackb(client.recv(timeout=5))["revision"] == 1
             # Wait on the actual session reservation, not an arbitrary reconnect sleep.
             with server._lifecycle:
                 assert server._lifecycle.wait_for(lambda: not server._connections, timeout=5)
+            assert not session.record_video and not session.video_segments
             with connect(uri, proxy=None) as client:
                 client.recv(timeout=5)
                 client.send(packb(dict(observation(), prompt="New task.")))

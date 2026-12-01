@@ -4,13 +4,14 @@
 import json
 import math
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import numpy as np
 import torch
 
 from veomni.data.causal_cosmos3.readers.observation import InitialObservation
 from veomni.data.causal_cosmos3.transforms.layout import camera_layout
-from veomni.models.diffusers.causal_cosmos3.inference import observation_sample, sample_block
+from veomni.models.diffusers.causal_cosmos3.inference import observation_sample, sample_block, write_video
 
 from .adapter import Unified55Adapter
 
@@ -92,6 +93,8 @@ class CausalInferenceSession:
             fps=self.fps,
             video_stride=self.pipe.geometry.video_stride,
             video_fps=self.fps / self.pipe.geometry.video_stride,
+            video_decode_mode="whole_sequence",
+            prediction_video_fps=self.fps / self.pipe.geometry.video_stride,
             camera_keys=list(CAMERA_KEYS),
             **self.adapter.metadata,
         )
@@ -107,6 +110,30 @@ class CausalInferenceSession:
         self.prompt = self.control_mode = self.camera_shapes = None
         self.revision = self.observation_step = 0
         self.needs_reset = False
+        self.record_video = False
+        self.video_segments = []
+
+    @torch.no_grad()
+    def finish_video(self):
+        """Return an episode MP4, decoding each independently anchored segment."""
+        if not self.record_video or not self.video_segments:
+            raise ValueError("No prediction video recorded; reset with record_video=True before inference")
+        frames = []
+        for index, segment in enumerate(self.video_segments):
+            pixels = self.pipe.vae.decode(torch.cat(segment, dim=1)).cpu()
+            # Every new segment starts at the previous segment's endpoint.
+            # Its measured anchor conditions decoding but must not add a frame.
+            frames.append(pixels[:, 1:] if index else pixels)
+        pixels = torch.cat(frames, dim=1)
+        fps = self.fps / self.pipe.geometry.video_stride
+        with TemporaryDirectory(prefix="veomni-inference-") as directory:
+            path = Path(directory) / "prediction.mp4"
+            write_video(path, pixels, fps)
+            result = dict(video_mp4=path.read_bytes(), video_frames=pixels.shape[1], video_fps=fps)
+        # Release recording only after export succeeds; failed export is retryable.
+        self.video_segments.clear()
+        self.record_video = False
+        return result
 
     @torch.no_grad()
     def infer(self, request):
@@ -114,16 +141,17 @@ class CausalInferenceSession:
             raise ValueError("Request must be a dictionary")
         if "state_mask" in request or "action_mask" in request:
             raise ValueError("Masks are configured on the server")
-        if request.get("record_video") or request.get("finish_video"):
-            raise ValueError("Prediction-video recording is not supported by this server")
         if request.get("reset", False):
             self.reset()
             self.prompt = request.get("prompt")
             self.control_mode = request.get("control_mode")
+            self.record_video = bool(request.get("record_video", False))
             if "obs" not in request:
                 return dict(reset=True, observation_step=0)
         if self.needs_reset:
             raise ValueError("Previous inference failed; send reset before continuing")
+        if request.get("finish_video", False):
+            return self.finish_video()
         prompt = request.get("prompt", self.prompt)
         mode = request.get("control_mode", self.control_mode)
         if mode is not None and mode not in self.adapter.available_control_modes:
@@ -183,6 +211,12 @@ class CausalInferenceSession:
                 generated["action"][-self.size :].cpu(), state.expand(self.size, -1), self.adapter.action_mask
             ).numpy()
             split = self.adapter.split_actions(action)
+            if self.record_video:
+                if self.segment_block == 0:
+                    self.video_segments.append([self.latents[:, :1].detach().cpu().clone()])
+                self.video_segments[-1].append(
+                    generated["video_latents"][:, -self.latent_block :].detach().cpu().clone()
+                )
         except Exception:
             self.reset()
             self.needs_reset = True
