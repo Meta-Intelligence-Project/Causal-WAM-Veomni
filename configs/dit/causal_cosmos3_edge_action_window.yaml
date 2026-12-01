@@ -52,7 +52,7 @@ data:
     patch_size: 2
   candidates:
     mode: frame_window  # or segmented
-    max_actions: 160
+    max_actions: 128
     start_stride: 1
     overlap: 0
     use_subtask: true
