@@ -14,6 +14,14 @@ from tasks.client_server.wire import packb, unpackb
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
+@pytest.fixture(autouse=True)
+def isolated_robot_lock(tmp_path, monkeypatch):
+    from tasks.client_server.client.piper import __main__ as entry
+
+    # Mocked robot runs must never contend with a live robot client.
+    monkeypatch.setattr(entry, "open", lambda *args: (tmp_path / "robot.lock").open("a+"), raising=False)
+
+
 class Connection:
     def __init__(self):
         self.requests = []
@@ -461,18 +469,27 @@ def test_piper_failed_video_export_does_not_poison_cleanup():
     assert p._request is None and p._sender is None
 
 
-def test_piper_stop_interrupts_video_export(tmp_path, monkeypatch):
-    from threading import Event, Thread
+@pytest.mark.parametrize("exit_kind", ["complete", "stop", "sigint", "sigterm", "error", "pending", "export_error"])
+def test_piper_exports_video_on_exit(tmp_path, monkeypatch, exit_kind):
+    import json
+    from threading import Event
 
     from tasks.client_server.client.piper import __main__ as entry
 
     entered, released = Event(), Event()
     stop_file = tmp_path / "stop.json"
 
-    def export(*args):
+    cleaned = []
+
+    def export(path):
+        assert cleaned == ["camera", "piper", "logger"]
+        assert not released.is_set(), "Export must precede transport close"
         entered.set()
-        assert released.wait(5), "Video request must be aborted before waiting for a response"
-        raise RuntimeError("transport closed")
+        stop_file.write_text('{"emergency_stop": true}')
+        if exit_kind == "export_error":
+            raise RuntimeError("encoder failed")
+        path.write_bytes(b"test mp4")
+        return dict(prediction_video_frames=9, prediction_video_fps=7.5)
 
     client = SimpleNamespace(
         metadata=dict(actions_per_block=32, execute_steps=32, fps=30, video_stride=4, left_arm_dof=6, right_arm_dof=6),
@@ -481,12 +498,14 @@ def test_piper_stop_interrupts_video_export(tmp_path, monkeypatch):
     )
     robot = SimpleNamespace(set_speed_percent=lambda _: None)
     piper = SimpleNamespace(
-        connect=lambda: None, enable=lambda: None, close=lambda: None, robot_l=robot, robot_r=robot
+        connect=lambda: None, enable=lambda: None, close=lambda: cleaned.append("piper"), robot_l=robot, robot_r=robot
     )
     hardware = SimpleNamespace(
-        InferenceLogger=lambda *args: SimpleNamespace(start=lambda _: None, finish=lambda *args: None),
+        InferenceLogger=lambda *args: SimpleNamespace(
+            start=lambda _: None, finish=lambda *args: cleaned.append("logger")
+        ),
         PiperController=lambda **kwargs: piper,
-        CameraManager=lambda **kwargs: SimpleNamespace(start=lambda: None, stop=lambda: None),
+        CameraManager=lambda **kwargs: SimpleNamespace(start=lambda: None, stop=lambda: cleaned.append("camera")),
         restore_movej_mode=lambda _: None,
     )
     cfg = SimpleNamespace(
@@ -517,21 +536,32 @@ def test_piper_stop_interrupts_video_export(tmp_path, monkeypatch):
     def loop(piper, camera, protocol, cfg, logger, smoother, send, check_stop, report):
         protocol.predicted_chunks = 1
         report.update(status="complete")
+        if exit_kind == "pending":
+            protocol.predicted_chunks = 0
+            protocol._request = protocol._submit(lambda: None)
+        if exit_kind in ("stop", "pending"):
+            stop_file.write_text('{"emergency_stop": true}')
+            raise KeyboardInterrupt("Stop requested")
+        if exit_kind in ("sigint", "sigterm"):
+            import os
+            import signal
+
+            os.kill(os.getpid(), signal.SIGINT if exit_kind == "sigint" else signal.SIGTERM)
+        if exit_kind == "error":
+            raise RuntimeError("execution failed")
 
     hardware.send_action = lambda *args: None
+    expected_code = 130 if exit_kind in ("stop", "pending", "sigint", "sigterm") else 1 if exit_kind == "error" else 0
+    assert entry.run(cfg, hardware, stop_file, loop=loop) == expected_code
+    assert entered.is_set() and released.is_set()
+    report = json.loads((tmp_path / "report.json").read_text())
+    if exit_kind == "export_error":
+        assert report["prediction_video_error"] == "encoder failed"
+    else:
+        from pathlib import Path
 
-    def stop_export():
-        if entered.wait(5):
-            stop_file.write_text('{"emergency_stop": true}')
-
-    stopper = Thread(target=stop_export)
-    stopper.start()
-    try:
-        assert entry.run(cfg, hardware, stop_file, loop=loop) == 130
-        assert released.is_set()
-    finally:
-        released.set()
-        stopper.join(timeout=5)
+        assert Path(report["prediction_video_path"]).read_bytes() == b"test mp4"
+    assert report["status"] == ("stopped" if expected_code == 130 else "failed" if expected_code else "complete")
 
 
 @pytest.mark.parametrize("operation", ["reset", "serial", "feedback"])

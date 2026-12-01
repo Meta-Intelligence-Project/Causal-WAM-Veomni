@@ -294,6 +294,17 @@ uses measured `state_unified`, `action_unified` targets, `mask_state` and
 and measured statistics matching the training data and checkpoint. POC XYZ is
 in millimeters, joints in radians, grippers in meters and quaternions in xyzw
 order; display conversion must not change inputs.
+
+For real Piper runs, `client.save_prediction_video: true` exports the accumulated
+prediction video during client cleanup, including Ctrl+C, SIGTERM, stop-file
+requests and execution errors. Camera/robot resources and observation recordings
+are closed first; the client then drains the active RPC, cancels queued feedback,
+and keeps the server connection open for whole-sequence VAE decoding and MP4
+download. Allow this cleanup to finish after stopping. The file is saved in the
+run directory as `YYYYMMDD_HHMMSS_NN.mp4`; export errors are reported separately
+without replacing the original run error. No prediction means no video. Forced
+process termination, power loss or an unavailable server cannot guarantee export.
+
 Unit labels are optional metadata. Inference does not validate a unit whitelist
 or convert physical units; input values and normalization statistics must use
 the same conventions as training. Agibot grippers can retain their native scale.
