@@ -2784,7 +2784,8 @@ def test_validation_distributed_means_skips_and_prepare_failure(roots, tmp_path,
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_inference_initial_reader_requests_only_one_observation(roots, monkeypatch):
+@pytest.mark.parametrize("start,horizon", [(5, 37), (5, 1000), (74, 1000)])
+def test_inference_initial_reader_requests_only_one_observation(roots, monkeypatch, start, horizon):
     import veomni.data.causal_cosmos3.readers.observation as observation
     from veomni.data.causal_cosmos3.transforms.processing import ActionProcessor, Geometry
 
@@ -2812,6 +2813,7 @@ def test_inference_initial_reader_requests_only_one_observation(roots, monkeypat
 
     monkeypatch.setattr(observation, "read_rows", checked)
     monkeypatch.setattr(observation, "read_window", lambda *a, **kw: pytest.fail("Future window must not be read"))
+    monkeypatch.setattr(observation, "plan_window", lambda *a, **kw: pytest.fail("Rollout must not plan a GT window"))
 
     def decode(path, timestamps, output, **kwargs):
         assert len(timestamps) == 1
@@ -2819,15 +2821,36 @@ def test_inference_initial_reader_requests_only_one_observation(roots, monkeypat
 
     monkeypatch.setattr(observation, "decode_into", decode)
     initial = observation.read_initial_observation(
-        roots[0], 17, 5, 37, source=source, processor=ActionProcessor(statistics()), geometry=Geometry()
+        roots[0], 17, start, horizon, source=source, processor=ActionProcessor(statistics()), geometry=Geometry()
     )
-    assert calls == [(5, 6)]
-    assert initial.state[0] == 6
-    assert initial.horizon == 37
+    assert calls == [(start, start + 1)]
+    assert initial.state[0] == start + 1
+    assert initial.horizon == horizon
     assert initial.caption == "fallback"
     assert initial.fps == 25
     assert initial.image.shape == (3, 1, 256, 256)
     assert initial.image.eq(37).all()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("video_only", [False, True])
+@pytest.mark.parametrize("start", [-1, 75])
+def test_rollout_initial_frame_must_exist_in_episode(roots, monkeypatch, video_only, start):
+    import veomni.data.causal_cosmos3.readers.observation as observation
+    from veomni.data.causal_cosmos3.transforms.processing import ActionProcessor, Geometry
+
+    monkeypatch.setattr(observation, "read_rows", lambda *a, **kw: pytest.fail("Must not read outside episode"))
+    with pytest.raises(IndexError, match="outside observation range"):
+        observation.read_initial_observation(
+            roots[0],
+            17,
+            start,
+            1000,
+            source=dict(cameras=dict(head="cam"), viewpoint="ego_view"),
+            processor=None if video_only else ActionProcessor(statistics()),
+            geometry=observation.VideoGeometry() if video_only else Geometry(),
+            video_only=video_only,
+        )
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -2925,3 +2948,103 @@ def test_inference_exports_measured_gt_before_normalization_clipping(roots, monk
     )
     assert sample["action"][:, 0].eq(1.5).all()
     torch.testing.assert_close(sample["ground_truth_actions"][:, 0], torch.arange(1, 33, dtype=torch.float32))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("start,horizon", [(5, 37), (5, 1000), (74, 1000)])
+def test_pure_video_inference_readers_never_request_robot_columns(roots, monkeypatch, start, horizon):
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+    import veomni.data.causal_cosmos3.readers.observation as observation
+
+    source = dict(
+        cameras=dict(head="cam"), viewpoint="ego_view", columns=dict(state="missing_state", target="missing_action")
+    )
+    original = reader.read_rows
+    requests = []
+
+    def checked(path, start, stop, columns):
+        assert set(columns) == {"timestamp", "task_index"}
+        requests.append((start, stop))
+        return original(path, start, stop, columns)
+
+    monkeypatch.setattr(reader, "read_rows", checked)
+    monkeypatch.setattr(observation, "read_rows", checked)
+    monkeypatch.setattr(reader, "decode_into", lambda path, timestamps, output, **kwargs: output.fill(23))
+    monkeypatch.setattr(observation, "decode_into", lambda path, timestamps, output, **kwargs: output.fill(23))
+    geometry = observation.VideoGeometry()
+    initial = observation.read_initial_observation(
+        roots[0],
+        17,
+        start,
+        horizon,
+        source=source,
+        processor=None,
+        geometry=geometry,
+        video_only=True,
+    )
+    assert requests == [(start, start + 1)]
+    assert initial.horizon == horizon
+    assert not hasattr(initial, "state") and not hasattr(initial, "action_mask")
+    assert initial.image.shape == (3, 1, 256, 256)
+    sample = observation.read_teacher_window(
+        roots[0],
+        17,
+        0,
+        64,
+        source=source,
+        processor=None,
+        geometry=geometry,
+        tokenize=tokenize,
+        task="video",
+        history=3,
+    )
+    assert not {"state", "states", "action", "action_mask", "state_mask"} & sample.keys()
+    assert sample["real_video_frames"] == 17 and sample["block_size"] == 2
+    assert sample["conditioning_fps"] == 6.25
+    assert sample["video"].shape == (3, 17, 256, 256)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("video_only", [False, True])
+def test_teacher_window_still_stops_at_episode_end(roots, monkeypatch, video_only):
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+    from veomni.data.causal_cosmos3.readers.observation import VideoGeometry, read_teacher_window
+    from veomni.data.causal_cosmos3.transforms.processing import ActionProcessor, Geometry
+
+    monkeypatch.setattr(reader, "decode_into", lambda path, timestamps, output, **kwargs: output.fill(23))
+    sample = read_teacher_window(
+        roots[0],
+        17,
+        70,
+        1000,
+        source=dict(cameras=dict(head="cam"), viewpoint="ego_view"),
+        processor=None if video_only else ActionProcessor(statistics()),
+        geometry=VideoGeometry() if video_only else Geometry(),
+        tokenize=tokenize,
+        task="video" if video_only else "policy",
+        history=3,
+    )
+    if video_only:
+        assert sample["real_video_frames"] == 2
+    else:
+        assert sample["real_action_steps"] == 4
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_pure_video_npz_requires_only_images_and_prompt(tmp_path):
+    from veomni.data.causal_cosmos3.readers.observation import VideoGeometry, read_npz_observation
+
+    path = tmp_path / "initial.npz"
+    np.savez(path, image=np.full((48, 64, 3), 12, dtype=np.uint8), prompt="move")
+    initial = read_npz_observation(
+        path,
+        source=dict(npz_cameras=dict(head="image"), viewpoint="ego_view"),
+        processor=None,
+        geometry=VideoGeometry(),
+        fps=30,
+        horizon=64,
+        video_only=True,
+    )
+    assert initial.caption == "move" and initial.horizon == 64
+    assert initial.image.shape[1] == 1 and initial.image.eq(12).all()
+    assert not hasattr(initial, "state")

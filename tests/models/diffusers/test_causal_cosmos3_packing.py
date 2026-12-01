@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 import pytest
 import torch
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import eager_ops_config, ops_config_scope
 from tests.models.diffusers.test_causal_cosmos3 import tiny_config
 from veomni.data.causal_cosmos3.transforms.processing import Geometry
@@ -530,6 +531,7 @@ def test_constructed_positions_reach_network_rope_and_backward(monkeypatch):
 
 def payload_sample(task="policy", **geometry):
     sample = sample_input(task, **geometry)
+    sample["mode"] = {"policy": "policy", "id": "inverse_dynamics", "fd": "forward_dynamics"}[task]
     for key in ("video_latents", "action", "states"):
         sample[key] = torch.arange(sample[key].numel(), dtype=torch.float32).reshape(sample[key].shape) / 100
     sample.update(
@@ -989,3 +991,101 @@ def test_invalid_timestep_and_supervision_metadata(key, value, match):
         sample[key] = value
     with pytest.raises(ValueError, match=match):
         pack_model_inputs([sample], [sample["video_latents"]], [sample["action"]], timesteps=times)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("task", ["policy", "fd", "id", "video"])
+@pytest.mark.parametrize("index", [0, 1, 2])
+@pytest.mark.parametrize("backend", ["dense", "grouped"])
+def test_direct_inference_packing_matches_full_window_coordinates_and_predictions(task, index, backend):
+    from veomni.models.diffusers.causal_cosmos3.cosmos3_core.inference_packing import pack_inference_inputs
+    from veomni.models.diffusers.causal_cosmos3.inference import prepare_inference_block
+
+    torch.manual_seed(18)
+    if task == "video":
+        sample = video_payload_sample(frames=7, height=3, width=5, history=1)
+    else:
+        sample = payload_sample(task, actions=96, height=3, width=5, history=1)
+    block_sample = dict(sample)
+    # Inference derives fixed modalities from mode, not training condition indexes.
+    block_sample.pop("condition_frame_indexes_vision")
+    block_sample.pop("condition_frame_indexes_action", None)
+    if task in ("policy", "id"):
+        del block_sample["action"]  # Generating actions requires no action values.
+    block = prepare_inference_block(block_sample, index)
+    assert (block.video_condition is not None) == (task == "id")
+    if block.action is not None:
+        assert (block.action.action_condition is not None) == (task == "fd")
+    current_video = torch.randn_like(sample["video_latents"])
+    current_action = None if task == "video" else torch.randn_like(sample["action"])
+    times = torch.zeros(sample["video_latents"].shape[1], dtype=torch.float32)
+    times[block.start_frame : block.start_frame + block.video_shape[1]] = 525.5
+    full, (full_span,), _ = pack_model_inputs(
+        [sample],
+        [current_video],
+        None if task == "video" else [current_action],
+        timesteps=[times],
+        has_action=task != "video",
+    )
+    if task != "video":
+        # The old inference entry clears invalid channels immediately before forward.
+        full["action_tokens"] = full["action_tokens"].masked_fill(~full["action_mask"], 0)
+    compact, span = pack_inference_inputs(
+        block,
+        current_video[:, block.start_frame : block.start_frame + block.video_shape[1]],
+        None
+        if task == "video"
+        else current_action[block.action.start_step : block.action.start_step + block.action.num_steps],
+        timestep=torch.tensor(525.5),
+    )
+    layout = full["layout"]
+    keep = [
+        i
+        for i, (role, b) in enumerate(zip(layout.roles, layout.block_ids, strict=True))
+        if role == -1 or (role == 0 and b < index) or (role != 0 and b == index)
+    ]
+    for field in ("sample_ids", "block_ids", "roles", "modalities", "frame_ids"):
+        assert getattr(compact["layout"], field) == tuple(getattr(layout, field)[i] for i in keep)
+    torch.testing.assert_close(compact["position_ids"], full["position_ids"][:, keep], atol=0, rtol=0)
+    for modality, name in ((1, "video"), (2, "action"), (3, "state")):
+        if task == "video" and modality > 1:
+            assert f"{name}_tokens" not in compact
+            continue
+        kept = set(keep)
+        rows = [
+            row
+            for row, original in enumerate(i for i, m in enumerate(layout.modalities) if m == modality)
+            if original in kept
+        ]
+        for suffix in ("tokens", "timesteps", "mask"):
+            key = f"{name}_{suffix}"
+            if key in full:
+                torch.testing.assert_close(compact[key], full[key][rows], atol=0, rtol=0)
+    patches = 2 * 3  # ceil(3/2) * ceil(5/2)
+    expected_length = len(block.text_ids) + (block.start_frame + block.video_shape[1]) * patches
+    if task != "video":
+        expected_length += block.action.num_steps + 1
+    assert len(compact["layout"].roles) == expected_length < len(layout.roles)
+    # Build a real multi-layer network: removing a direct KV dependency alone is
+    # insufficient if indirect history dependencies were accidentally discarded.
+    with ops_config_scope(eager_ops_config()):
+        model = Cosmos3Model(
+            tiny_config(action_interface="none", state_dim=0) if task == "video" else tiny_config()
+        ).eval()
+    with torch.no_grad():
+        expected = model(**full, attention_backend=backend)
+        actual = model(**compact, attention_backend=backend)
+    full_current = expected.video[full_span.current_video_rows]
+    torch.testing.assert_close(
+        actual.video[span.current_video_rows],
+        full_current[block.start_frame * patches : (block.start_frame + block.video_shape[1]) * patches],
+        atol=2e-6,
+        rtol=2e-6,
+    )
+    if task == "video":
+        assert actual.action is None
+    else:
+        first = block.action.start_step
+        torch.testing.assert_close(
+            actual.action, expected.action[first : first + block.action.num_steps], atol=2e-6, rtol=2e-6
+        )

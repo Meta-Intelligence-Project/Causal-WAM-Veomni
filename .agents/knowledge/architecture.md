@@ -119,6 +119,27 @@ Distilled schedules travel in `Cosmos3Config.fixed_step_sampler_config` and are
 preserved by the standalone legacy converter; the pipeline resolves distilled
 guidance to 1 and records it in the effective inference config.
 
+Inference uses `cosmos3_core/inference_packing.py`: `InferenceBlock` separates
+Clean history from current `video_shape`, with optional `video_condition` only
+for IDM. `ActionBlock` carries the step count, state and masks; only FD supplies
+`action_condition`. Neither interface requires placeholder target tensors. `pack_inference_inputs` directly builds the compact layout
+with original block/frame/step positions; it never prunes a complete training pack.
+`InferenceBlock.mode` fixes the solver layout: Policy `[video | action]`, IDM
+`[action]`, FD / pure video `[video]`, with only valid action channels.
+`sample_block` returns current-block outputs without inferring the task from masks.
+Packing uses the same mode for condition roles/timesteps, with no inference
+condition-index lists. Policy/video rollout encode only historical pixels;
+Policy normalizes one state anchor and constructs the block directly.
+Dataset rollout reads one observation directly from shared episode metadata,
+without `plan_window`; its horizon is the user-requested generation length,
+including when starting at the last episode frame. Teacher forcing alone uses
+`episode_window` / `plan_window` to clip reads to measured episode bounds.
+Callers supply history and join it with the completed block for causal VAE decoding.
+Keep the full past Clean prefix in the existing window: direct attention history
+limits do not eliminate indirect dependencies across layers. `task: video` uses
+`VideoGeometry`, image-only input readers and pixel feedback without robot statistics,
+action/state payloads or action artifacts. Training packing remains independent.
+
 ### FlexAttention package
 
 Flex is a package under `veomni/ops/kernels/attention/standard/flex/`: `__init__.py` owns dispatch/Ulysses, `_inputs.py` owns input handling, `_fa4.py` owns compiled execution, and `_fa4_sm90_compat.py` owns the pinned bounds shim. The mask builder remains in `attention/mask/flex.py`.

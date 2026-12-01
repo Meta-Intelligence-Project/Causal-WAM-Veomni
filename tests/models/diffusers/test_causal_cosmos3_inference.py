@@ -25,14 +25,30 @@ from veomni.models.diffusers.causal_cosmos3.cosmos3_transformer.modeling_cosmos3
 from veomni.models.diffusers.causal_cosmos3.inference import (
     CausalCosmos3Pipeline,
     load_trained_model,
+    prepare_inference_block,
     rollout,
-    sample_block,
     teacher_forcing,
+)
+from veomni.models.diffusers.causal_cosmos3.inference import (
+    sample_block as sample_current_block,
 )
 from veomni.utils.device import IS_NPU_AVAILABLE
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+def sample_block(model, sample, index, **kwargs):
+    """Adapt full-window test fixtures to the public current-block contract."""
+    block = prepare_inference_block(sample, index)
+    if noise := kwargs.get("initial_noise"):
+        kwargs["initial_noise"] = dict(
+            video=noise["video"][:, block.start_frame : block.start_frame + block.video_shape[1]]
+        )
+        if block.action is not None:
+            first = block.action.start_step
+            kwargs["initial_noise"]["action"] = noise["action"][first : first + block.action.num_steps]
+    return sample_current_block(model, block, **kwargs)
 
 
 class ConstantVelocity(torch.nn.Module):
@@ -55,32 +71,27 @@ class ConstantVelocity(torch.nn.Module):
 @pytest.mark.parametrize("task", ["policy", "fd", "id"])
 @pytest.mark.parametrize("steps", [1, 2, 5])
 @pytest.mark.parametrize("fixed_step", [None, dict(t_list=[0.999, 0.5])])
-def test_sampling_freezes_other_blocks_conditions_and_invalid_channels(task, steps, fixed_step):
+def test_sampling_returns_only_current_block_and_freezes_conditions_and_invalid_channels(task, steps, fixed_step):
     sample = payload_sample(task, actions=64)
     model = ConstantVelocity()
     noise = {"video": torch.ones_like(sample["video_latents"]) * 3, "action": torch.ones_like(sample["action"]) * 4}
     before = copy.deepcopy(sample)
     rng = torch.get_rng_state()
     generated = sample_block(model, sample, 0, steps=steps, initial_noise=noise, fixed_step_sampler_config=fixed_step)
-    torch.testing.assert_close(generated["video_latents"][:, 0], sample["video_latents"][:, 0], atol=0, rtol=0)
-    torch.testing.assert_close(generated["video_latents"][:, 3:], sample["video_latents"][:, 3:], atol=0, rtol=0)
+    assert generated["video_latents"].shape == sample["video_latents"][:, 1:3].shape
+    assert generated["action"].shape == sample["action"][:32].shape
     assert not generated["action"][:, 1].any()
-    torch.testing.assert_close(
-        generated["action"][32:], sample["action"][32:].masked_fill(~sample["action_mask"], 0), atol=0, rtol=0
-    )
     if task == "id":
-        torch.testing.assert_close(generated["video_latents"], sample["video_latents"], atol=0, rtol=0)
+        torch.testing.assert_close(generated["video_latents"], sample["video_latents"][:, 1:3], atol=0, rtol=0)
     elif fixed_step is None:
         # Reference UniPC schedule starts at sigma=0.999; constant flow integrates exactly.
-        torch.testing.assert_close(
-            generated["video_latents"][:, 1:3], noise["video"][:, 1:3] - 0.999, atol=2e-5, rtol=0
-        )
+        torch.testing.assert_close(generated["video_latents"], noise["video"][:, 1:3] - 0.999, atol=2e-5, rtol=0)
     if task == "fd":
         torch.testing.assert_close(
-            generated["action"], sample["action"].masked_fill(~sample["action_mask"], 0), atol=0, rtol=0
+            generated["action"], sample["action"][:32].masked_fill(~sample["action_mask"], 0), atol=0, rtol=0
         )
     elif fixed_step is None:
-        torch.testing.assert_close(generated["action"][:32, 0], noise["action"][:32, 0] - 0.999, atol=2e-5, rtol=0)
+        torch.testing.assert_close(generated["action"][:, 0], noise["action"][:32, 0] - 0.999, atol=2e-5, rtol=0)
     assert torch.equal(torch.get_rng_state(), rng)
     for key, value in sample.items():
         if isinstance(value, torch.Tensor):
@@ -93,7 +104,7 @@ def test_sampling_freezes_other_blocks_conditions_and_invalid_channels(task, ste
         elif task == "fd":
             assert not action_times.any() and video_times.any()
         else:
-            assert set(action_times.unique().tolist()) == set(video_times.unique().tolist())
+            assert set(action_times.unique().tolist()) == set(video_times.unique().tolist()) - {0.0}
 
 
 @pytest.mark.parametrize("interval,expected", [(None, [800, 500, 200]), ([200, 800], [500]), ([900, 1001], [])])
@@ -149,9 +160,7 @@ def test_cfg_norm_caps_joint_active_video_action_norm_without_amplification(guid
     na = len(sample["action"]) * int(sample["action_mask"].sum())
     v, a = 1 + guidance, 1 + guidance * 4
     scale = min(1, math.sqrt((nv * 2**2 + na * 5**2) / (nv * v**2 + na * a**2)))
-    torch.testing.assert_close(
-        generated["video_latents"][:, 1:], torch.full_like(noise["video"][:, 1:], -0.5 * v * scale)
-    )
+    torch.testing.assert_close(generated["video_latents"], torch.full_like(noise["video"][:, 1:], -0.5 * v * scale))
     torch.testing.assert_close(generated["action"][:, 0], torch.full_like(noise["action"][:, 0], -0.5 * a * scale))
     assert not generated["action"][:, 1].any()
 
@@ -298,10 +307,10 @@ def test_real_model_cannot_read_current_clean_targets_or_future_ground_truth():
     first = sample_block(model, sample, 0, steps=2, initial_noise=noise)
     changed = copy.deepcopy(sample)
     changed["video_latents"][:, 1:] += 500
-    changed["action"] += 500
+    del changed["action"]  # Policy needs no target actions, even as placeholders.
     changed["states"][1:] += 500
     second = sample_block(model, changed, 0, steps=2, initial_noise=noise)
-    torch.testing.assert_close(first["video_latents"][:, 1:3], second["video_latents"][:, 1:3], atol=1e-6, rtol=1e-6)
+    torch.testing.assert_close(first["video_latents"], second["video_latents"], atol=1e-6, rtol=1e-6)
     torch.testing.assert_close(first["action"][:32], second["action"][:32], atol=1e-6, rtol=1e-6)
 
 
@@ -399,18 +408,25 @@ def test_rollout_uses_decoded_pixels_and_final_valid_absolute_action(monkeypatch
     seen = []
 
     class VAE:
-        def encode_pack(self, samples):
-            sample = samples[0]
-            seen.append(copy.deepcopy(sample))
-            return [{**sample, "video_latents": torch.zeros(2, 1 + (sample["video"].shape[1] - 1) // 4, 2, 2)}]
+        def __call__(self, pixels):
+            seen.append(pixels.clone())
+            return torch.zeros(2, 1 + (pixels.shape[1] - 1) // 4, 2, 2)
 
         def decode(self, latents):
             return torch.ones(3, 1 + (latents.shape[1] - 1) * 4, 32, 32, dtype=torch.uint8) * (20 + 30 * len(seen))
 
-    def controlled(model, sample, block, **kwargs):
-        action = torch.zeros_like(sample["action"])
-        action[-32:, 0] = torch.arange(1, 33) / 100
-        return dict(video_latents=sample["video_latents"], action=action, seeds={"video": 1, "action": 2})
+    def controlled(model, block, **kwargs):
+        assert block.video_condition is block.action.action_condition is None
+        assert block.history_frames == history
+        assert block.action.start_step == block.index * 32
+        assert block.action.state_frame == block.index * 2
+        anchor = initial.state.clone()
+        anchor[0] = 2 + 32 * (len(seen) - 1)
+        expected_state, _ = processor.normalize(anchor[None], initial.state_mask, "state")
+        torch.testing.assert_close(block.action.state, expected_state)
+        action = torch.zeros(block.action.num_steps, len(block.action.action_mask))
+        action[:, 0] = torch.arange(1, 33) / 100
+        return dict(video_latents=torch.zeros(block.video_shape), action=action, seeds={"video": 1, "action": 2})
 
     monkeypatch.setattr(inference_module, "sample_block", controlled)
     dummy = ConstantVelocity()
@@ -432,10 +448,9 @@ def test_rollout_uses_decoded_pixels_and_final_valid_absolute_action(monkeypatch
         1 + 8 * min(i + 1, context_limit) for i in range(count)
     ]
     full_history = initial.image.clone()
-    for index, sample in enumerate(seen):
-        torch.testing.assert_close(sample["video"][:, :-8], full_history[:, -(1 + 8 * context_limit) :])
-        assert sample["video"][:, -8:].eq(0).all()
-        assert sample["history_blocks"] == history
+    for index, pixels in enumerate(seen):
+        # The VAE sees only real history, with no zero future frames appended.
+        torch.testing.assert_close(pixels, full_history[:, -(1 + 8 * context_limit) :])
         full_history = torch.cat(
             (full_history, torch.full_like(initial.image.expand(-1, 8, -1, -1), 50 + 30 * index)), dim=1
         )
@@ -444,8 +459,44 @@ def test_rollout_uses_decoded_pixels_and_final_valid_absolute_action(monkeypatch
     assert result.blocks[-1]["valid_steps"] == 3
     assert result.blocks[-1]["padded_action_steps"] == 29
     assert result.blocks[-1]["temporal_padding_frames"] == 8
-    assert result.blocks[-1]["latent_shape"] == [2, 1 + 2 * (context_limit + 1), 2, 2]
+    assert result.blocks[-1]["latent_shape"] == [2, 1 + 2 * context_limit, 2, 2]
     assert (processor.state_mapping is not None) == mapped_source
+
+
+@pytest.mark.parametrize("fixed_step", [None, dict(t_list=[0.999, 0.5])])
+def test_policy_rollout_samples_from_history_and_state_without_target_payloads(fixed_step):
+    initial, processor, source = feedback_fixture(horizon=33)
+    encoded_pixels = []
+
+    class VAE:
+        def __call__(self, pixels):
+            encoded_pixels.append(pixels.clone())
+            return torch.full((2, 1 + (pixels.shape[1] - 1) // 4, 2, 2), 0.5)
+
+        def decode(self, latents):
+            assert torch.isfinite(latents).all()
+            return torch.full((3, 1 + (latents.shape[1] - 1) * 4, 32, 32), 50, dtype=torch.uint8)
+
+    with ops_config_scope(eager_ops_config()):
+        model = Cosmos3Model(tiny_config(action_dim=55, state_dim=55)).eval()
+    pipe = CausalCosmos3Pipeline(
+        model,
+        VAE(),
+        processor,
+        lambda prompt: [1, 2],
+        dict(source=source, sampling=dict(history=1, steps=2, fixed_step_sampler_config=fixed_step)),
+    )
+    result = rollout(pipe, initial)
+    assert result.actions.shape == (33, 55)
+    assert torch.isfinite(result.actions).all()
+    assert not result.actions[:, ~initial.action_mask].any()
+    assert result.video.shape == (3, 9, 32, 32)
+    torch.testing.assert_close(encoded_pixels[0], initial.image)
+    torch.testing.assert_close(encoded_pixels[1][:, :1], initial.image)
+    assert encoded_pixels[1].shape[1] == 9
+    assert encoded_pixels[1][:, 1:].eq(50).all()
+    assert [record["input_pixel_frames"] for record in result.blocks] == [1, 9]
+    torch.testing.assert_close(torch.tensor(result.blocks[1]["anchor"]), result.actions[31])
 
 
 @pytest.mark.parametrize("task", ["forward_dynamics", "inverse_dynamics", "policy"])
@@ -484,13 +535,15 @@ def test_teacher_forcing_uses_measured_next_block_history_and_state(monkeypatch,
             return [{**samples[0], "video_latents": torch.full((2, 5, 2, 2), 0.5)}]
 
         def decode(self, latents):
-            return torch.full((3, 17, 32, 32), 99, dtype=torch.uint8)
+            return torch.full((3, 1 + (latents.shape[1] - 1) * 4, 32, 32), 99, dtype=torch.uint8)
 
-    def controlled(model, encoded, block, **kwargs):
-        seen.append(block)
-        torch.testing.assert_close(encoded["states"], original["states"], atol=0, rtol=0)
-        assert encoded["video_latents"].eq(0.5).all()
-        return dict(video_latents=encoded["video_latents"] + 1, action=torch.ones(64, 55), seeds={})
+    def controlled(model, block, **kwargs):
+        seen.append(block.index)
+        torch.testing.assert_close(
+            block.action.state, original["states"][block.index : block.index + 1], atol=0, rtol=0
+        )
+        assert block.history_video.eq(0.5).all()
+        return dict(video_latents=torch.full(block.video_shape, 1.5), action=torch.ones(32, 55), seeds={})
 
     monkeypatch.setattr(inference_module, "sample_block", controlled)
     pipe = CausalCosmos3Pipeline(
@@ -575,18 +628,19 @@ def test_vae_decode_inverts_normalization_quantizes_and_clears_cache(fail):
     assert vae.vae.cleared == 1
 
 
-def test_real_cfg_uses_distinct_text_without_changing_known_first_frame():
+def test_real_cfg_uses_distinct_text_without_changing_known_history():
     sample = payload_sample("policy", actions=32)
     with ops_config_scope(eager_ops_config()):
         model = Cosmos3Model(tiny_config()).eval()
     noise = dict(video=torch.randn_like(sample["video_latents"]), action=torch.randn_like(sample["action"]))
+    history = sample["video_latents"][:, :1].clone()
     plain = sample_block(model, sample, 0, steps=2, initial_noise=noise)
     guided = sample_block(
         model, sample, 0, steps=2, initial_noise=noise, guidance=2, negative_text_ids=torch.tensor([0])
     )
     assert torch.isfinite(guided["action"]).all()
     assert not torch.equal(plain["action"], guided["action"])
-    torch.testing.assert_close(guided["video_latents"][:, 0], sample["video_latents"][:, 0], atol=0, rtol=0)
+    torch.testing.assert_close(history, sample["video_latents"][:, :1], atol=0, rtol=0)
 
 
 def test_one_frame_output_records_exact_fps_timestamps_and_physical_actions(tmp_path):
@@ -631,3 +685,247 @@ def test_one_frame_output_records_exact_fps_timestamps_and_physical_actions(tmp_
     assert (output / "actions.svg").stat().st_size > 0
     with pytest.raises(FileExistsError):
         save_result(result, output, config={}, checkpoint=tmp_path / "ckpt", identity={})
+
+
+@pytest.mark.parametrize("task", ["policy", "fd", "id", "video"])
+@pytest.mark.parametrize("index", [0, 1])
+def test_compact_sampler_matches_full_window_unipc_with_cfg(task, index):
+    from tests.models.diffusers.test_causal_cosmos3_packing import video_payload_sample
+    from veomni.models.diffusers.causal_cosmos3.cosmos3_core.packing import pack_model_inputs
+    from veomni.models.diffusers.causal_cosmos3.cosmos3_core.patching import unpatchify_video
+
+    torch.manual_seed(18)
+    sample = video_payload_sample(frames=5) if task == "video" else payload_sample(task, actions=64)
+    block = prepare_inference_block(sample, index)
+    with ops_config_scope(eager_ops_config()):
+        cfg = tiny_config(action_interface="none", state_dim=0) if task == "video" else tiny_config()
+        model = Cosmos3Model(cfg).eval()
+    video = sample["video_latents"]
+    noise = dict(video=torch.randn_like(video))
+    vm = torch.zeros_like(video, dtype=torch.bool)
+    vm[:, block.start_frame : block.start_frame + block.video_shape[1]] = True
+    vm[:, sample["condition_frame_indexes_vision"]] = False
+    refs, noises, masks = [video], [noise["video"]], [vm]
+    if task != "video":
+        action = sample["action"].masked_fill(~sample["action_mask"], 0)
+        noise["action"] = torch.randn_like(action)
+        am = torch.zeros_like(action, dtype=torch.bool)
+        am[block.action.start_step : block.action.start_step + block.action.num_steps] = sample["action_mask"]
+        am[sample["condition_frame_indexes_action"]] = False
+        refs.append(action)
+        noises.append(noise["action"])
+        masks.append(am)
+    active = torch.cat([mask.flatten() for mask in masks])
+    reference = torch.cat([ref.flatten() for ref in refs])
+    state = torch.where(active, torch.cat([n.flatten() for n in noises]), reference)
+    scheduler = FlowUniPCMultistepScheduler()
+    scheduler.set_timesteps(3, device="cpu", shift=1.0)
+    negative = torch.tensor([5])  # different length exercises text-dependent RoPE offsets
+
+    def predict(value, time, text):
+        branch = dict(
+            sample,
+            text_token_ids=text,
+            token_length=sample["token_length"] + len(text) - len(sample["text_token_ids"]),
+        )
+        times = torch.zeros(video.shape[1])
+        times[block.start_frame : block.start_frame + block.video_shape[1]] = time
+        inputs, (span,), _ = pack_model_inputs(
+            [branch],
+            [value[: video.numel()].reshape_as(video)],
+            None if task == "video" else [value[video.numel() :].reshape_as(action)],
+            timesteps=[times],
+            has_action=task != "video",
+        )
+        with torch.no_grad():
+            output = model(**inputs, attention_backend="grouped")
+        velocity = [unpatchify_video(output.video[span.current_video_rows], video.shape, 2).flatten()]
+        if task != "video":
+            velocity.append(output.action.flatten())
+        return torch.cat(velocity).masked_fill(~active, 0)
+
+    for time in scheduler.timesteps:
+        conditional = predict(state, time, sample["text_token_ids"])
+        unconditional = predict(state, time, negative)
+        velocity = unconditional + 2 * (conditional - unconditional)
+        state = scheduler.step(velocity, time, state.unsqueeze(0), return_dict=False)[0].squeeze(0)
+        state = torch.where(active, state, reference)
+    actual = sample_block(model, sample, index, steps=3, initial_noise=noise, guidance=2, negative_text_ids=negative)
+    expected_video = state[: video.numel()].reshape_as(video)[
+        :, block.start_frame : block.start_frame + block.video_shape[1]
+    ]
+    torch.testing.assert_close(actual["video_latents"], expected_video, atol=3e-6, rtol=3e-6)
+    if task == "video":
+        assert "action" not in actual
+        # The history tensor remains unchanged even across conditional/CFG passes.
+        torch.testing.assert_close(
+            block.history_video, sample["video_latents"][:, : block.start_frame], atol=0, rtol=0
+        )
+    else:
+        first = block.action.start_step
+        torch.testing.assert_close(
+            actual["action"],
+            state[video.numel() :].reshape_as(action)[first : first + block.action.num_steps],
+            atol=3e-6,
+            rtol=3e-6,
+        )
+
+
+@pytest.mark.parametrize("fixed_step", [None, dict(t_list=[0.999, 0.5])])
+def test_pure_video_rollout_and_teacher_forcing_without_action_fields(fixed_step):
+    from veomni.data.causal_cosmos3.readers.observation import InitialVideoObservation, make_video_sample
+    from veomni.models.diffusers.causal_cosmos3.inference import video_rollout, video_teacher_forcing
+
+    encoded_pixels, decoded_latents = [], []
+
+    class VAE:
+        def __call__(self, pixels):
+            encoded_pixels.append(pixels.clone())
+            frames = 1 + (pixels.shape[1] - 1) // 4
+            return torch.full((2, frames, 2, 2), 0.5)
+
+        def encode_pack(self, samples):
+            sample = samples[0]
+            assert not {"action", "states", "action_mask", "state_mask"} & sample.keys()
+            return [{**sample, "video_latents": self(sample["video"])}]
+
+        def decode(self, latents):
+            decoded_latents.append(latents.clone())
+            return torch.full(
+                (3, 1 + (latents.shape[1] - 1) * 4, 32, 32), 50 + len(decoded_latents), dtype=torch.uint8
+            )
+
+    with ops_config_scope(eager_ops_config()):
+        model = Cosmos3Model(tiny_config(action_interface="none", state_dim=0)).eval()
+    pipe = CausalCosmos3Pipeline(
+        model,
+        VAE(),
+        None,
+        lambda text: [1, 2],
+        dict(
+            task="video",
+            source=dict(viewpoint="ego_view"),
+            sampling=dict(history=1, steps=2, fixed_step_sampler_config=fixed_step),
+        ),
+    )
+    initial = InitialVideoObservation(torch.full((3, 1, 32, 32), 10, dtype=torch.uint8), "move", 30.0, 76, 2.0, {})
+    result = video_rollout(pipe, initial)
+    assert result.actions is result.action_mask is result.action_timestamps is None
+    assert result.video.shape == (3, 20, 32, 32)
+    assert [v.shape[1] for v in encoded_pixels] == [1, 9, 9]
+    assert [v.shape[1] for v in decoded_latents] == [3, 5, 5]
+    assert encoded_pixels[1][:, -8:].eq(51).all()
+    assert encoded_pixels[2][:, -8:].eq(52).all()
+    assert [b["valid_video_frames"] for b in result.blocks] == [8, 8, 3]
+    assert float(result.video_timestamps[-1]) == pytest.approx(2 + 76 / 30)
+    sample = make_video_sample(
+        dict(
+            video=torch.full((3, 17, 32, 32), 20, dtype=torch.uint8),
+            real_video_frames=12,
+            timestamps=torch.tensor([2.0]),
+        ),
+        source=pipe.source,
+        geometry=pipe.geometry,
+        tokenize=pipe.tokenize,
+        caption="move",
+        fps=30,
+        history=1,
+    )
+    result = video_teacher_forcing(pipe, sample)
+    assert result.video.shape == result.ground_truth_video.shape == result.reconstruction.shape == (3, 12, 32, 32)
+    assert result.actions is None
+    assert [b["valid_video_frames"] for b in result.blocks] == [8, 3]
+    assert decoded_latents[-3][:, :1].eq(0.5).all()
+    assert decoded_latents[-2][:, :3].eq(0.5).all()
+
+
+def test_pure_video_checkpoint_load_does_not_require_action_parameters(tmp_path):
+    with ops_config_scope(eager_ops_config()):
+        model = Cosmos3Model(tiny_config(action_interface="none", state_dim=0)).eval()
+    model.config.save_pretrained(tmp_path)
+    save_file(model.state_dict(), tmp_path / "model.safetensors")
+    loaded = load_trained_model(tmp_path, dtype=torch.float32)
+    assert loaded.config.action_interface == "none"
+    assert loaded.weight_loading_report["mode"] == "complete"
+
+
+def test_pure_video_result_has_no_action_artifacts(tmp_path):
+    import numpy as np
+
+    from veomni.models.diffusers.causal_cosmos3.inference import InferenceResult, save_result
+
+    result = InferenceResult(
+        torch.zeros(3, 1, 32, 32, dtype=torch.uint8), None, None, None, torch.tensor([0.0]), "video", video_fps=7.5
+    )
+    output = save_result(result, tmp_path / "result", config={}, checkpoint=tmp_path, identity={})
+    assert (output / "generated.mp4").exists()
+    assert not (output / "actions.npz").exists() and not (output / "actions.svg").exists()
+    with np.load(output / "video.npz") as data:
+        assert data.files == ["video_timestamps"]
+
+
+def test_video_pipeline_factory_skips_action_statistics(monkeypatch):
+    import veomni.models.diffusers.causal_cosmos3.inference as inference
+
+    with ops_config_scope(eager_ops_config()):
+        model = Cosmos3Model(tiny_config(action_interface="none", state_dim=0)).eval()
+    model.weight_loading_report = dict(mode="complete")
+    monkeypatch.setattr(inference, "load_trained_model", lambda *args, **kwargs: model)
+    monkeypatch.setattr(inference, "Cosmos3VideoVAE", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        inference, "ActionProcessor", lambda *args, **kwargs: pytest.fail("Video must not load action statistics")
+    )
+    monkeypatch.setattr(inference, "build_prompt_tokenizer", lambda path: None)
+    monkeypatch.setattr(inference, "tokenize_prompt", lambda text, tokenizer: [1])
+    pipe = CausalCosmos3Pipeline.from_pretrained(
+        "unused", dict(task="video", source={}, vae="unused", tokenizer="unused")
+    )
+    assert pipe.processor is None and pipe.video_only
+
+
+def test_video_cli_uses_frame_horizon_without_robot_input(tmp_path, monkeypatch):
+    import tasks.infer.infer_causal_cosmos3 as cli
+    import veomni.models.diffusers.causal_cosmos3.inference as inference
+
+    path = tmp_path / "video.yaml"
+    path.write_text(yaml.safe_dump(dict(device="mock_device", source={}, video_geometry=dict(video_stride=2))))
+    called = {}
+
+    def load(checkpoint, config):
+        assert config["task"] == "video" and "statistics" not in config
+
+        def rollout(**kwargs):
+            called.update(kwargs)
+            return SimpleNamespace(semantics="video", actions=None, video=torch.zeros(3, 6, 32, 32))
+
+        return SimpleNamespace(config=config, rollout=rollout, last_input_identity={}, loading_report={})
+
+    monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
+    monkeypatch.setattr(torch, "npu", SimpleNamespace(set_device=lambda device: None), raising=False)
+    monkeypatch.setattr(inference.CausalCosmos3Pipeline, "from_pretrained", staticmethod(load))
+    monkeypatch.setattr(inference, "save_result", lambda *args, **kwargs: None)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "infer",
+            "--config",
+            str(path),
+            "--checkpoint",
+            "unused",
+            "--mode",
+            "rollout",
+            "--task",
+            "video",
+            "--input-npz",
+            "images.npz",
+            "--fps",
+            "30",
+            "--max-frames",
+            "5",
+            "--output",
+            str(tmp_path / "out"),
+        ],
+    )
+    cli.main()
+    assert called["horizon"] == 10 and called["input_npz"] == "images.npz"
