@@ -59,6 +59,28 @@ conventions.
 
 ## Run inference
 
+For policy rollout, the [shell launcher](../../scripts/causal_cosmos3/inference_scripts/infer_action.sh)
+defaults to 128 action steps (four 32-step blocks in the current frame-wise
+recipe). Run it in an activated `torch_npu`/CANN environment:
+
+```bash
+bash scripts/causal_cosmos3/inference_scripts/infer_action.sh \
+  --config /path/to/matched_inference.yaml \
+  --checkpoint /path/to/trained_hf_checkpoint \
+  --dataset /path/to/lerobot_v3 --episode 2 --start 0 \
+  --prompt "Task instruction" --output outputs/rollout_episode2
+```
+
+Match the inference configuration's geometry, cameras, statistics and model
+assets to the checkpoint's training run. The default 128-step horizon is not
+an architecture limit; pass `--max-actions` to change it. Dataset inputs are
+limited to the episode's remaining valid steps. For observation-only NPZ input,
+replace `--dataset`, `--episode` and `--start` with `--input-npz` and `--fps`.
+The launcher forwards CLI arguments after its defaults, so explicit flags take
+precedence. It also accepts `PYTHON_BIN`, `INFERENCE_CONFIG`, `MAX_ACTIONS` and
+`OUTPUT_DIR` environment variables. Relative paths resolve from the caller's
+working directory.
+
 Edit [the configuration](../../configs/infer/causal_cosmos3.yaml) for the
 tokenizer, VAE, measured statistics, cameras and device. Its resource paths
 refer to the authorized 1030 POC example. Keep the exported model's `config.json`
