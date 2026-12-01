@@ -12,8 +12,8 @@ export TOKENIZERS_PARALLELISM=false
 export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 
 PYTHON_BIN="${PYTHON_BIN:-python}"
-INFER_CONFIG="${INFER_CONFIG:-configs/server/causal_cosmos3_server_robotwin.yaml}"
-CHECKPOINT_PATH="${CHECKPOINT_PATH:-outputs/robotwin_adjust_bottle_policy_8npu/checkpoints/global_step_2300/model/ckpt}"
+INFER_CONFIG="${INFER_CONFIG:-configs/server/causal_cosmos3_server_poc.yaml}"
+CHECKPOINT_PATH="${CHECKPOINT_PATH:-/home/agilex/models/Causal-WAM-Veomni/ckpts/pick_up_cable_finetune_full_1130/global_step_3000/model/ckpt}"
 
 exec "$PYTHON_BIN" -m tasks.client_server.server.server \
     --config "$INFER_CONFIG" \

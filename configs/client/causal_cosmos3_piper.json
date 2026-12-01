@@ -1,5 +1,5 @@
 {
-  "prompt": "use the right arm to pick up one box",
+  "prompt": "use the right arm to pick up a cable from the box",
   "client": {
     "control_mode": "movej",
     "max_chunks": 32,
@@ -23,6 +23,6 @@
     "right_gripper_scale": 0.9,
     "gripper_close_threshold": 0.02,
     "eef_position_scale": 1000.0,
-    "save_prediction_video": false
+    "save_prediction_video": true
   }
 }

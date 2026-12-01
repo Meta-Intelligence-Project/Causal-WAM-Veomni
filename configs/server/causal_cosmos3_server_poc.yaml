@@ -14,8 +14,8 @@ ops_implementation:
   rms_norm_implementation: eager
 tokenizer: /home/agilex/models/causal-cosmos/ckpts/shared_assets/Cosmos3-Edge/text_tokenizer
 # Official Wan-AI/Wan2.2-TI2V-5B-Diffusers VAE, downloaded and hash-verified locally.
-vae: ckpts/Wan2.2-TI2V-5B-Diffusers/vae
-statistics: ckpts/1104-command-32delta/mixed-1103-command_block32_minmax_stats.json
+vae: pretrains/Wan2.2-TI2V-5B-Diffusers/vae
+statistics: ckpts/pick_up_cable_finetune_100_percent_frame_window/stats.json
 # Actual action/control FPS after dataset alignment, before video subsampling.
 fps: 30.0
 base_fps: 24.0
@@ -27,7 +27,7 @@ geometry:
   spatial_compression: 16
   patch_size: 2
 source:
-  name: 1104-command-32delta
+  name: pick_up_cable
   resolution: '480'
   viewpoint: concat_view
   npz_robot: piper
@@ -43,7 +43,7 @@ source:
     state: state_unified
     target: action_unified
     state_mask: mask_state
-    target_mask: mask_state
+    target_mask: mask_action
     target_offset: 0
 sampling:
   observation_mode: streaming  # Independent of kv_cache; window re-encodes the input window.
