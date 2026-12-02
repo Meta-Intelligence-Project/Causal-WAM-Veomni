@@ -137,8 +137,9 @@ compatibility.
 
 For the POC, state/target both use `action_unified`, masks use `mask_action`, and
 `target_offset=1`. `state_unified` is a zero placeholder. Targets must represent
-next-step state with complete feedback channels. Initial-observation readers reject incompatible
-column offsets and state/action masks. Use measured
+next-step state with complete feedback channels. Feedback validation checks physical
+channel mappings, statistics geometry, and matching nonempty state/action masks;
+it does not restrict source column names or target offsets. Use measured
 training statistics. POC XYZ is in millimeters, joints in radians, grippers in
 meters and quaternions in xyzw order; display conversion must not change inputs.
 Unit labels are optional metadata. Inference does not validate a unit whitelist
