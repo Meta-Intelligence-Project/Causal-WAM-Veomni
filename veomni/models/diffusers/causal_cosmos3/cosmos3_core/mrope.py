@@ -72,6 +72,18 @@ def get_3d_mrope_ids_text_tokens(
     return mrope_ids, next_temporal_offset
 
 
+def get_3d_mrope_ids_one_image_text_prompt(num_tokens, und_image_start, und_grid):
+    """Edge chat mRoPE for a single spatial image embedded in a text prefix."""
+    height, width = und_grid
+    end = und_image_start + height * width
+    if min(height, width) < 1 or not 0 <= und_image_start < end <= num_tokens:
+        raise ValueError("Window image token span must fit inside its sample's UND prefix")
+    before, _ = get_3d_mrope_ids_text_tokens(und_image_start, 0, use_float_positions=True)
+    image, next_position = get_3d_mrope_ids_vae_tokens(1, height, width, und_image_start, reset_spatial_indices=False)
+    after, next_position = get_3d_mrope_ids_text_tokens(num_tokens - end, next_position, use_float_positions=True)
+    return torch.cat((before, image.float(), after), dim=1), next_position
+
+
 def get_3d_mrope_ids_vae_tokens(
     grid_t: int,
     grid_h: int,

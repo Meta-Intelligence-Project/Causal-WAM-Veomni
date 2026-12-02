@@ -5,6 +5,7 @@ import copy
 import json
 import logging
 from abc import ABC, abstractmethod
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -81,6 +82,7 @@ class LeRobotDataset(Dataset, ABC):
         candidates=None,
         seed=0,
         rank=0,
+        use_und_image=False,
         full_history=True,
         history_range=(1, 32),
         decode_threads=0,
@@ -100,6 +102,9 @@ class LeRobotDataset(Dataset, ABC):
             raise ValueError("Invalid history_range")
         self.full_history, self.history_range = full_history, history_range
         self.decode_threads, self.tolerance_s, self.video = decode_threads, tolerance_s, video
+        if use_und_image and not video:
+            raise ValueError("use_und_image requires video=True to decode the window's first frame")
+        self.use_und_image = use_und_image
         self.prompt_formatter = prompt_formatter
         if viewpoint not in VIEW_ROLES:
             raise ValueError(f"Unsupported viewpoint: {viewpoint}")
@@ -316,7 +321,23 @@ class LeRobotDataset(Dataset, ABC):
         prompt = (self.prompt_formatter or format_prompt)(sample)
         if not prompt.strip():
             raise ValueError("A nonempty task prompt is required")
-        ids = torch.as_tensor(self.tokenize(prompt), dtype=torch.long)
+        und_image = sample["video"][:, 0] if self.use_und_image else None
+        sample["und_image"] = und_image
+        encoded = self.tokenize(prompt, image=sample["und_image"])
+        if und_image is not None:
+            if not isinstance(encoded, Mapping):
+                raise ValueError("Image tokenization must return a mapping with text_token_ids and UND image metadata")
+            missing = [
+                key
+                for key in ("text_token_ids", "und_pixels", "und_grid", "und_image_start")
+                if encoded.get(key) is None
+            ]
+            if missing:
+                raise ValueError(
+                    f"Image tokenization is missing non-None UND image metadata fields: {', '.join(missing)}"
+                )
+        sample.update(encoded)
+        ids = torch.as_tensor(sample["text_token_ids"], dtype=torch.long)
         if ids.ndim != 1:
             raise ValueError("tokenize must return a 1D sequence, including final special tokens")
         sample.update(prompt=prompt, text_token_ids=ids)
@@ -356,6 +377,7 @@ class ActionDataset(LeRobotDataset):
         rank=0,
         mode="joint",
         mode_weights=(1, 1, 1),
+        use_und_image=False,
         full_history=True,
         history_range=(1, 32),
         decode_threads=0,
@@ -397,6 +419,7 @@ class ActionDataset(LeRobotDataset):
             candidates=candidates,
             seed=seed,
             rank=rank,
+            use_und_image=use_und_image,
             full_history=full_history,
             history_range=history_range,
             decode_threads=decode_threads,

@@ -108,6 +108,16 @@ per-root selections. Split outputs carry only the resolved roots and their own
 episode lists. The shared Dataset rejects unknown episode IDs even without a
 validation split. See `docs/usage/causal_cosmos3_training.md` for the schema.
 
+Edge action and video samples optionally tokenize their window's first RGB image into
+the UND prefix (`data.sample.use_und_image`). Enabling this requires
+`model.condition_model_cfg.use_und_image`. Both default to false. With the
+model switch enabled, the condition model loads the frozen Edge vision tower
+and projector when it first receives image pixels in `get_condition()`. Packing
+aligns the features and spatial mRoPE to the UND rows consumed by the backbone.
+The shared `LeRobotDataset.prepare_sample()` selects the image for both stages.
+Both stages require `tokenize(prompt, image=...)` callbacks returning a dictionary
+of token IDs and image metadata; without images the image fields are `None`.
+
 Causal Cosmos3 inference uses the training source-FPS override from
 `meta/episodes.jsonl` for prompts and mRoPE. Its `ops_implementation` mapping
 must match training as well: switching BF16 RoPE/RMSNorm between eager and

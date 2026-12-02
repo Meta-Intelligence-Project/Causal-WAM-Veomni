@@ -20,6 +20,8 @@ class CausalCosmos3ConditionConfig(PretrainedConfig):
         temporal_modality_margin=15000,
         attention_backend="dense",
         stage="action",
+        vision_encoder_path=None,
+        use_und_image=False,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -30,6 +32,8 @@ class CausalCosmos3ConditionConfig(PretrainedConfig):
         if payload_dtype not in ("float32", "bfloat16", "float16"):
             raise ValueError("payload_dtype must be float32, bfloat16 or float16")
         self.vae_path = str(vae_path) if vae_path is not None else None
+        self.use_und_image = use_und_image
+        self.vision_encoder_path = str(vision_encoder_path) if vision_encoder_path is not None else None
         self.seed = seed
         self.train_time_distribution = train_time_distribution
         self.shift = {"256": 3, "480": 5} if shift is None else shift
