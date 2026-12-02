@@ -146,6 +146,13 @@ DP sharding. Only frame candidates are screened with read_sample(video=False);
 EmptyTemporalSampleError is excluded, other failures synchronize across ranks.
 Rounds/counts use the valid list; later passes reuse it without retaining payloads.
 Legacy window candidates and per-window identities/seeds are unchanged.
+Causal Cosmos3 camera roles support fixed three-slot `concat_view` canvases with
+nullable wrists (head is required), in both legacy and frame datasets. Metadata
+projection, shared storage planning and decoding skip null cameras while keeping
+their rectangles; color jitter skips empty slots. `camera_presence` drives the
+prompt description and is preserved through offline initial-observation/NPZ
+rollout. Decode errors on real cameras retain context via `CameraReadError` and
+follow the existing caller's error policy, never implicit black padding.
 `build_dataset` and `iter_frame_samples` support data inspection. Frame samples
 use token-budget greedy batching by default. Recipe-owned data.samples_per_pack
 opts all-frame_anchor/sample_uniform mixtures into a finite DistributedDataloader:

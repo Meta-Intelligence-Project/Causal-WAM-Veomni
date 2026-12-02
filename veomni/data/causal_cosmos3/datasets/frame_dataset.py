@@ -24,7 +24,7 @@ from ..readers.lerobot import (
     read_source_fps,
 )
 from ..transforms.color_jitter import ColorJitterConfig, jitter_video
-from ..transforms.layout import VIEW_DESCRIPTION, VIEW_ROLES, camera_layout, format_prompt, resolve_camera_roles
+from ..transforms.layout import VIEW_ROLES, camera_layout, format_prompt, resolve_camera_roles, view_description
 from ..transforms.processing import Geometry, num_valid_video_latents, video_token_layout
 from .dataset import MODES
 
@@ -296,6 +296,7 @@ class LeRobotFrameDataset(Dataset, ABC):
         )
         # 接下来我们通过上面读取的sample，来处理caption
         window = sample["window"]
+        presence = tuple(camera.key is not None for camera in window.cameras)
         frame_labels = sample.pop("frame_labels")
         task_id = sample["anchor_labels"][self.labels.task_column]
         # 未使用或没有 subtask 时，明确传入 None。
@@ -334,7 +335,8 @@ class LeRobotFrameDataset(Dataset, ABC):
             source_fps=source_fps,
             conditioning_fps=source_fps / window.video_stride,
             viewpoint=self.viewpoint,
-            additional_view_description=VIEW_DESCRIPTION[self.viewpoint],
+            camera_presence=presence,
+            additional_view_description=view_description(self.viewpoint, presence),
             resolution=self.resolution,
             image_size=(window.height, window.width),
         )

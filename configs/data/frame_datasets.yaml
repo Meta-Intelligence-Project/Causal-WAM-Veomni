@@ -9,3 +9,9 @@ sources:
     statistics: "{root}/meta/causal_action_stats.json"
     labels:
       subtask_column: auto
+    # To keep a three-slot canvas for head-only data, use viewpoint: concat_view
+    # and explicitly disable wrist slots (or omit cameras for automatic matching):
+    # cameras:
+    #   head: observation.images.head_left
+    #   left: null
+    #   right: null

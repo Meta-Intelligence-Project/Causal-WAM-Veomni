@@ -34,9 +34,9 @@ _DEFAULT_ACTION_COLUMNS = ActionColumns()
 
 @dataclass(frozen=True)
 class Camera:
-    """Camera field and its output rectangle, in pixels (top, left, height, width)."""
+    """Camera field (None for a black slot) and pixel rectangle (top, left, height, width)."""
 
-    key: str
+    key: str | None
     top: int
     left: int
     height: int
@@ -58,7 +58,7 @@ class Window:
     fps: float
     video_stride: int
     cameras: tuple[Camera, ...]
-    video_paths: tuple[str, ...]
+    video_paths: tuple[str | None, ...]
     video_offsets: tuple[float, ...]
     height: int
     width: int
@@ -138,6 +138,8 @@ def read_metadata(root, cameras=(), *, info=None):
     columns = ["episode_index", "dataset_from_index", "dataset_to_index", "data/chunk_index", "data/file_index"]
     for camera in cameras:
         key = camera.key if isinstance(camera, Camera) else camera
+        if key is None:
+            continue
         columns += [f"videos/{key}/{field}" for field in ("chunk_index", "file_index", "from_timestamp")]
     columns = list(dict.fromkeys(columns))
     parts = {c: [] for c in columns + ["data/file_from_offset", "source_fps"]}
@@ -218,9 +220,13 @@ def _storage_fields(root, ep, info, columns, cameras):
     for camera in cameras:
         if min(camera.top, camera.left) < 0 or min(camera.height, camera.width) <= 0:
             raise ValueError("Invalid camera rectangle")
+        height, width = max(height, camera.top + camera.height), max(width, camera.left + camera.width)
+        if camera.key is None:
+            video_paths.append(None)
+            offsets.append(0.0)
+            continue
         if info["features"][camera.key]["dtype"] != "video":
             raise ValueError(f"{camera.key} is not a video feature")
-        height, width = max(height, camera.top + camera.height), max(width, camera.left + camera.width)
         prefix = f"videos/{camera.key}"
         video_paths.append(
             str(
@@ -345,14 +351,33 @@ def read_window(window: Window, *, video=True, tolerance_s=None, decode_threads=
     return result
 
 
+class CameraReadError(RuntimeError):
+    """A selected real camera failed; includes window and camera context."""
+
+
+def decode_camera(window, camera, path, timestamps, output, *, tolerance_s=1e-4, threads=1):
+    """Decode a real camera; support both episode windows and frame anchors."""
+    try:
+        decode_into(path, timestamps, output, tolerance_s=tolerance_s, threads=threads)
+    except (MemoryError, torch.OutOfMemoryError):
+        raise
+    except Exception as error:
+        start = window.anchor - window.past if isinstance(window, FrameWindow) else window.start
+        raise CameraReadError(
+            f"{window.data_path}: episode={window.episode} start={start} camera={camera.key!r} path={path!r}: {error}"
+        ) from error
+
+
 def decode_window_video(window, timestamps, *, tolerance_s=None, decode_threads=1):
     """Decode explicit episode-local timestamps into the window's camera canvas."""
     tolerance_s = 1 / window.fps if tolerance_s is None else tolerance_s
     queries = np.asarray(timestamps, dtype=np.float64)
     canvas = np.zeros((3, len(queries), window.height, window.width), dtype=np.uint8)
     for camera, path, offset in zip(window.cameras, window.video_paths, window.video_offsets, strict=True):
+        if camera.key is None:
+            continue
         region = canvas[:, :, camera.top : camera.top + camera.height, camera.left : camera.left + camera.width]
-        decode_into(path, queries + offset, region, tolerance_s=tolerance_s, threads=decode_threads)
+        decode_camera(window, camera, path, queries + offset, region, tolerance_s=tolerance_s, threads=decode_threads)
     return torch.from_numpy(canvas)
 
 
@@ -369,7 +394,7 @@ class FrameWindow:
     fps: float
     video_stride: int
     cameras: tuple[Camera, ...]
-    video_paths: tuple[str, ...]
+    video_paths: tuple[str | None, ...]
     video_offsets: tuple[float, ...]
     height: int
     width: int

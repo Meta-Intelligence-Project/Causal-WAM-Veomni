@@ -9,9 +9,37 @@ For manual checkpoint generation, see [independent inference](causal_cosmos3_inf
 Select dataset roots or JSON episode manifests in the source YAML referenced by `data.train_path`; Action
 also requires measured normalization statistics. `sources[].cameras` is
 optional: omit it to select `head`/`left`/`right` from the dataset's
-`meta/info.json` using the same camera-name rules as OpenWAM. A
-`{head, left, right}` mapping still overrides automatic selection, and datasets
-whose names do not form one anatomical triple must set it explicitly.
+`meta/info.json` using OpenWAM-style camera-name rules. For `concat_view`,
+automatic selection requires a recognized head camera but permits absent wrist
+cameras. Ambiguous wrist names still require an explicit mapping. An unqualified
+`hand` or InternData `images.rgb.hand` occupies the left slot when neither wrist
+is otherwise identified. Stereo head cameras use the left representative.
+
+An explicit `concat_view` mapping must contain `head`, `left`, and `right`.
+`head` must name a real video feature; either wrist may be YAML `null` (not the
+string `"null"`) to disable that slot, even if a matching camera exists. For
+example, EgoSuite can retain the three-slot layout with one real camera:
+
+```yaml
+viewpoint: concat_view
+cameras:
+  head: observation.images.head_left
+  left: null
+  right: null
+```
+
+Both legacy and frame-sampling Action/Video datasets retain the full canvas:
+head above two half-size wrist slots. Empty slots remain black and are skipped
+by decoding and color jitter. Samples carry `camera_presence` in head/left/right
+order, and prompts describe the real views and black slots. Complete-view
+prompts are unchanged. `ego_view` remains an explicit single-camera choice;
+`concat_view` never falls back to it.
+
+A non-null camera must exist and have video dtype. A missing or corrupt video
+file is a read error, not an empty slot. `CameraReadError` includes data path,
+episode, window start, camera and video path. Existing sample failure handling
+is preserved: frame training advances to the next candidate, legacy training
+returns an empty sample; direct reads and frame validation propagate errors.
 
 Video decoding defaults to one decoder thread per DataLoader worker to limit
 decoder memory residency. Override it with `sources[].read.decode_threads` in
@@ -46,7 +74,7 @@ hue uses `[-strength, strength]`. Operations run in that fixed order using
 torchvision Tensor functionals; zero-strength operations are skipped. There is
 no additional application probability. Contrast computes a grayscale mean for
 each camera/frame separately. Camera rectangles are processed independently;
-pixels outside those rectangles are preserved.
+empty slots and pixels outside those rectangles are preserved.
 
 `LeRobotDataset.__getitem__()` and `LeRobotFrameDataset.__getitem__()` apply
 jitter after `make_sample()` and before packing/VAE encoding.

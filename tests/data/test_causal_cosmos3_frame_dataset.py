@@ -2040,3 +2040,94 @@ def test_fixed_epoch_skips_bad_anchors_and_preserves_dp_steps(long_root, monkeyp
         resolved.extend(rank_resolved)
     assert set(requested) == set(range(51)) and len(requested) == len(resolved) == 56
     assert any(a != b for a, b in zip(requested, resolved, strict=True))
+
+
+@pytest.mark.parametrize("stage", ["action", "video"])
+def test_frame_egosuite_auto_slots_preserve_black_padding_with_jitter(long_root, monkeypatch, stage):
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+    from veomni.data.causal_cosmos3.transforms.color_jitter import ColorJitterConfig
+
+    # Stereo head metadata has no wrist features or wrist episode columns.
+    path = long_root / "meta/info.json"
+    info = json.loads(path.read_text())
+    feature = info["features"].pop("cam")
+    info["features"].update(head_left=feature, head_right=feature)
+    path.write_text(json.dumps(info))
+    path = long_root / "meta/episodes/chunk-000/file-000.parquet"
+    table = pq.read_table(path)
+    pq.write_table(
+        table.rename_columns([name.replace("videos/cam/", "videos/head_left/") for name in table.column_names]), path
+    )
+    calls = []
+
+    def decode(path, timestamps, output, **kwargs):
+        calls.append(path)
+        assert "head_left" in path
+        output.fill(80)
+
+    monkeypatch.setattr(reader, "decode_into", decode)
+    monkeypatch.setattr(ColorJitterConfig, "sample_factors", lambda self: (0.5, 1.0, 1.0, 0.0))
+    constructor = action_dataset if stage == "action" else video_dataset
+    ds = constructor(
+        long_root,
+        viewpoint="concat_view",
+        video=True,
+        full_history=True,
+        color_jitter=dict(enabled=True),
+        candidates=FrameCandidateConfig(max_blocks=1),
+    )
+    raw = ds.read_sample(0, video=False)
+    assert calls == []
+    assert ds.roles == dict(head="head_left", left=None, right=None)
+    assert raw["camera_presence"] == (True, False, False)
+    assert raw["window"].video_paths[1:] == (None, None)
+    sample = ds[0]
+    assert len(calls) == 1
+    assert sample["video"].shape[-2:] == (384, 256)
+    assert sample["video"][:, :, :256].eq(40).all()
+    assert sample["video"][:, :, 256:].eq(0).all()
+    framing = json.loads(sample["prompt"])["cinematography"]["framing"]
+    assert "black padding" in framing and "wrist camera" not in framing
+
+
+@pytest.mark.parametrize("stage", ["action", "video"])
+@pytest.mark.parametrize("error_type", [FileNotFoundError, OSError, ValueError])
+def test_frame_real_camera_error_has_context_and_training_advances(long_root, monkeypatch, stage, error_type):
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+
+    constructor = action_dataset if stage == "action" else video_dataset
+    ds = constructor(
+        long_root,
+        viewpoint="concat_view",
+        cameras=dict(head="cam", left=None, right=None),
+        video=True,
+        candidates=FrameCandidateConfig(max_blocks=2),
+    )
+    error = error_type("broken real camera")
+
+    def fail(path, timestamps, output, **kwargs):
+        raise error
+
+    monkeypatch.setattr(reader, "decode_into", fail)
+    raw = ds.read_sample(64, video=False)
+    with pytest.raises(reader.CameraReadError, match="broken real camera") as raised:
+        ds.make_sample(64)
+    window = raw["window"]
+    assert f"episode={window.episode}" in str(raised.value)
+    assert f"start={window.anchor - window.past}" in str(raised.value)
+    assert "camera='cam'" in str(raised.value)
+    assert window.video_paths[0] in str(raised.value)
+    assert raised.value.__cause__ is error
+    calls = []
+
+    def fail_once(path, timestamps, output, **kwargs):
+        calls.append(path)
+        if len(calls) == 1:
+            raise error
+        output.fill(80)
+
+    monkeypatch.setattr(reader, "decode_into", fail_once)
+    sample = ds[64]
+    assert sample["candidate_index"] == 65 and len(calls) == 2
+    assert sample["video"][:, :, :256].eq(80).all()
+    assert sample["video"][:, :, 256:].eq(0).all()

@@ -55,6 +55,8 @@ def jitter_video(video, cameras, factors, *, chunk_size=8):
         return video
     result = video.clone()
     for camera in cameras:
+        if camera.key is None:
+            continue
         top, left, height, width = camera.top, camera.left, camera.height, camera.width
         source = video[:, :, top : top + height, left : left + width]
         target = result[:, :, top : top + height, left : left + width]

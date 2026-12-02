@@ -4,6 +4,26 @@
 
 训练 dataloader 支持原有 token 预算组包，也支持 `samples_per_pack` 固定样本数的有限 epoch。模型验证在 `full_history=True` 时复用现有 Validator；`build_dataset` 和 `iter_frame_samples` 也可检查样本。完整权重与真实数据下的 VAE、loss 和梯度对照尚待联调。
 
+## 缺失相机视角
+
+`concat_view` 保留上方 head、下方 left/right 两个腕部槽位的固定画布。
+自动识别允许缺少一个或两个腕部视角；显式 `cameras` 必须包含三个角色，
+其中 `head` 必须对应真实视频，`left/right` 可以为 YAML `null`。例如 EgoSuite：
+
+```yaml
+viewpoint: concat_view
+cameras:
+  head: observation.images.head_left
+  left: null
+  right: null
+```
+
+空槽不读取 metadata 视频列、不解码、不做颜色增强，并保持黑色；不会自动切换到
+`ego_view`，也不会重复使用头部相机填充腕部槽。`read_sample` 返回 `camera_presence`
+及实际视角描述，`make_sample` 据此生成 prompt。两种逐帧 stage 和旧数据集共用
+相机规则。声明为真实相机但文件损坏或缺失时仍按读取错误处理，不自动补黑；
+直接读取及逐帧验证传播错误，训练 `dataset[index]` 沿用尝试下一候选的行为。
+
 ## 类与索引
 
 `LeRobotFrameDataset` 直接继承 PyTorch Dataset。初始化读取 metadata、相机配置、文本表和 source FPS，不读取帧 payload、不展开逐窗口表。前缀数量只随 episode 数量增长，`locate(index)` 用二分查找得到元数据行号和当前帧 t。调用方传入 `[0, len(dataset))` 内的整数候选编号，`locate` 只负责定位。

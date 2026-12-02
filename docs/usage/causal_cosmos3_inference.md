@@ -49,6 +49,15 @@ its model weights, using the existing `AutoencoderKLWan.from_pretrained` loader.
 Encoding, normalization, camera layout and RGB resize follow the native training
 conventions.
 
+For offline LeRobot/NPZ inference, `concat_view` accepts nullable wrist slots
+using the [training camera configuration](causal_cosmos3_training.md).
+The head remains required; null wrists occupy black rectangles in the fixed
+three-slot canvas. Initial observations retain `camera_presence`, so teacher
+forcing and rollout prompts describe the same layout as training. NPZ files
+need image arrays only for non-null camera keys. A failed real-camera read
+raises an error instead of silently becoming a black slot. The online server's
+three-camera request protocol is unchanged.
+
 ## Run inference
 
 For policy rollout, the [shell launcher](../../scripts/causal_cosmos3/inference_scripts/infer_action.sh)
