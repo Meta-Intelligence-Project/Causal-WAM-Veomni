@@ -108,6 +108,16 @@ per-root selections. Split outputs carry only the resolved roots and their own
 episode lists. The shared Dataset rejects unknown episode IDs even without a
 validation split. See `docs/usage/causal_cosmos3_training.md` for the schema.
 
+Causal Cosmos3 camera roles resolve before window planning. Explicit concat
+maps require head/left/right, with a real head and nullable wrists; automatic
+matching may also leave wrists absent (InternData `images.rgb.hand` maps left).
+`Camera.key=None` preserves the slot rectangle and full canvas but requests no
+video metadata or decode. Real camera decode failures become `CameraReadError`
+and propagate from direct reader calls. Dataset logs and skips the failed
+sample; validation emits an empty zero-weight pack. Actual camera presence controls
+training, teacher-forcing and initial-observation/NPZ rollout prompts; complete
+three-view prompts remain unchanged.
+
 Causal Cosmos3 inference uses the training source-FPS override from
 `meta/episodes.jsonl` for prompts and mRoPE. Its `ops_implementation` mapping
 must match training as well: switching BF16 RoPE/RMSNorm between eager and
