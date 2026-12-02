@@ -447,9 +447,7 @@ def pack_model_inputs(
             状态张量 → A状态、B状态
     """
     text = (
-        _ModalityBuffer("input_ids", "text_steering_mask")
-        if has_text_steering_mask
-        else _ModalityBuffer("input_ids")
+        _ModalityBuffer("input_ids", "text_steering_mask") if has_text_steering_mask else _ModalityBuffer("input_ids")
     )
     video = _ModalityBuffer("video_tokens", "video_timesteps", "video_loss_mask")
     action = _ModalityBuffer("action_tokens", "action_timesteps", "action_mask", "action_loss_mask")

@@ -7,11 +7,11 @@ Adapted from Cosmos Ascend main@291e994. Layout metadata lives on the CPU;
 indices and masks are prepared once per forward, outside transformer layers.
 """
 
+import math
 from collections import defaultdict
 from dataclasses import dataclass
 from functools import lru_cache
 from itertools import accumulate, groupby
-import math
 
 import torch
 from torch.nn import functional as F
@@ -166,9 +166,7 @@ def apply_txt_steering_to_plan(
     values_f32 = raw_values.detach().float()
     values_cpu = values_f32.cpu()
     gen_roles = [r for r in layout.roles if r != -1]
-    has_steerable_text = (
-        len(ti) > 0 if text_steering_mask is None else bool(text_steering_mask.detach().cpu().any())
-    )
+    has_steerable_text = len(ti) > 0 if text_steering_mask is None else bool(text_steering_mask.detach().cpu().any())
     is_steered_text = None
 
     def steered_mask():
@@ -232,10 +230,14 @@ def apply_txt_steering_to_plan(
         active = has_steerable_text and not bool(torch.all(values_cpu == identity))
         if is_additive:
             plan.dense_logit_scales = None
-            plan.dense_logit_biases = torch.where(steered_mask()[None, :], values_f32[:, None], 0.0) if active else None
+            plan.dense_logit_biases = (
+                torch.where(steered_mask()[None, :], values_f32[:, None], 0.0) if active else None
+            )
         else:
             plan.dense_logit_biases = None
-            plan.dense_logit_scales = torch.where(steered_mask()[None, :], values_f32[:, None], 1.0) if active else None
+            plan.dense_logit_scales = (
+                torch.where(steered_mask()[None, :], values_f32[:, None], 1.0) if active else None
+            )
     return plan
 
 
@@ -336,7 +338,9 @@ def _augment_additive_qkv(query, key, value, query_biases, kv_steered_mask):
     orig_dim = query.shape[-1]
     scale = orig_dim**-0.5
     compute_dtype = torch.float32 if query.dtype in (torch.float16, torch.bfloat16) else query.dtype
-    q_ext = (query_biases.to(compute_dtype) / scale).to(query.dtype)[:, None, None].expand(len(query), query.shape[1], 1)
+    q_ext = (
+        (query_biases.to(compute_dtype) / scale).to(query.dtype)[:, None, None].expand(len(query), query.shape[1], 1)
+    )
     k_ext = kv_steered_mask.to(key.dtype)[:, None, None].expand(len(key), key.shape[1], 1)
     v_ext = value.new_zeros((len(value), value.shape[1], 1))
     return (

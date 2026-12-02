@@ -3,9 +3,9 @@
 
 """Native Cosmos3 video/action network; no dataset or Cosmos runtime dependency."""
 
+import math
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-import math
 from types import SimpleNamespace
 
 import torch
