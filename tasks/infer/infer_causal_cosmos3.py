@@ -24,6 +24,7 @@ def main():
     parser.add_argument("--device")
     parser.add_argument("--dtype", choices=("float32", "bfloat16", "float16"))
     parser.add_argument("--attention-backend", choices=("dense", "grouped", "npu_tnd"))
+    parser.add_argument("--use-und-image", action=argparse.BooleanOptionalAction, default=None)
     parser.add_argument("--steps", type=int)
     parser.add_argument("--history", type=int)
     parser.add_argument("--seed", type=int)
@@ -34,7 +35,7 @@ def main():
     parser.add_argument("--output", required=True)
     args = parser.parse_args()
     config = yaml.safe_load(Path(args.config).read_text())
-    for name in ("device", "dtype", "fps", "attention_backend"):
+    for name in ("device", "dtype", "fps", "attention_backend", "use_und_image"):
         value = getattr(args, name)
         if value is not None:
             config[name] = value

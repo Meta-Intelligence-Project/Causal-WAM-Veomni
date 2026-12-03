@@ -118,7 +118,13 @@ The shared `LeRobotDataset.prepare_sample()` selects the image for both stages.
 Both stages require `tokenize(prompt, image=...)` callbacks returning a dictionary
 of token IDs and image metadata; without images the image fields are `None`.
 
-Causal Cosmos3 inference uses the training source-FPS override from
+Causal Cosmos3 inference's optional `use_und_image` path
+shares the training prompt processor and frozen Edge vision encoder. Each
+rollout keeps its initial UND token IDs, image positions and projected features
+fixed, including CFG's negative branch, while GEN video history slides. UND
+conditions are rebuilt for each new pipeline request. `processor_path` points
+to the complete processor root; `vision_encoder_path` defaults to it.
+Inference uses the training source-FPS override from
 `meta/episodes.jsonl` for prompts and mRoPE. Its `ops_implementation` mapping
 must match training as well: switching BF16 RoPE/RMSNorm between eager and
 `torch_npu` changes predictions, even with identical prepared input tensors.

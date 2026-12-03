@@ -2,6 +2,7 @@
 
 import json
 import math
+from collections.abc import Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -95,7 +96,39 @@ def task_caption(root, task_index):
     return ""
 
 
-def make_sample(raw, *, source, processor, geometry, tokenize, caption, fps, task, history):
+def prepare_prompt_condition(tokenize, prompt, *, image=None):
+    """Normalize the training processor's token/image contract for inference."""
+    encoded = tokenize(prompt, image=image)
+    if not isinstance(encoded, Mapping):
+        raise ValueError("tokenize must return a mapping with text_token_ids and UND image metadata")
+    if image is not None:
+        missing = [
+            key for key in ("text_token_ids", "und_pixels", "und_grid", "und_image_start") if encoded.get(key) is None
+        ]
+        if missing:
+            raise ValueError(f"Image tokenization is missing non-None UND image metadata fields: {', '.join(missing)}")
+    encoded = dict(encoded)
+    ids = torch.as_tensor(encoded["text_token_ids"], dtype=torch.long)
+    if ids.ndim != 1 or not ids.numel():
+        raise ValueError("tokenize must return nonempty 1D text_token_ids, including final special tokens")
+    encoded["text_token_ids"] = ids
+    return encoded
+
+
+def make_sample(
+    raw,
+    *,
+    source,
+    processor,
+    geometry,
+    tokenize,
+    caption,
+    fps,
+    task,
+    history,
+    use_und_image=False,
+    prompt_condition=None,
+):
     """Use the training transform/prompt/token geometry with explicit inference tasks."""
     if task not in ("policy", "forward_dynamics", "inverse_dynamics") or history < 1:
         raise ValueError("An explicit task and positive history are required")
@@ -119,7 +152,10 @@ def make_sample(raw, *, source, processor, geometry, tokenize, caption, fps, tas
         additional_view_description=VIEW_DESCRIPTION[viewpoint],
     )
     sample["prompt"] = format_prompt(sample)
-    sample["text_token_ids"] = torch.as_tensor(tokenize(sample["prompt"]), dtype=torch.long)
+    if prompt_condition is None:
+        image = sample["video"][:, 0] if use_und_image else None
+        prompt_condition = prepare_prompt_condition(tokenize, sample["prompt"], image=image)
+    sample.update(prompt_condition)
     sample["token_length"] = sum(
         geometry.token_layout(len(sample["action"]), *sample["image_size"], len(sample["text_token_ids"])).values()
     )
@@ -130,7 +166,19 @@ def make_sample(raw, *, source, processor, geometry, tokenize, caption, fps, tas
 
 
 def read_teacher_window(
-    root, episode, start, horizon, *, source, processor, geometry, tokenize, task, history, prompt=None
+    root,
+    episode,
+    start,
+    horizon,
+    *,
+    source,
+    processor,
+    geometry,
+    tokenize,
+    task,
+    history,
+    prompt=None,
+    use_und_image=False,
 ):
     window, fps, preprocessing = episode_window(root, episode, start, horizon, source, geometry)
     raw = read_window(window)
@@ -145,6 +193,7 @@ def read_teacher_window(
         fps=fps,
         task=task,
         history=history,
+        use_und_image=use_und_image,
     )
     sample["identity"] = dict(
         dataset=str(Path(root).resolve()), episode=episode, start=start, preprocessing=preprocessing

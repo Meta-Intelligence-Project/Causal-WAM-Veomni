@@ -2916,13 +2916,56 @@ def test_inference_initial_reader_requests_only_one_observation(roots, monkeypat
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_inference_fps_prompt_and_payload_match_training_dataset(roots, monkeypatch):
+@pytest.mark.parametrize("use_und_image", [False, True])
+def test_inference_builds_training_prompt_processor(processor_root, monkeypatch, use_und_image):
+    import veomni.models.diffusers.causal_cosmos3.inference as inference
+
+    model = torch.nn.Linear(1, 1)
+    model.config = SimpleNamespace(patch_size=2)
+    model.weight_loading_report = {"mode": "complete"}
+    monkeypatch.setattr(inference, "load_trained_model", lambda *args, **kwargs: model)
+    monkeypatch.setattr(inference, "Cosmos3VideoVAE", lambda *args, **kwargs: None)
+    config = dict(
+        processor_path=str(processor_root),
+        use_und_image=use_und_image,
+        vae="unused",
+        statistics=statistics(),
+        source={},
+    )
+    pipe = inference.CausalCosmos3Pipeline.from_pretrained("unused", config)
+    image = torch.full((3, 64, 64), 13, dtype=torch.uint8) if use_und_image else None
+    expected = tokenize_prompt("move", processor=build_prompt_processor(processor_root), image=image)
+    actual = pipe.tokenize("move", image=image)
+    assert actual["text_token_ids"] == expected["text_token_ids"]
+    assert actual["und_grid"] == expected["und_grid"]
+    assert actual["und_image_start"] == expected["und_image_start"]
+    if use_und_image:
+        torch.testing.assert_close(actual["und_pixels"], expected["und_pixels"])
+        assert pipe.config["vision_encoder_path"] == str(processor_root)
+    assert pipe.vision_encoder is None
+    assert isinstance(pipe.processor, ActionProcessor)
+    assert pipe.prompt_processor is not pipe.processor
+    assert "vision_encoder_path" not in config
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("use_und_image", [False, True])
+def test_inference_fps_prompt_and_payload_match_training_dataset(roots, processor_root, monkeypatch, use_und_image):
     import veomni.data.causal_cosmos3.readers.lerobot as reader
     from veomni.data.causal_cosmos3.readers.observation import read_teacher_window
 
     monkeypatch.setattr(reader, "decode_into", lambda path, timestamps, output, **kwargs: output.fill(13))
-    training = dataset(roots[0], candidates=CandidateConfig(max_actions=64, use_subtask=False))
-    training.video = True
+    encode = partial(tokenize_prompt, processor=build_prompt_processor(processor_root))
+    training = ActionDataset(
+        roots[0],
+        source="fixture",
+        processor=ActionProcessor(statistics()),
+        tokenize=encode,
+        cameras={"head": "cam"},
+        viewpoint="ego_view",
+        candidates=CandidateConfig(max_actions=64, use_subtask=False),
+        use_und_image=use_und_image,
+    )
     expected = training.make_sample(0, mode="policy", history=3)
     actual = read_teacher_window(
         roots[0],
@@ -2932,15 +2975,23 @@ def test_inference_fps_prompt_and_payload_match_training_dataset(roots, monkeypa
         source=dict(cameras=dict(head="cam"), viewpoint="ego_view"),
         processor=training.processor,
         geometry=training.geometry,
-        tokenize=lambda prompt: tokenize(prompt)["text_token_ids"],
+        tokenize=encode,
         task="policy",
         history=3,
+        use_und_image=use_und_image,
     )
     assert actual["conditioning_fps_action"] == expected["conditioning_fps_action"] == 25
     assert actual["conditioning_fps"] == expected["conditioning_fps"] == 6.25
     assert actual["prompt"] == expected["prompt"]
     for key in ("video", "action", "states", "anchors", "action_mask", "state_mask", "text_token_ids"):
         torch.testing.assert_close(actual[key], expected[key], atol=0, rtol=0)
+    assert actual["token_length"] == expected["token_length"]
+    assert actual["und_grid"] == expected["und_grid"]
+    assert actual["und_image_start"] == expected["und_image_start"]
+    if use_und_image:
+        torch.testing.assert_close(actual["und_pixels"], expected["und_pixels"], atol=0, rtol=0)
+    else:
+        assert actual["und_pixels"] is expected["und_pixels"] is None
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -3004,7 +3055,7 @@ def test_inference_exports_measured_gt_before_normalization_clipping(roots, monk
         source=source,
         processor=ActionProcessor(stats),
         geometry=Geometry(),
-        tokenize=lambda prompt: tokenize(prompt)["text_token_ids"],
+        tokenize=tokenize,
         task="policy",
         history=1,
     )
