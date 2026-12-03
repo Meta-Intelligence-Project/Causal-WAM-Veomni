@@ -311,7 +311,9 @@ Core files:
   Raw inspection and training share these windows and captions. Preserve
   existing per-block action encoding/statistics; reject current_frame statistics.
 - Frame read_sample/make_sample read the specified candidate without random
-  resampling. Dataset[index] currently advances to the next candidate on failure;
+  resampling. Dataset[index] silently skips EmptyTemporalSampleError and logs other
+  failures before advancing. Retry iteratively for at most one full dataset pass;
+  raise RuntimeError if no candidate succeeds.
   Trainer retains its restart-data checkpoint policy. Frame model validation
   requires full_history=True. Before DP sharding, screen frame anchors once with
   validate_candidate, sharing training's probe, block sampler, timestamp/mask and

@@ -2395,3 +2395,76 @@ def test_validation_episode_read_errors_propagate(long_root, monkeypatch):
     monkeypatch.setattr(ds, "read_validation_episode", read)
     with pytest.raises(OSError, match="unreadable parquet"):
         build_validation_indices(ds)
+
+
+@pytest.mark.parametrize("failures", [1, 1500])
+def test_frame_getitem_silently_skips_empty_candidates(long_root, monkeypatch, caplog, failures):
+    import veomni.data.causal_cosmos3.datasets.frame_dataset as frame_dataset
+
+    ds = action_dataset(long_root)
+    monkeypatch.setattr(type(ds), "__len__", lambda self: failures + 1)
+    monkeypatch.setattr(ds, "locate", lambda index: (0, index))
+    monkeypatch.setattr(frame_dataset.logger, "handlers", [caplog.handler])
+    attempts = []
+    sample = {"valid": True}
+
+    def make_sample(index):
+        attempts.append(index)
+        if index < failures:
+            raise EmptyTemporalSampleError("No complete video block")
+        return sample
+
+    monkeypatch.setattr(ds, "make_sample", make_sample)
+    assert ds[0] is sample
+    assert attempts == list(range(failures + 1))
+    assert not caplog.records
+
+
+def test_frame_getitem_logs_other_errors_and_wraps(long_root, monkeypatch, caplog):
+    import veomni.data.causal_cosmos3.datasets.frame_dataset as frame_dataset
+
+    ds = action_dataset(long_root)
+    monkeypatch.setattr(frame_dataset.logger, "handlers", [caplog.handler])
+    attempts = []
+    sample = {"valid": True}
+    last = len(ds) - 1
+    row, anchor = ds.locate(last)
+
+    def make_sample(index):
+        attempts.append(index)
+        if index == last:
+            raise OSError("bad payload")
+        return sample
+
+    monkeypatch.setattr(ds, "make_sample", make_sample)
+    assert ds[last] is sample
+    assert attempts == [last, 0]
+    for value in (
+        str(ds.root),
+        f"episode={ds.episodes['episode_index'][row]}",
+        f"t={anchor}",
+        f"index={last}",
+        "bad payload",
+    ):
+        assert value in caplog.text
+
+
+@pytest.mark.parametrize("error_type", [EmptyTemporalSampleError, ValueError])
+def test_frame_getitem_stops_after_all_candidates_fail(long_root, monkeypatch, caplog, error_type):
+    import veomni.data.causal_cosmos3.datasets.frame_dataset as frame_dataset
+
+    ds = action_dataset(long_root)
+    monkeypatch.setattr(frame_dataset.logger, "handlers", [caplog.handler])
+    attempts = []
+
+    def make_sample(index):
+        attempts.append(index)
+        raise error_type("invalid candidate")
+
+    monkeypatch.setattr(ds, "make_sample", make_sample)
+    with pytest.raises(RuntimeError, match="No valid sample") as error:
+        ds[5]
+    assert attempts == list(range(5, len(ds))) + list(range(5))
+    assert str(ds.root) in str(error.value)
+    if error_type is EmptyTemporalSampleError:
+        assert not caplog.records

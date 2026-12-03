@@ -16,6 +16,7 @@ from torch.utils.data import Dataset, get_worker_info
 
 from ..readers.lerobot import (
     ActionColumns,
+    EmptyTemporalSampleError,
     decode_window_video,
     plan_frame_window,
     read_frame_window,
@@ -404,19 +405,24 @@ class LeRobotFrameDataset(Dataset, ABC):
         return self.prepare_sample(sample)
 
     def __getitem__(self, index):
-        index = index % self.__len__()
-        row, anchor = self.locate(index)
-        episode = int(self.episodes["episode_index"][row])
-        try:
-            sample = self.make_sample(index)
-            if self.color_jitter.active and "video" in sample:
-                factors = self.color_jitter.sample_factors()
-                sample["video"] = jitter_video(sample["video"], sample["window"].cameras, factors)
-            return sample
-        except Exception as error:
-            error.add_note(f"source={self.source} root={self.root} episode={episode} t={anchor} index={index}")
-            logger.warning("读取样本失败，尝试下一条", exc_info=True)
-            return self.__getitem__(index + 1)
+        length = len(self)
+        for _ in range(length):
+            index %= length
+            row, anchor = self.locate(index)
+            episode = int(self.episodes["episode_index"][row])
+            try:
+                sample = self.make_sample(index)
+                if self.color_jitter.active and "video" in sample:
+                    factors = self.color_jitter.sample_factors()
+                    sample["video"] = jitter_video(sample["video"], sample["window"].cameras, factors)
+                return sample
+            except EmptyTemporalSampleError:
+                pass
+            except Exception as error:
+                error.add_note(f"source={self.source} root={self.root} episode={episode} t={anchor} index={index}")
+                logger.warning("读取样本失败，尝试下一条", exc_info=True)
+            index += 1
+        raise RuntimeError(f"No valid sample after trying {length} candidates: source={self.source} root={self.root}")
 
     def _get_rng(self):
         if self.rng is None:
