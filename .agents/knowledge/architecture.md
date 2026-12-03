@@ -124,12 +124,13 @@ blocks, and reuses the payload for aligned action/state/video. data.sample.subta
 owns sampling and caption selection: task skips subtask columns/tables and uses the
 original task text; default subtask_concat concatenates contiguous full-resolution
 segments, retaining edges covering at least one block and all interior segments,
-excluding the endpoint from duration and falling back to task if none remain;
+excluding the endpoint from duration, skipping -1 segments and falling back to task if none remain;
 subtask_single adds block-start subtask matching through a parallel sampling entry
-point and uses the original anchor's subtask text. Missing/disabled subtask columns
+point and votes for the contiguous segment covering the most sampled video frames,
+excluding the endpoint. Ties choose the earliest segment; a winning -1 falls back to task.
+Noncontiguous equal IDs are not merged. Other unknown IDs remain errors. Missing/disabled subtask columns
 fall back to task. Block interiors and endpoints may still cross segments. Original t
-is retained; the actual first frame can be earlier. The original voting function
-remains for comparison, outside the training modes. Captions precede prompt/tokenization.
+is retained; the actual first frame can be earlier. Captions precede prompt/tokenization.
 No fake complete block is padded from short episodes. Action preparation still uses
 ActionProcessor and per-block state references. Video derives its own block span
 from stride/compression/latent-block size and reads no action columns. FrameCandidateConfig

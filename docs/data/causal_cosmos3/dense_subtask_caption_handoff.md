@@ -1,5 +1,8 @@
 # Frame-wise 训练与 dense subtask caption 交接
 
+> 当前实现（2026-12-03）：single 保留 task/subtask 块起点匹配，选窗后按连续段覆盖的视频采样点投票，末端观测不计票，同 ID 非连续段不合并，并列取最早段，选中 -1 回退 task；concat 跳过 -1，无有效段回退 task。下文为历史记录，原先 single 固定取锚点文本的规则已替换，现行契约见 [frame_dataset.md](frame_dataset.md#按帧标注)。
+
+
 
 双向采集验收与后续事项见第 11 节，最新 caption 规则见第 12 节，可选块起点 subtask 匹配见第 13 节；第 1～7 节包含迁移前基线与历史阶段记录，现行接口以 [frame dataset 契约](frame_dataset.md) 为准。
 更新日期：2026-11-26。迁移基线：`991403e2`（`feat/frame-wise-sampling`）。

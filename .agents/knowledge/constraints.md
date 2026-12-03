@@ -303,9 +303,11 @@ Core files:
   segments; exclude the endpoint from duration and fall back to task if none remain.
   data.sample.subtask_mode has exactly task/subtask_concat/subtask_single choices,
   defaulting to subtask_concat. task does not read subtask columns/tables; subtask_single
-  uses the original anchor's subtask text. Missing/disabled subtask columns fall back
-  to task. Keep repeated noncontiguous IDs separate in concat. The original vote
-  function remains for reference, not as a training mode.
+  votes for the contiguous segment covering the most sampled video frames, excluding
+  the endpoint; ties choose the earliest segment, including -1. A winning -1 falls
+  back to task. Concat skips -1 segments without redefining original edge positions.
+  Other unknown IDs remain errors. Missing/disabled subtask columns fall back to task.
+  Keep repeated noncontiguous IDs separate in both modes.
   Raw inspection and training share these windows and captions. Preserve
   existing per-block action encoding/statistics; reject current_frame statistics.
 - Frame read_sample/make_sample read the specified candidate without random
