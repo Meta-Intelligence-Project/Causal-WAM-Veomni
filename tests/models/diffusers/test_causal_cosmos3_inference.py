@@ -5,6 +5,7 @@ import math
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -226,20 +227,26 @@ def test_cli_forwards_sampling_extensions_and_exports_resolved_config(tmp_path, 
     )
     saved = {}
     devices = []
+    und_text = "<|im_start|>user\nmove<|im_end|><|vision_start|>"
+    decode = Mock(return_value=und_text)
 
     def build(checkpoint, config):
         pipe = CausalCosmos3Pipeline(ConstantVelocity(), None, processor, text_condition, config)
         pipe.last_input_identity = {}
         pipe.loading_report = {}
+        pipe.prompt_processor = SimpleNamespace(tokenizer=SimpleNamespace(decode=decode))
         pipe.rollout = lambda **kwargs: SimpleNamespace(
-            semantics="test", actions=torch.zeros(3, 55), video=torch.zeros(3, 1, 32, 32)
+            semantics="test",
+            actions=torch.zeros(3, 55),
+            video=torch.zeros(3, 1, 32, 32),
+            und_input_ids=torch.tensor([1, 2]),
         )
         return pipe
 
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
     monkeypatch.setattr(torch, "npu", SimpleNamespace(set_device=devices.append), raising=False)
     monkeypatch.setattr(inference.CausalCosmos3Pipeline, "from_pretrained", staticmethod(build))
-    monkeypatch.setattr(inference, "save_result", lambda result, output, **kwargs: saved.update(kwargs["config"]))
+    monkeypatch.setattr(inference, "save_result", lambda result, output, **kwargs: saved.update(kwargs))
     monkeypatch.setattr(
         sys,
         "argv",
@@ -271,6 +278,9 @@ def test_cli_forwards_sampling_extensions_and_exports_resolved_config(tmp_path, 
     )
     cli.main()
     assert devices == ["mock_device"]
+    decode.assert_called_once_with([1, 2], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+    assert saved["und_text"] == und_text
+    saved = saved["config"]
     assert saved["sampling"]["guidance"] == 1
     assert saved["sampling"]["guidance_interval"] == [200, 800]
     assert saved["sampling"]["normalize_cfg"] is normalize
@@ -511,6 +521,7 @@ def test_teacher_forcing_uses_measured_next_block_history_and_state(monkeypatch,
         ConstantVelocity(), VAE(), processor, text_condition, dict(source=source, sampling=dict(history=1))
     )
     result = teacher_forcing(pipe, sample)
+    torch.testing.assert_close(result.und_input_ids, sample["text_token_ids"])
     assert seen == [0, 1]
     assert [record["anchor"][0] for record in result.blocks] == [2, 70]
     assert all(record["padded_action_steps"] == record["temporal_padding_frames"] == 0 for record in result.blocks)
@@ -668,9 +679,10 @@ def test_rollout_freezes_initial_und_across_sliding_history_and_resets_each_requ
     for marker in (10, 25):
         initial.image.fill_(marker)
         initial.caption = f"move {marker}"
-        rollout(pipe, initial)
+        result = rollout(pipe, initial)
         assert histories[-3].eq(marker).all() and histories[-1].eq(77).all()
         positive = conditions[-3][0]
+        torch.testing.assert_close(result.und_input_ids, positive["text_token_ids"])
         for sample, negative in conditions[-3:]:
             assert sample["text_token_ids"] is positive["text_token_ids"]
             if use_und_image:
@@ -746,6 +758,7 @@ def test_one_frame_output_records_exact_fps_timestamps_and_physical_actions(tmp_
         config=dict(source=dict(position_unit="mm")),
         checkpoint=tmp_path / "ckpt",
         identity={},
+        und_text="<|im_start|>user\nmove<|im_end|>",
     )
     with av.open(str(output / "generated.mp4")) as container:
         assert float(container.streams.video[0].average_rate) == 6.25
@@ -755,6 +768,8 @@ def test_one_frame_output_records_exact_fps_timestamps_and_physical_actions(tmp_
         np.testing.assert_array_equal(stored["action_timestamps"], result.action_timestamps.numpy())
         assert stored["actions"].shape[0] == 3
     run = json.loads((output / "run.json").read_text())
+    assert run["und_text"] == "<|im_start|>user\nmove<|im_end|>"
+    assert "und_input_ids" not in run
     assert run["video_fps"] == 6.25 and run["valid_actions"] == 3
     assert run["identity"]["preprocessing"]["canvas"] == [32, 32]
     assert (output / "actions.svg").stat().st_size > 0

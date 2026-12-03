@@ -86,6 +86,9 @@ def main():
             identity.update(pipe.last_input_identity)
         effective = copy.deepcopy(pipe.config)
         effective.update(mode=args.mode, task=task, requested_horizon=args.max_actions, prompt=args.prompt)
+        und_text = pipe.prompt_processor.tokenizer.decode(
+            result.und_input_ids.tolist(), skip_special_tokens=False, clean_up_tokenization_spaces=False
+        ).strip()
         save_result(
             result,
             output,
@@ -93,6 +96,7 @@ def main():
             checkpoint=args.checkpoint,
             identity=identity,
             loading_report=pipe.loading_report,
+            und_text=und_text,
         )
         print(
             f"Saved {result.semantics}: {len(result.actions)} actions, {result.video.shape[1]} frames -> {output}",

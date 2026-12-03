@@ -369,6 +369,7 @@ class InferenceResult:
     reconstruction: torch.Tensor | None = None
     video_fps: float | None = None
     identity: dict = field(default_factory=dict)
+    und_input_ids: torch.Tensor | None = None
 
 
 def _times(count, fps, stride, offset):
@@ -435,6 +436,7 @@ def teacher_forcing(pipe, sample):
         reconstruction,
         video_fps=fps / pipe.geometry.video_stride,
         identity=sample.get("identity", {}),
+        und_input_ids=positive["text_token_ids"],
     )
 
 
@@ -577,6 +579,7 @@ def rollout(pipe, initial):
         records,
         video_fps=initial.fps / pipe.geometry.video_stride,
         identity=initial.identity,
+        und_input_ids=positive["text_token_ids"],
     )
 
 
@@ -629,7 +632,7 @@ def action_plot(path, actions, mask, timestamps, truth=None):
     path.write_text("\n".join(parts) + "\n")
 
 
-def save_result(result, output, *, config, checkpoint, identity, loading_report=None):
+def save_result(result, output, *, config, checkpoint, identity, loading_report=None, und_text=None):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     if (output / "run.json").exists():
@@ -674,5 +677,7 @@ def save_result(result, output, *, config, checkpoint, identity, loading_report=
         preprocessing="native VeOmni resolution buckets, camera rectangles and bicubic resize",
         evaluation_scope="training-data replay unless the selected input is explicitly held out",
     )
+    if und_text is not None:
+        metadata["und_text"] = und_text
     (output / "run.json").write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
     return output

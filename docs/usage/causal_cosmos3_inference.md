@@ -212,7 +212,9 @@ Each new output directory contains `run.json`, `blocks.jsonl`, `generated.mp4`,
 channel masks and action/video timestamps. SVG blue curves are predictions;
 orange curves are measured targets when available. Teacher forcing also saves
 ground-truth and VAE reconstruction videos and target action arrays. Run metadata
-records effective configuration, checkpoint and input semantics. Block records
+records effective configuration, checkpoint and input semantics. The `und_text`
+field stores the decoded positive UND input prefix, including chat markers and
+any image placeholders. Block records
 include anchors, feedback state, seeds, history, valid lengths, actual latent
 shapes and temporal padding.
 
