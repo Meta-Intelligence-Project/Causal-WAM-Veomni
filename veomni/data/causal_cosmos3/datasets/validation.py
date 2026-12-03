@@ -34,12 +34,29 @@ def _init_validation_worker(subsets):
 def _screen_validation_episode(task):
     subset_id, start, stop = task
     ds = _VALIDATION_SUBSETS[subset_id]
+    row, _ = ds.locate(start)
+    episode = int(ds.episodes["episode_index"][row])
+    window = ds.plan_read_window(start)
     data = ds.read_validation_episode(start)
     valid = []
     for index in range(start, stop):
         try:
             ds.validate_candidate(index, data)
         except EmptyTemporalSampleError:
+            continue
+        except Exception as error:
+            _, anchor = ds.locate(index)
+            logger.warning(
+                "Skipping validation candidate: source=%s root=%s parquet=%s episode=%s candidate=%s anchor=%s error=%s: %s",
+                ds.source,
+                ds.root,
+                window.data_path,
+                episode,
+                index,
+                anchor,
+                type(error).__name__,
+                error,
+            )
             continue
         valid.append(index)
     return np.asarray(valid, dtype=np.int64)
@@ -87,7 +104,7 @@ def iter_frame_samples(dataset, rank=0, world_size=1, *, raw=False):
 
 
 def build_validation_indices(dataset):
-    """Screen one episode per CPU task, preserving the serial index order and errors."""
+    """Screen one episode per CPU task; log bad data and retain valid indices in order."""
     subsets = sorted(dataset_subsets(dataset), key=lambda ds: (ds.source, ds.root))
     episode_count = sum(len(ds.episode_rows) for ds in subsets if isinstance(ds, LeRobotFrameDataset))
     if not episode_count:

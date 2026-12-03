@@ -147,9 +147,11 @@ DP sharding. Frame candidates use validate_candidate, sharing the training probe
 block sampler, timestamp/mask and label-ID checks without assembling tensors or
 captions. Each episode task reads its required columns once via
 read_validation_episode and reuses NumPy slices, releasing the arrays on task
-completion. EmptyTemporalSampleError is excluded;
-other failures synchronize across ranks. Rounds/counts use the valid list; later
-passes reuse it without retaining payloads.
+completion. Unusable anchors are excluded; other candidate errors are logged with
+sample paths and skipped. Each rank screens locally; episode read failures and
+no valid windows remain fatal and synchronize across ranks. Rounds/counts use
+the local valid list.
+Later passes reuse the valid list without retaining payloads.
 Legacy window candidates and per-window identities/seeds are unchanged.
 Causal Cosmos3 camera roles support fixed three-slot `concat_view` canvases with
 nullable wrists (head is required), in both legacy and frame datasets. Metadata

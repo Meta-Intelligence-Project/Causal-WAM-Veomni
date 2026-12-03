@@ -315,8 +315,11 @@ Core files:
   Trainer retains its restart-data checkpoint policy. Frame model validation
   requires full_history=True. Before DP sharding, screen frame anchors once with
   validate_candidate, sharing training's probe, block sampler, timestamp/mask and
-  label-ID checks; exclude only EmptyTemporalSampleError and synchronize other
-  errors. Each worker reads one episode's required columns once and releases the
+  label-ID checks. Exclude EmptyTemporalSampleError; log other candidate errors
+  with source/root/Parquet/episode/index/anchor and skip that candidate. Episode
+  read failures and no remaining legal windows are fatal. Each rank screens
+  locally, then synchronizes fatal errors. Each worker reads one episode's
+  required columns once and releases the
   arrays after screening it; it constructs no sample tensors or captions. Null/ragged
   columns fail at episode load; timestamp, mask and label checks retain their window
   scope. Persist only original valid indices, not payloads. Validation rounds/counts

@@ -1956,7 +1956,7 @@ def test_validation_pool_preserves_indices_rng_and_parent_datasets(long_root, mo
 
 
 @pytest.mark.parametrize("error_type", [OSError, ValueError, EmptyTemporalSampleError])
-def test_validation_pool_propagates_errors_and_cleans_up(long_root, monkeypatch, error_type):
+def test_validation_pool_rejects_all_failed_candidates_and_cleans_up(long_root, monkeypatch, error_type):
     import multiprocessing as mp
 
     import veomni.data.causal_cosmos3.datasets.validation as validation
@@ -1969,12 +1969,8 @@ def test_validation_pool_propagates_errors_and_cleans_up(long_root, monkeypatch,
     monkeypatch.setattr(ds, "validate_candidate", broken)
     monkeypatch.setattr(validation, "get_context", mp.get_context)
     children = {child.pid for child in mp.active_children()}
-    expected = ValueError if error_type is EmptyTemporalSampleError else error_type
-    message = "at least one legal window" if error_type is EmptyTemporalSampleError else "broken payload"
-    with pytest.raises(expected, match=message) as error:
+    with pytest.raises(ValueError, match="at least one legal window"):
         build_validation_indices(ds)
-    if error_type is not EmptyTemporalSampleError:
-        assert error.value.__cause__ is not None
     assert {child.pid for child in mp.active_children()} == children
 
 
@@ -2358,3 +2354,44 @@ def test_validation_rejects_scalar_feature_masks(long_root, column):
     for check in (lambda: ds.read_sample(0, video=False), lambda: ds.validate_candidate(0, data)):
         with pytest.raises(ValueError, match=r"expected a \[frames, features\] mask"):
             check()
+
+
+@pytest.mark.parametrize("error_type", [ValueError, OSError])
+def test_validation_logs_and_skips_one_failed_candidate(long_root, monkeypatch, caplog, error_type):
+    import veomni.data.causal_cosmos3.datasets.validation as validation
+
+    ds = action_dataset(long_root, episodes=[7])
+    expected = build_validation_indices(ds)
+    original = ds.validate_candidate
+
+    def validate(index, data):
+        if index == 5:
+            raise error_type("bad mask_state")
+        original(index, data)
+
+    monkeypatch.setattr(ds, "validate_candidate", validate)
+    monkeypatch.setattr(validation.logger, "handlers", [caplog.handler])
+    assert build_validation_indices(ds) == [(subset, i) for subset, i in expected if i != 5]
+    message = caplog.text
+    for value in (
+        str(long_root),
+        ds.plan_read_window(5).data_path,
+        "episode=7",
+        "candidate=5",
+        "anchor=5",
+        "bad mask_state",
+        error_type.__name__,
+    ):
+        assert value in message
+    assert ds.state_dict() == {"rng": None}
+
+
+def test_validation_episode_read_errors_propagate(long_root, monkeypatch):
+    ds = action_dataset(long_root)
+
+    def read(index):
+        raise OSError("unreadable parquet")
+
+    monkeypatch.setattr(ds, "read_validation_episode", read)
+    with pytest.raises(OSError, match="unreadable parquet"):
+        build_validation_indices(ds)
