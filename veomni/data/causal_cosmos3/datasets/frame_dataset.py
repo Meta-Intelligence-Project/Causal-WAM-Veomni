@@ -263,7 +263,7 @@ class LeRobotFrameDataset(Dataset, ABC):
             self.plan_read_window(index),
             episode_data,
             label_columns=label_columns,
-            subtask_column=self.subtask_column if self.subtask_mode == "subtask_single" else None,
+            subtask_column=None,
             tolerance_s=self.tolerance_s,
         )
         lo, hi = window.anchor - window.past - start, window.anchor + window.future + 1 - start
@@ -284,7 +284,7 @@ class LeRobotFrameDataset(Dataset, ABC):
             return self.task_texts[task_id], task_id, None, "task"
         # 按完整逐帧标签划连续段，再统计实际视频采样点；重复 ID 不合并，并列选最早段。
         # 按连续段覆盖的视频采样点数投票。
-        # 选窗只检查各 block 起点的 subtask，块内仍可能跨标签，因此多 block 也需要投票。
+        # 选窗只检查各 block 起点的 task，允许跨 subtask，随后按连续段投票。
         change_indices = np.flatnonzero(subtask_ids[1:] != subtask_ids[:-1]) + 1
         boundaries = np.concatenate(([0], change_indices, [len(subtask_ids)]))
         counts = np.diff(np.searchsorted(video_offsets, boundaries, side="left"))
@@ -329,7 +329,7 @@ class LeRobotFrameDataset(Dataset, ABC):
         sample = read_frame_window(
             window,
             label_columns=label_columns,
-            subtask_column=self.subtask_column if self.subtask_mode == "subtask_single" else None,
+            subtask_column=None,
             video=self.video if video is None else video,
             decode_threads=self.decode_threads,
             tolerance_s=self.tolerance_s,

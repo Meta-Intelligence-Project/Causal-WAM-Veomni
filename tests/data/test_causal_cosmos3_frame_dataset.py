@@ -1739,7 +1739,7 @@ def test_factory_selects_subtask_mode(long_root, monkeypatch, stage, subtask_mod
     expected_caption, expected_ids, end = {
         "task": ("full task", [], 64),
         "subtask_concat": ("first. second.", [0, 1], 64),
-        "subtask_single": ("first", [0], 32),
+        "subtask_single": ("second", [1], 64),
     }[subtask_mode]
     assert sample["caption"] == expected_caption
     assert sample["subtask_indices"] == expected_ids
@@ -2193,7 +2193,7 @@ def test_single_isolated_block_votes_and_falls_back(long_root, stage, block_labe
     path = long_root / "data/chunk-000/file-000.parquet"
     count = pq.read_metadata(path).num_rows
     rewrite_labels(long_root, [1] * 8 + block_labels + [1] * (count - 16))
-    common = dict(subtask_mode="subtask_single", candidates=FrameCandidateConfig(max_blocks=4))
+    common = dict(subtask_mode="subtask_single", candidates=FrameCandidateConfig(max_blocks=1))
     if stage == "action":
         ds = action_dataset(
             long_root, geometry=Geometry(actions_per_block=8, video_stride=1, temporal_compression=1), **common
@@ -2201,7 +2201,7 @@ def test_single_isolated_block_votes_and_falls_back(long_root, stage, block_labe
     else:
         ds = video_dataset(long_root, video_stride=1, temporal_compression=1, latent_block_size=8, **common)
     sample = ds.make_sample(8)
-    # Both neighboring block starts differ: retain only the anchor's block, plus endpoint.
+    # Limit to one block to test its vote and endpoint exclusion.
     assert sample["video_frame_indices"] == list(range(8, 17))
     assert sample["anchor_labels"]["subtask_index"] == -1
     assert sample["subtask_index"] == expected
@@ -2468,3 +2468,29 @@ def test_frame_getitem_stops_after_all_candidates_fail(long_root, monkeypatch, c
     assert str(ds.root) in str(error.value)
     if error_type is EmptyTemporalSampleError:
         assert not caplog.records
+
+
+@pytest.mark.parametrize("stage", ["action", "video"])
+def test_subtask_single_crosses_subtasks_in_training_and_validation(long_root, stage):
+    from veomni.data.causal_cosmos3.transforms.processing import Geometry
+
+    path = long_root / "data/chunk-000/file-000.parquet"
+    count = pq.read_metadata(path).num_rows
+    rewrite_labels(long_root, [0] * 20 + [1] * 105 + [-1] * 16 + [1] * (count - 141))
+    options = dict(episodes=[7], candidates=FrameCandidateConfig(max_blocks=4))
+    if stage == "action":
+        factory = action_dataset
+        options["geometry"] = Geometry(actions_per_block=16, video_stride=2, temporal_compression=1)
+    else:
+        factory = video_dataset
+        options.update(video_stride=2, temporal_compression=1, latent_block_size=8)
+    ds = factory(long_root, subtask_mode="subtask_single", **options)
+    task_ds = factory(long_root, subtask_mode="task", **options)
+    # The tail anchor is -1 and the preceding block starts with subtask 1.
+    # Task-only expansion must still reach the earlier complete blocks.
+    sample = ds.read_sample(140)
+    expected = task_ds.read_sample(140)
+    assert sample["video_frame_indices"] == expected["video_frame_indices"] == list(range(76, 141, 2))
+    assert sample["anchor_labels"]["subtask_index"] == -1
+    assert sample["caption"] == "second" and sample["subtask_index"] == 1
+    assert [i for _, i in build_validation_indices(ds)] == [i for _, i in build_validation_indices(task_ds)]

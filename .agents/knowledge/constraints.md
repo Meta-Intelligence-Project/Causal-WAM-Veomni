@@ -291,10 +291,9 @@ Core files:
   complete block plus endpoint, accounting for action target_offset. Keep split
   eligibility consistent. Collect blocks in SWAM order t, t-S, t+S, ...; stop each
   side at an episode boundary or a different raw task at its block start.
-  data.sample.subtask_mode=subtask_single adds block-start subtask matching while
-  retaining task checks and the same bounded payload read; missing/disabled subtask
-  columns retain task-only sampling. Do not turn this into whole-block or continuous
-  segment clipping: block interiors and endpoints may still cross subtasks.
+  All data.sample.subtask_mode choices use task-only block-start matching in
+  training and validation; subtask labels only select captions after sampling.
+  Do not clip windows to subtask segments.
   Sort retained indices, append the endpoint or
   roll back the last block; never pad an incomplete block into valid training data.
 - Read labels and payload in one bounded projection per sampling attempt. Default

@@ -33,7 +33,7 @@ cameras:
 - `candidates` 统一配置 `mode=frame_anchor`、候选间隔 `anchor_stride` 和两侧合计的块数上限 `max_blocks`。max_blocks 默认 4，必须是正整数。Action/Video 共用这些默认值和校验。Dataset 不再提供 past_frames/future_frames 或单独的固定帧窗配置。
 - Action 的块跨度 S=`actions_per_block`；Video 的 S=`最终 video_stride × temporal_compression × latent_block_size`。S 由各自 geometry 推导，最多采集 K 个真实完整块，不再把帧数预算换算为块数。
 - 能容纳至少一个完整块及末端观测的 episode，按 `0, anchor_stride, … < L` 枚举所有起点，包括末帧。Action 同时考虑 target_offset 的可用范围；过短 episode 不产生候选。自动 split 使用相同的最小块要求。
-- 从原始 t 开始，依次尝试 `t、t-S、t+S、t-2S、t+2S…`；某侧越界或块起点的原始 task 与 t 不同，就停止该侧。默认 subtask_concat 不使用 dense subtask 选窗；subtask_single 时，块起点的 subtask 与 t 不同也会停止该侧，块内部和末端观测仍允许跨段。
+- 从原始 t 开始，依次尝试 `t、t-S、t+S、t-2S、t+2S…`；某侧越界或块起点的原始 task 与 t 不同，就停止该侧。三种 subtask_mode 均只使用原始 task 选窗，允许跨 subtask；subtask 标签只用于窗口采好后的文本选择。
 - 原始起点不是有效窗口的保证。`read_sample/make_sample` 对无效起点抛出 EmptyTemporalSampleError；`dataset[index]` 对 EmptyTemporalSampleError 静默跳过，其他错误打印样本位置和异常后跳过。循环按顺序尝试下一候选，越过末尾时回到 0，不随机重采样；最多遍历一轮数据集，全部失败时抛出 RuntimeError。
 
 迁移旧 `frame_anchor` 配置时，删除 candidates 中的 past_frames/future_frames，改设 candidates.max_blocks。Action 的 `future_frames=128, actions_per_block=32` 对应 `max_blocks=4`；Video 需按原来的 S 换算 `ceil(128/S)`，S=8/16 时分别为 16/8 块。固定块数后，改变 video_stride 会改变时间跨度，不改变块数上限。非 `frame_anchor` 的 frame_window/segmented 配置与采样逻辑保持原样；混合数据源分别配置各自的 candidates，max_blocks 只用于 frame_anchor；source.candidates.max_blocks 可以覆盖公共上限。
@@ -90,7 +90,7 @@ Action/Video frame 数据类都支持 `color_jitter`，训练配置放在 `data.
 一次动作样本的调用顺序：
 
 1. plan_read_window 保留原始 t、max_blocks 和 block_span；read_frame_window 一次投影读取 t 两侧至多 K 个块及 offset 目标所需的有界范围，不保留整个 episode 的 payload 缓存。
-2. 同一批已读原始 task 标签交给 sample_multi_anchor_indices；subtask_mode=subtask_single 且启用了 subtask 列时，read_sample 显式传入 subtask_column，reader 复用同批标签并改用 sample_multi_anchor_indices_with_subtask。同时确定完整块、视频末端及对齐的 action/state 索引。reader 返回实际窗口，window.anchor 始终是原始 t，实际首帧是 anchor-past，video_frame_indices 是 episode 内绝对帧号。
+2. 同一批已读原始 task 标签交给 sample_multi_anchor_indices；read_sample 与 validate_candidate 均传入 subtask_column=None，不用 subtask 限制窗口。subtask 标签仍保留在 label_columns 中，供选窗后生成文本。同时确定完整块、视频末端及对齐的 action/state 索引。reader 返回实际窗口，window.anchor 始终是原始 t，实际首帧是 anchor-past，video_frame_indices 是 episode 内绝对帧号。
 3. 根据 data.sample.subtask_mode 生成文本：task 不读取 subtask 列和文本表，使用原始 t 的 task 文本；subtask_concat 调用 `_concat_subtask_caption(task_id, subtask_ids, block_span)` 按时序拼接；subtask_single 选择覆盖最多视频采样点的连续段，并列选最早段；非连续同 ID 不合并，末端观测不计票，选中 -1 回退 task。subtask 列关闭或 auto 未找到时，两种 subtask 模式均回退到 task。原始列名仍由 FrameLabelConfig 配置。
 4. 复用 ActionProcessor 按各 block 起始 state 编码动作、归一化，再生成 prompt/token IDs 和 Geometry token 数。
 
@@ -98,7 +98,7 @@ Action/Video frame 数据类都支持 `color_jitter`，训练配置放在 `data.
 
 [`iter_validation_batches()`](../../../veomni/data/causal_cosmos3/datasets/validation.py#L159) 接受 ActionFrameDataset 和 VideoFrameDataset，要求 sample.full_history=True。自动划分仍以 episode 为单位，验证先筛选 held-out episode 的有效候选，再进行 DP 分片，不受训练 source 权重影响。
 
-验证器初始化时各 rank 调用 build_validation_indices，按相同顺序扫描 frame 候选，以 episode 为任务分配给最多 8 个 CPU worker。worker 调用独立的 validate_candidate，复用训练的读取范围、task/subtask 边界、末端回退、target_offset、时间戳、mask 和标签 ID 检查；不调用 read_sample，不构造 state/action 张量、caption 或样本字典，也不解码视频、不消费 Dataset RNG。无法成块的 anchor 直接排除；其他候选校验错误打印 source、root、Parquet 路径、episode、candidate、anchor、异常类型和原因后跳过。episode 整段读取失败或全部候选被过滤时，沿用现有跨 rank 同步报错。旧窗口数据集不进行这次读取筛选。
+验证器初始化时各 rank 调用 build_validation_indices，按相同顺序扫描 frame 候选，以 episode 为任务分配给最多 8 个 CPU worker。worker 调用独立的 validate_candidate，复用训练的读取范围、task 边界、末端回退、target_offset、时间戳、mask 和标签 ID 检查；不调用 read_sample，不构造 state/action 张量、caption 或样本字典，也不解码视频、不消费 Dataset RNG。无法成块的 anchor 直接排除；其他候选校验错误打印 source、root、Parquet 路径、episode、candidate、anchor、异常类型和原因后跳过。episode 整段读取失败或全部候选被过滤时，沿用现有跨 rank 同步报错。旧窗口数据集不进行这次读取筛选。
 
 每个 episode 任务用 read_validation_episode 一次读取必要列，逐候选复用 NumPy 切片，结束后释放数组。数据不保存在 Dataset 上，长期只保存数据集引用和原始有效 index。null/ragged 列在读取 episode 时直接报错；时间戳检查整个左右探查范围，mask 检查最终选中的窗口，标签检查锚点 task 和窗口内所有 subtask（含末端观测，允许 -1）。没有分块缓存或预读重试，单个 worker 的数据内存随当前 episode 大小增长。进度条仍按完成的 episode 更新。
 
@@ -205,9 +205,9 @@ JSONL 可以作为 ID→文本定义表，配置 `subtask_records_key` 等字段
 | --- | --- | --- |
 | task | 仅检查原始 task 的块起点 | 使用原始 t 的 task 文本，不读取 subtask 列和文本表 |
 | subtask_concat（默认） | 仅检查原始 task 的块起点，允许跨 subtask | 按下述规则拼接窗口内的 subtask 文本 |
-| subtask_single | 同时检查 task/subtask 的块起点 | 选窗后按连续段投票，选中 -1 回退 task |
+| subtask_single | 仅检查原始 task 的块起点，允许跨 subtask | 选窗后按连续段投票，选中 -1 回退 task |
 
-两种 subtask 模式遇到未启用或不存在的 subtask 列时，都回退到 task。显式指定的 subtask 列或文本表仍必须存在；task 模式不访问这些 subtask 定义。subtask_single 沿用 SWAM 的块起点检查，块内部和末端观测仍可能跨段，不按连续段裁剪整块。
+两种 subtask 模式遇到未启用或不存在的 subtask 列时，都回退到 task。显式指定的 subtask 列或文本表仍必须存在；task 模式不访问这些 subtask 定义。subtask_single 与 subtask_concat 使用相同的 task 块起点检查，不按 subtask 连续段裁剪窗口。
 
 subtask_concat 先按完整逐帧 subtask ID 划连续段，再由 read_sample 调用独立的 `_concat_subtask_caption(task_id, subtask_ids, block_span)`：
 
@@ -314,16 +314,6 @@ assert indices.action_indices.tolist() == list(range(128))
 
 [`sample_multi_anchor_indices_with_subtask`](../../../veomni/data/causal_cosmos3/readers/lerobot.py#L761) 是框架提供的并列入口，复用原函数的双向循环、末端处理及 action/state 对齐，只增加候选块起点与原始 t 的 subtask 比较。调用者传入相同的 anchor、length、block_span、video_stride、max_blocks、task_labels、target_offset，另传可按 episode 绝对帧号访问的 subtask_labels；返回相同的 MultiAnchorIndices，无可用块时仍抛 EmptyTemporalSampleError。
 
-Dataset 通过 data.sample.subtask_mode=subtask_single 启用：
-
-```yaml
-data:
-  sample:
-    subtask_mode: subtask_single
-```
-
-read_sample 将已解析的 subtask 列名传给 read_frame_window；reader 从同一次有界投影读取构建标签索引，选择新入口，不增加 Parquet 读取。缺少或显式关闭 subtask 列时，仍按 task 采样。该模式选窗后按连续段覆盖的视频采样点投票，选中 -1 回退 task；采样时仍将 -1 作为普通 ID 参与块起点比较。
-
-该模式与 SWAM/DreamZero 的 language 块起点检查粒度一致，不检查块内部和末端观测的 subtask，也不保证窗口位于同一连续段。例如跨度为 16，subtask 0 在第 20 帧切为 1，t=0 时可以保留起点 0、16 的两个块，窗口为 [0,32]，在起点 32 停止扩展。候选数量和无效起点的处理沿用现有规则。
+该底层入口保留供显式调用；当前 frame Dataset 的三种 subtask_mode 均不启用 subtask 边界检查。训练读取和验证筛选都仅按 task 选窗，subtask_single 在选窗后按连续段覆盖的视频采样点投票，选中 -1 回退 task。
 
 现有 [CPU 测试](../../../tests/data/test_causal_cosmos3_frame_dataset.py) 覆盖扩展顺序、task 边界、末端回退、末帧起点、无效短样本、不同块跨度/stride、state 目标 offset 和纯视频采集。Dataset 测试覆盖实际读取、caption、RNG 恢复、validation 确定性及有限 epoch。

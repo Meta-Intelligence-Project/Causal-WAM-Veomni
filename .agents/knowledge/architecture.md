@@ -121,12 +121,12 @@ enumerate every strided frame in episodes that can fit a full block and terminal
 observation; split uses the same eligibility rule. The reader projects one bounded
 bidirectional range, uses its raw task labels to select complete SWAM multi-anchor
 blocks, and reuses the payload for aligned action/state/video. data.sample.subtask_mode
-owns sampling and caption selection: task skips subtask columns/tables and uses the
+selects captions after task-only window sampling: task skips subtask columns/tables and uses the
 original task text; default subtask_concat concatenates contiguous full-resolution
 segments, retaining edges covering at least one block and all interior segments,
 excluding the endpoint from duration, skipping -1 segments and falling back to task if none remain;
-subtask_single adds block-start subtask matching through a parallel sampling entry
-point and votes for the contiguous segment covering the most sampled video frames,
+subtask_single allows crossing subtask boundaries and votes for the contiguous
+segment covering the most sampled video frames,
 excluding the endpoint. Ties choose the earliest segment; a winning -1 falls back to task.
 Noncontiguous equal IDs are not merged. Other unknown IDs remain errors. Missing/disabled subtask columns
 fall back to task. Block interiors and endpoints may still cross segments. Original t
