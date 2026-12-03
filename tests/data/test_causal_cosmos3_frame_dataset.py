@@ -407,7 +407,7 @@ def test_all_anchors_sparse_ids_and_single_frame(root):
     sample = selected[len(selected) - 1]
     assert sample["window"].anchor == 2 and sample["episode"] == 99
     assert sample["state"].shape == (1, 55) and sample["action"].shape == (0, 55)
-    assert sample["caption"] == "second"
+    assert sample["caption"] == "full task"  # A terminal observation alone has no segment votes.
     assert ds.state_dict() == selected.state_dict() == {"rng": None}
     with pytest.raises(ValueError, match="Unknown episodes"):
         dataset(root, episodes=[1])
@@ -455,7 +455,7 @@ def test_one_projected_read_anchor_labels_and_output_ownership(root, monkeypatch
     assert ds.read_sample(2)["state"][8, 0] == 110
 
 
-@pytest.mark.parametrize("subtask_id", [-1, 99])
+@pytest.mark.parametrize("subtask_id", [-2, 99])
 def test_unknown_subtask_id(root, subtask_id):
     rewrite_labels(root, [subtask_id] * 11)
     ds = dataset(root)
@@ -1612,10 +1612,12 @@ def test_fixed_frame_packing_resolves_source_candidate_override(root):
         (8, 1, [0] * 6 + [1] * 7 + [0] * 4, 1),
         (8, 1, [0] * 8 + [1] * 8 + [0], 0),
         (8, 2, [0] * 5 + [1] + [0] * 5 + [2] * 10 + [1] * 4, 2),
-        (16, 8, [0] * 8 + [1] + [2] * 15 + [1] * 9, 1),
+        (16, 8, [0] * 8 + [1] + [2] * 15 + [1] * 9, 0),
     ],
 )
-def test_legacy_caption_uses_actual_video_votes_and_contiguous_segments(long_root, stage, span, stride, ids, expected):
+def test_single_caption_uses_video_votes_without_endpoint_and_contiguous_segments(
+    long_root, stage, span, stride, ids, expected
+):
     ds = action_dataset(long_root) if stage == "action" else video_dataset(long_root)
     texts = ["first", "second", "third"]
     ds.subtask_texts = dict(enumerate(texts))
@@ -1637,6 +1639,13 @@ def test_legacy_caption_uses_actual_video_votes_and_contiguous_segments(long_roo
         pytest.param(8, 1, [0] * 8 + [1] * 8 + [0] * 9, [0, 1, 0], id="repeated-id-in-order"),
         pytest.param(8, 4, [0] * 9 + [1] + [2] * 15, [0, 1, 2], id="unsampled-short-middle"),
         pytest.param(16, 8, [0] * 16 + [1] * 17, [0, 1], id="span-independent-of-video-stride"),
+        pytest.param(8, 1, [-1] * 17, [], id="all-missing-task-fallback"),
+        pytest.param(8, 1, [-1] * 8 + [0] * 9, [0], id="missing-head"),
+        pytest.param(8, 1, [0] * 8 + [-1] * 9, [0], id="missing-tail"),
+        pytest.param(8, 1, [0] * 16 + [-1], [0], id="missing-endpoint"),
+        pytest.param(8, 1, [0] * 8 + [-1] * 8 + [0] * 9, [0, 0], id="missing-gap-keeps-segments"),
+        pytest.param(8, 1, [-1] * 7 + [0] + [-1] * 9, [0], id="missing-edges-do-not-reclassify-middle"),
+        pytest.param(8, 1, [0] * 4 + [-1] * 5, [], id="missing-tail-and-filtered-head"),
     ],
 )
 def test_concat_subtask_caption_filters_edges_and_preserves_middle(long_root, stage, span, stride, ids, expected):
@@ -1720,7 +1729,7 @@ def test_factory_selects_subtask_mode(long_root, monkeypatch, stage, subtask_mod
     expected_caption, expected_ids, end = {
         "task": ("full task", [], 64),
         "subtask_concat": ("first. second.", [0, 1], 64),
-        "subtask_single": ("first", [0], 32),
+        "subtask_single": ("second", [1], 64),
     }[subtask_mode]
     assert sample["caption"] == expected_caption
     assert sample["subtask_indices"] == expected_ids
@@ -1769,7 +1778,7 @@ def test_subtask_modes_without_subtask_column_use_task(long_root, monkeypatch, s
 
 
 @pytest.mark.parametrize("stage", ["action", "video"])
-def test_subtask_single_uses_anchor_text_when_block_interiors_differ(long_root, stage):
+def test_subtask_single_uses_segment_votes_when_block_interiors_differ(long_root, stage):
     from veomni.data.causal_cosmos3.transforms.processing import Geometry
 
     path = long_root / "data/chunk-000/file-000.parquet"
@@ -1781,14 +1790,94 @@ def test_subtask_single_uses_anchor_text_when_block_interiors_differ(long_root, 
     else:
         ds = video_dataset(long_root, video_stride=2, temporal_compression=1, latent_block_size=8, **common)
     sample = ds.make_sample(16)
-    assert sample["caption"] == "first" and sample["subtask_indices"] == [0]
+    assert sample["caption"] == "second" and sample["subtask_indices"] == [1]
     assert sample["anchor_labels"]["subtask_index"] == 0
     assert sample["video_frame_indices"] == list(range(0, 65, 2))
 
 
 @pytest.mark.parametrize("stage", ["action", "video"])
+@pytest.mark.parametrize(
+    "stride,ids,expected",
+    [
+        pytest.param(1, [-1] * 4 + [1] * 12 + [-1], 1, id="missing-anchor-valid-winner"),
+        pytest.param(1, [-1] * 9 + [1] * 7 + [0], None, id="missing-winner"),
+        pytest.param(1, [-1] * 17, None, id="all-missing"),
+        pytest.param(1, [0] * 5 + [-1] * 6 + [0] * 5 + [-1], None, id="separate-ids-not-summed"),
+        pytest.param(1, [0] * 5 + [1] * 6 + [0] * 5 + [-1], 1, id="longest-segment-wins"),
+        pytest.param(1, [0] * 8 + [1] * 9, 0, id="endpoint-excluded-from-tie"),
+        pytest.param(1, [-1] * 8 + [1] * 8 + [0], None, id="earliest-missing-tie"),
+        pytest.param(1, [0] * 8 + [-1] * 8 + [1], 0, id="earliest-valid-tie"),
+        pytest.param(4, [0] * 5 + [1] + [2] * 3 + [1] * 7 + [2], 0, id="sampled-votes-not-raw-duration"),
+    ],
+)
+def test_single_subtask_selection_after_task_only_sampling(long_root, stage, stride, ids, expected):
+    from veomni.data.causal_cosmos3.transforms.processing import Geometry
+
+    path = long_root / "data/chunk-000/file-000.parquet"
+    count = pq.read_metadata(path).num_rows
+    rewrite_labels(long_root, ids + [0] * (count - len(ids)))
+    texts = ["first", "second", "third"]
+    pq.write_table(pa.table(dict(subtask_index=[0, 1, 2], subtask=texts)), long_root / "meta/subtasks.parquet")
+    common = dict(episodes=[7], candidates=FrameCandidateConfig(max_blocks=2))
+    if stage == "action":
+        factory = action_dataset
+        common["geometry"] = Geometry(actions_per_block=8, video_stride=stride, temporal_compression=1)
+    else:
+        factory = video_dataset
+        common.update(video_stride=stride, temporal_compression=1, latent_block_size=8 // stride)
+    ds = factory(long_root, subtask_mode="subtask_single", **common)
+    task_ds = factory(long_root, subtask_mode="task", **common)
+    raw, task_raw = ds.read_sample(0), task_ds.read_sample(0)
+    assert raw["video_frame_indices"] == task_raw["video_frame_indices"] == list(range(0, 17, stride))
+    for key in ("state", "action", "timestamps", "observation_valid_steps", "video_valid_steps"):
+        if key in raw:
+            torch.testing.assert_close(raw[key], task_raw[key])
+    sample = ds.make_sample(0)
+    caption = "full task" if expected is None else texts[expected]
+    for result in (raw, sample):
+        assert result["caption"] == caption
+        assert result["caption_kind"] == ("task" if expected is None else "subtask")
+        assert result["subtask_index"] == expected
+        assert result["subtask_indices"] == ([] if expected is None else [expected])
+    assert caption in sample["prompt"]
+
+
+@pytest.mark.parametrize("stage", ["action", "video"])
+@pytest.mark.parametrize("subtask_mode", ["subtask_concat", "subtask_single"])
+def test_subtask_missing_labels_preserve_validation_candidates(long_root, stage, subtask_mode):
+    path = long_root / "data/chunk-000/file-000.parquet"
+    count = pq.read_metadata(path).num_rows
+    rewrite_labels(long_root, [-1] * count)
+    # A source may declare subtask IDs while having no usable subtask definitions.
+    pq.write_table(
+        pa.table(dict(subtask_index=pa.array([], type=pa.int64()), subtask=pa.array([], type=pa.string()))),
+        long_root / "meta/subtasks.parquet",
+    )
+    factory = action_dataset if stage == "action" else video_dataset
+    common = dict(candidates=FrameCandidateConfig(max_blocks=2, anchor_stride=17))
+    ds = factory(long_root, subtask_mode=subtask_mode, **common)
+    task_ds = factory(long_root, subtask_mode="task", **common)
+    actual, expected = build_validation_indices(ds), build_validation_indices(task_ds)
+    assert len(actual) > 0
+    assert [index for _, index in actual] == [index for _, index in expected]
+
+
+@pytest.mark.parametrize("subtask_mode", ["subtask_concat", "subtask_single"])
+@pytest.mark.parametrize("bad_id", [-2, 99])
+def test_subtask_modes_still_reject_other_unknown_ids(long_root, subtask_mode, bad_id):
+    path = long_root / "data/chunk-000/file-000.parquet"
+    ids = [-1] * pq.read_metadata(path).num_rows
+    ids[5] = bad_id
+    rewrite_labels(long_root, ids)
+    ds = action_dataset(long_root, subtask_mode=subtask_mode)
+    with pytest.raises(ValueError, match=f"Unknown subtask ID {bad_id}"):
+        ds.read_sample(0)
+
+
+@pytest.mark.parametrize("stage", ["action", "video"])
 @pytest.mark.parametrize("interior_change", [False, True])
-def test_raw_task_bounds_window_independently_of_dense_subtasks(long_root, stage, interior_change):
+@pytest.mark.parametrize("subtask_mode", ["subtask_concat", "subtask_single"])
+def test_raw_task_bounds_window_independently_of_dense_subtasks(long_root, stage, interior_change, subtask_mode):
     path = long_root / "data/chunk-000/file-000.parquet"
     table = pq.read_table(path)
     tasks = np.zeros(len(table), dtype=np.int64)
@@ -1796,12 +1885,16 @@ def test_raw_task_bounds_window_independently_of_dense_subtasks(long_root, stage
     tasks[32] = 0 if interior_change else 1
     table = table.set_column(table.schema.get_field_index("task_index"), "task_index", pa.array(tasks))
     pq.write_table(table, path)
-    ds = action_dataset(long_root) if stage == "action" else video_dataset(long_root, video_stride=4)
+    ds = (
+        action_dataset(long_root, subtask_mode=subtask_mode)
+        if stage == "action"
+        else video_dataset(long_root, video_stride=4, subtask_mode=subtask_mode)
+    )
     sample = ds.make_sample(64)
     expected_start = 0 if interior_change else 64
     assert sample["video_frame_indices"] == list(range(expected_start, 129, 4))
     assert sample["window"].anchor == 64 and sample["window"].past == 64 - expected_start
-    assert sample["caption"] == "second."
+    assert sample["caption"] == ("second." if subtask_mode == "subtask_concat" else "second")
     if stage == "action":
         assert sample["state_action_indexes"].tolist() == list(range(0, 128 - expected_start, 32))
 

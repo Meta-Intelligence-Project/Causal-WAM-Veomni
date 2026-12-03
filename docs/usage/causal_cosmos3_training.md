@@ -290,8 +290,10 @@ convention: action targets are next-frame `state_unified` values with
 Training uses policy mode, full history, task captions and one finite candidate
 epoch. Task captions also avoid relying on complete subtask annotations: the
 local AgiBot example manifest includes unknown subtask IDs such as `-1`.
-Switch to `subtask_concat` only with matching subtask tables covering the sampled
-labels. The learning rate warms up from zero to `5e-5`
+With matching text definitions for nonnegative subtask IDs, `subtask_concat`
+skips -1 segments and falls back to task when no segments remain. `subtask_single`
+selects the contiguous segment covering the most sampled video frames and falls
+back to task if that segment is -1. Both use the same task-only window sampling. The learning rate warms up from zero to `5e-5`
 over the first 5% of updates, then stays constant. The shared 55D interfaces,
 block geometry, multiview layout and optimizer settings match the C2R recipe.
 The base-model loading policy skips the original audio/action interfaces;
