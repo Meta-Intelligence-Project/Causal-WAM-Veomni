@@ -314,8 +314,12 @@ Core files:
   resampling. Dataset[index] currently advances to the next candidate on failure;
   Trainer retains its restart-data checkpoint policy. Frame model validation
   requires full_history=True. Before DP sharding, screen frame anchors once with
-  read_sample(video=False), excluding only EmptyTemporalSampleError; synchronize
-  other errors. Cache original valid indices, not payloads. Validation rounds/counts
+  validate_candidate, sharing training's probe, block sampler, timestamp/mask and
+  label-ID checks; exclude only EmptyTemporalSampleError and synchronize other
+  errors. Each worker reads one episode's required columns once and releases the
+  arrays after screening it; it constructs no sample tensors or captions. Null/ragged
+  columns fail at episode load; timestamp, mask and label checks retain their window
+  scope. Persist only original valid indices, not payloads. Validation rounds/counts
   use that list; prepare only its assigned anchors with fixed mode and make_sample,
   without consuming Dataset RNG. Preserve legacy
   window-dataset validation identities/seeds and evaluator rank error sync.

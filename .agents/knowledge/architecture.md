@@ -143,9 +143,13 @@ configurations remain unchanged, including mixed sources. Dataset[index]
 currently advances to the next candidate on failure, without random resampling;
 read_sample/make_sample read only the specified candidate and propagate errors.
 Validation builds and caches a deterministic (dataset, original index) list before
-DP sharding. Only frame candidates are screened with read_sample(video=False);
-EmptyTemporalSampleError is excluded, other failures synchronize across ranks.
-Rounds/counts use the valid list; later passes reuse it without retaining payloads.
+DP sharding. Frame candidates use validate_candidate, sharing the training probe,
+block sampler, timestamp/mask and label-ID checks without assembling tensors or
+captions. Each episode task reads its required columns once via
+read_validation_episode and reuses NumPy slices, releasing the arrays on task
+completion. EmptyTemporalSampleError is excluded;
+other failures synchronize across ranks. Rounds/counts use the valid list; later
+passes reuse it without retaining payloads.
 Legacy window candidates and per-window identities/seeds are unchanged.
 Causal Cosmos3 camera roles support fixed three-slot `concat_view` canvases with
 nullable wrists (head is required), in both legacy and frame datasets. Metadata

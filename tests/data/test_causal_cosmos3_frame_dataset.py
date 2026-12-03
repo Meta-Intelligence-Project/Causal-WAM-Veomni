@@ -1078,6 +1078,7 @@ def test_action_factory_prepares_policy_and_validation_requires_full_history(lon
 )
 @pytest.mark.parametrize("sampling", ["sample_uniform", "source_weighted"])
 def test_frame_validation_reuses_samples_preserves_rng_and_dp_rounds(long_root, monkeypatch, stage, mode, sampling):
+    import veomni.data.causal_cosmos3.datasets.frame_dataset as frame
     import veomni.data.causal_cosmos3.readers.lerobot as reader
 
     cfg = config(long_root)
@@ -1099,9 +1100,10 @@ def test_frame_validation_reuses_samples_preserves_rng_and_dp_rounds(long_root, 
         return original(*args, **kwargs)
 
     monkeypatch.setattr(reader, "read_rows", read)
+    monkeypatch.setattr(frame, "read_rows", read)
     global_before = (random.getstate(), pickle.dumps(np.random.get_state()), torch.get_rng_state())
     indices = build_validation_indices(built)
-    assert len(indices) == window_count and len(reads) == window_count
+    assert len(indices) == window_count and len(reads) == len(subset.episode_rows)
     reads.clear()
     expected = list(iter_validation_batches(built, seed=73, indices=indices))
     assert len(expected) == window_count * len(modes)
@@ -1961,11 +1963,10 @@ def test_validation_pool_propagates_errors_and_cleans_up(long_root, monkeypatch,
 
     ds = action_dataset(long_root, episodes=[99])
 
-    def broken(index, *, video):
-        assert video is False
+    def broken(index, episode_data):
         raise error_type("broken payload")
 
-    monkeypatch.setattr(ds, "read_sample", broken)
+    monkeypatch.setattr(ds, "validate_candidate", broken)
     monkeypatch.setattr(validation, "get_context", mp.get_context)
     children = {child.pid for child in mp.active_children()}
     expected = ValueError if error_type is EmptyTemporalSampleError else error_type
@@ -2009,12 +2010,11 @@ def test_validation_rejects_all_invalid_anchors(long_root, monkeypatch):
     ds = action_dataset(long_root)
     calls = []
 
-    def invalid(index, *, video):
+    def invalid(index, episode_data):
         calls.append(index)
-        assert video is False
         raise EmptyTemporalSampleError("No complete block")
 
-    monkeypatch.setattr(ds, "read_sample", invalid)
+    monkeypatch.setattr(ds, "validate_candidate", invalid)
     with pytest.raises(ValueError, match="at least one legal window"):
         build_validation_indices(ds)
     assert calls == list(range(len(ds)))
@@ -2219,3 +2219,142 @@ def test_single_isolated_block_votes_and_falls_back(long_root, stage, block_labe
 def test_concat_subtask_caption_without_intervals_falls_back(long_root, ids):
     ds = action_dataset(long_root)
     assert ds._concat_subtask_caption(0, ids, 8) == ("full task", 0, [], "task")
+
+
+@pytest.mark.parametrize("stage", ["action", "video"])
+@pytest.mark.parametrize("mode", ["task", "subtask_single", "subtask_concat"])
+@pytest.mark.parametrize("offset", [-2, 0, 3])
+def test_validation_screening_matches_reads_without_sample_construction(long_root, monkeypatch, stage, mode, offset):
+    import veomni.data.causal_cosmos3.datasets.frame_dataset as frame
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+
+    path = long_root / "data/chunk-000/file-000.parquet"
+    table = pq.read_table(path)
+    labels = np.array(table["subtask_index"])
+    labels[:10] = -1
+    labels[45:55] = -1
+    labels[125:141] = -1
+    rewrite_labels(long_root, labels)
+    table = pq.read_table(path)
+    tasks = [0] * len(table)
+    tasks[65:95] = [1] * 30
+    table = table.set_column(table.schema.get_field_index("task_index"), "task_index", pa.array(tasks))
+    pq.write_table(table, path, row_group_size=13)
+    options = dict(subtask_mode=mode, candidates=FrameCandidateConfig(max_blocks=2, anchor_stride=7))
+    ds = (
+        action_dataset(
+            long_root,
+            columns=ActionColumns(target="state_unified", target_mask="mask_state", target_offset=offset),
+            **options,
+        )
+        if stage == "action"
+        else video_dataset(long_root, **options)
+    )
+    ds.task_texts[1] = "another task"
+    expected = []
+    for index in range(len(ds)):
+        try:
+            ds.read_sample(index, video=False)
+        except EmptyTemporalSampleError:
+            continue
+        expected.append((ds, index))
+
+    def forbidden(*args, **kwargs):
+        pytest.fail("Screening must not assemble samples, captions, tensors or video")
+
+    calls = []
+    original = reader.read_rows
+
+    def counted(path, start, stop, columns):
+        calls.append((start, stop, set(columns)))
+        return original(path, start, stop, columns)
+
+    monkeypatch.setattr(reader, "read_rows", counted)
+    monkeypatch.setattr(frame, "read_rows", counted)
+    monkeypatch.setattr(ds, "read_sample", forbidden)
+    monkeypatch.setattr(ds, "_caption", forbidden)
+    monkeypatch.setattr(ds, "_concat_subtask_caption", forbidden)
+    monkeypatch.setattr(reader, "decode_window_video", forbidden)
+    monkeypatch.setattr(torch, "from_numpy", forbidden)
+    assert build_validation_indices(ds) == expected
+    assert [(start, stop) for start, stop, _ in calls] == [(0, 141), (142, 193)]
+    columns = {"timestamp", "task_index"}
+    if mode != "task":
+        columns.add("subtask_index")
+    if stage == "action":
+        columns.update(("state_unified", "mask_state"))
+    assert all(projected == columns for _, _, projected in calls)
+    assert ds.state_dict() == {"rng": None}
+
+
+@pytest.mark.parametrize(
+    "column,bad,match",
+    [
+        ("timestamp", 0.0, "Non-contiguous"),
+        ("mask_state", [2.0] + [0.0] * 54, "constant binary"),
+        ("mask_action", [0.0] * 55, "constant binary"),
+        ("subtask_index", 999, "Unknown subtask"),
+        ("state_unified", None, "Null values"),
+        ("action_unified", [1.0], "Ragged"),
+    ],
+)
+@pytest.mark.parametrize("bad_row", [5, 100])
+def test_validation_screening_preserves_error_scope(long_root, column, bad, match, bad_row):
+    path = long_root / "data/chunk-000/file-000.parquet"
+    table = pq.read_table(path)
+    values = table[column].to_pylist()
+    values[bad_row] = bad
+    table = table.set_column(table.schema.get_field_index(column), column, pa.array(values, type=table[column].type))
+    pq.write_table(table, path, row_group_size=193)
+    ds = action_dataset(long_root, episodes=[7], candidates=FrameCandidateConfig(max_blocks=1))
+    if column in ("state_unified", "action_unified"):
+        # Structural null/ragged errors are checked once when loading the episode.
+        with pytest.raises(ValueError, match=match):
+            ds.read_validation_episode(0)
+        return
+    data = ds.read_validation_episode(0)
+    if bad_row == 100:
+        # The episode includes the bad row, but the candidate's probe ends at 33.
+        ds.read_sample(0, video=False)
+        ds.validate_candidate(0, data)
+    index = 0 if bad_row == 5 else 100
+    with pytest.raises(ValueError, match=match):
+        ds.read_sample(index, video=False)
+    with pytest.raises(ValueError, match=match):
+        ds.validate_candidate(index, data)
+
+
+def test_validation_screening_checks_probe_timestamps_but_selected_masks(long_root):
+    path = long_root / "data/chunk-000/file-000.parquet"
+    table = pq.read_table(path)
+    masks = table["mask_state"].to_pylist()
+    # Anchor 20 selects [20,52], but its probe includes the earlier row 5.
+    masks[5] = [2.0] * 55
+    table = table.set_column(table.schema.get_field_index("mask_state"), "mask_state", pa.array(masks))
+    pq.write_table(table, path)
+    ds = action_dataset(long_root, episodes=[7], candidates=FrameCandidateConfig(max_blocks=1))
+    ds.read_sample(20, video=False)
+    ds.validate_candidate(20, ds.read_validation_episode(20))
+    times = table["timestamp"].to_pylist()
+    times[5] = times[4]
+    table = table.set_column(table.schema.get_field_index("timestamp"), "timestamp", pa.array(times))
+    pq.write_table(table, path)
+    for check in (
+        lambda: ds.read_sample(20, video=False),
+        lambda: ds.validate_candidate(20, ds.read_validation_episode(20)),
+    ):
+        with pytest.raises(ValueError, match="Non-contiguous"):
+            check()
+
+
+@pytest.mark.parametrize("column", ["mask_state", "mask_action"])
+def test_validation_rejects_scalar_feature_masks(long_root, column):
+    path = long_root / "data/chunk-000/file-000.parquet"
+    table = pq.read_table(path)
+    table = table.set_column(table.schema.get_field_index(column), column, pa.array([1] * len(table)))
+    pq.write_table(table, path)
+    ds = action_dataset(long_root, episodes=[7])
+    data = ds.read_validation_episode(0)
+    for check in (lambda: ds.read_sample(0, video=False), lambda: ds.validate_candidate(0, data)):
+        with pytest.raises(ValueError, match=r"expected a \[frames, features\] mask"):
+            check()

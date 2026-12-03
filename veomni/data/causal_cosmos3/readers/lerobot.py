@@ -418,6 +418,88 @@ def plan_frame_window(root, episode, anchor, *, info, ep, columns=None, cameras=
     )
 
 
+def _read_frame_probe(window, label_columns, episode_data=None):
+    """The same bounded label/payload projection for training and screening."""
+    w, c = window, window.columns
+    if w.block_span is None:
+        raise ValueError("Frame candidate screening requires a complete-block plan")
+    offset = c.target_offset if c is not None else 0
+    start = max(0, w.anchor - w.max_blocks * w.block_span + min(0, offset))
+    stop = min(w.length, w.anchor + w.max_blocks * w.block_span + 1 + max(0, offset))
+    columns = ["timestamp", *label_columns]
+    if c is not None:
+        columns += [c.state, c.target, c.state_mask, c.target_mask]
+    values = (
+        read_rows(w.data_path, w.row_start + start, w.row_start + stop, columns)
+        if episode_data is None
+        else {name: episode_data[name][start:stop] for name in dict.fromkeys(columns)}
+    )
+    return values, start
+
+
+def _resolve_block_window(window, values, start, label_columns, subtask_column):
+    """Resolve the shared task/subtask boundaries and terminal rollback rules."""
+    w, c = window, window.columns
+    frames = range(start, start + len(values[label_columns[0]]))
+    temporal = sample_multi_anchor_indices(
+        w.anchor,
+        w.length,
+        block_span=w.block_span,
+        video_stride=w.video_stride,
+        max_blocks=w.max_blocks,
+        task_labels=dict(zip(frames, values[label_columns[0]], strict=True)),
+        subtask_labels=dict(zip(frames, values[subtask_column], strict=True)) if subtask_column is not None else None,
+        target_offset=c.target_offset if c is not None else None,
+    )
+    return replace(
+        w, past=w.anchor - int(temporal.block_starts[0]), future=int(temporal.video_indices[-1]) - w.anchor
+    ), temporal
+
+
+def _validate_timestamps(values, fps, tolerance_s):
+    times = values.astype(np.float64)
+    differences = np.diff(times)
+    tolerance_s = 1 / fps if tolerance_s is None else tolerance_s
+    if (
+        not np.isfinite(times).all()
+        or not (differences > 0).all()
+        or not np.allclose(differences, 1 / fps, atol=tolerance_s, rtol=0)
+    ):
+        raise ValueError("Non-contiguous source timestamps")
+    return times
+
+
+def _validate_feature_mask(selected, column):
+    if selected.ndim != 2:
+        raise ValueError(f"{column}: expected a [frames, features] mask")
+    if not np.isin(selected, (0, 1)).all() or not (selected == selected[0]).all():
+        raise ValueError(f"{column}: expected a constant binary feature mask within the window")
+
+
+def validate_frame_window(window, episode_data, *, label_columns, subtask_column=None, tolerance_s=None):
+    """Validate a complete-block candidate without tensors, video or sample assembly.
+
+    Return the resolved window and probe views for the dataset's label-ID checks.
+    _numpy/read_rows also checks required feature columns for null/ragged values.
+    """
+    values, start = _read_frame_probe(window, label_columns, episode_data)
+    w, _ = _resolve_block_window(window, values, start, label_columns, subtask_column)
+    _validate_timestamps(values["timestamp"], w.fps, tolerance_s)
+    lo, hi = w.anchor - w.past - start, w.anchor + w.future + 1 - start
+    c = w.columns
+    if c is not None:
+        for feature, mask, begin, end in (
+            (c.state, c.state_mask, lo, hi),
+            (c.target, c.target_mask, lo + c.target_offset, hi - 1 + c.target_offset),
+        ):
+            # Numeric features need no per-candidate copy/conversion. Retain the
+            # training float32 conversion error for nonnumeric source columns.
+            if values[feature].dtype.kind not in "biufc":
+                values[feature][begin:end].astype(np.float32)
+            _validate_feature_mask(values[mask][begin:end], mask)
+    return w, values, start
+
+
 def read_frame_window(
     window: FrameWindow,
     *,
@@ -449,34 +531,8 @@ def read_frame_window(
     values = None
     temporal = None
     if w.block_span is not None:
-        # 一次读取双向搜索所需的有界范围；复用其中的 task 标签选块，不缓存整个 episode。
-        max_blocks = w.max_blocks
-        offset = c.target_offset if c is not None else 0
-        values_start = max(0, w.anchor - max_blocks * w.block_span + min(0, offset))
-        values_stop = min(w.length, w.anchor + max_blocks * w.block_span + 1 + max(0, offset))
-        columns = ["timestamp", *label_columns]
-        if c is not None:
-            columns += [c.state, c.target, c.state_mask, c.target_mask]
-        values = read_rows(w.data_path, w.row_start + values_start, w.row_start + values_stop, columns)
-        task_labels = dict(zip(range(values_start, values_stop), values[label_columns[0]], strict=True))
-        sampler = sample_multi_anchor_indices
-        subtask_labels = None
-        if subtask_column is not None:
-            subtask_labels = dict(zip(range(values_start, values_stop), values[subtask_column], strict=True))
-            sampler = sample_multi_anchor_indices_with_subtask
-        temporal = sampler(
-            w.anchor,
-            w.length,
-            block_span=w.block_span,
-            video_stride=w.video_stride,
-            max_blocks=max_blocks,
-            task_labels=task_labels,
-            subtask_labels=subtask_labels,
-            target_offset=c.target_offset if c is not None else None,
-        )
-        w = replace(
-            w, past=w.anchor - int(temporal.block_starts[0]), future=int(temporal.video_indices[-1]) - w.anchor
-        )
+        values, values_start = _read_frame_probe(w, label_columns)
+        w, temporal = _resolve_block_window(w, values, values_start, label_columns, subtask_column)
         block_size = None  # 只保留真实完整块，无需沿用 forward 路径的尾部补齐。
     last_state = w.length - 1
     if block_size is not None:
@@ -517,13 +573,7 @@ def read_frame_window(
         values = read_rows(w.data_path, w.row_start + read_start, w.row_start + read_stop, columns)
     else:
         read_start = values_start
-    times = values["timestamp"].astype(np.float64)
-    if (
-        not np.isfinite(times).all()
-        or not (np.diff(times) > 0).all()
-        or not np.allclose(np.diff(times), 1 / w.fps, atol=tolerance_s, rtol=0)
-    ):
-        raise ValueError("Non-contiguous source timestamps")
+    times = _validate_timestamps(values["timestamp"], w.fps, tolerance_s)
     if c is not None:
         # raw 按 episode 首尾补齐；block 读取按最后有效 action/观测补齐。
         # values 只读真实存在的行；*_read_indices 已指向对应端点，重复取数即可补齐。
@@ -540,8 +590,7 @@ def read_frame_window(
                 if len(read_indices)
                 else values[column][w.anchor - read_start : w.anchor - read_start + 1]
             )
-            if not np.isin(selected, (0, 1)).all() or not (selected == selected[0]).all():
-                raise ValueError(f"{column}: expected a constant binary feature mask within the window")
+            _validate_feature_mask(selected, column)
             masks[name] = torch.from_numpy(selected[0].copy()).bool()
     timestamps = times[state_read_indices - read_start].copy()
     if block_size is not None:

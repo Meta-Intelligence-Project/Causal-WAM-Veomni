@@ -21,7 +21,9 @@ from ..readers.lerobot import (
     read_frame_window,
     read_info,
     read_metadata,
+    read_rows,
     read_source_fps,
+    validate_frame_window,
 )
 from ..transforms.color_jitter import ColorJitterConfig, jitter_video
 from ..transforms.layout import VIEW_ROLES, camera_layout, format_prompt, resolve_camera_roles, view_description
@@ -230,19 +232,50 @@ class LeRobotFrameDataset(Dataset, ABC):
             video_stride=self.video_stride,
         )
 
-    def _caption(self, task_id, subtask_ids, video_offsets):
-        """选覆盖最多视频采样点的连续段；并列选最早段，-1 回退 task，末端观测不计票。"""
+    def _validate_label_ids(self, task_id, subtask_ids):
+        """Shared caption/screening checks; -1 is the only missing-subtask sentinel."""
         task_id = int(task_id)
-        # 如果只使用全局task，则直接取了返回
         if task_id not in self.task_texts:
             raise ValueError(f"Unknown task ID {task_id}")
+        if subtask_ids is not None:
+            subtask_ids = np.asarray(subtask_ids, dtype=np.int64)
+            for subtask_id in np.unique(subtask_ids):
+                if subtask_id != -1 and subtask_id not in self.subtask_texts:
+                    raise ValueError(f"Unknown subtask ID {subtask_id}")
+        return task_id, subtask_ids
+
+    def read_validation_episode(self, index):
+        """Read this candidate's episode once; the worker owns and releases the arrays."""
+        window = self.plan_read_window(index)
+        columns = ["timestamp", self.labels.task_column]
+        if self.subtask_column is not None:
+            columns.append(self.subtask_column)
+        if window.columns is not None:
+            c = window.columns
+            columns += [c.state, c.target, c.state_mask, c.target_mask]
+        return read_rows(window.data_path, window.row_start, window.row_start + window.length, columns)
+
+    def validate_candidate(self, index, episode_data):
+        """Check one anchor against its episode arrays without constructing a sample."""
+        label_columns = [self.labels.task_column] + ([self.subtask_column] if self.subtask_column else [])
+        window, values, start = validate_frame_window(
+            self.plan_read_window(index),
+            episode_data,
+            label_columns=label_columns,
+            subtask_column=self.subtask_column if self.subtask_mode == "subtask_single" else None,
+            tolerance_s=self.tolerance_s,
+        )
+        lo, hi = window.anchor - window.past - start, window.anchor + window.future + 1 - start
+        self._validate_label_ids(
+            values[self.labels.task_column][window.anchor - start],
+            values[self.subtask_column][lo:hi] if self.subtask_column is not None else None,
+        )
+
+    def _caption(self, task_id, subtask_ids, video_offsets):
+        """选覆盖最多视频采样点的连续段；并列选最早段，-1 回退 task，末端观测不计票。"""
+        task_id, subtask_ids = self._validate_label_ids(task_id, subtask_ids)
         if subtask_ids is None:
             return self.task_texts[task_id], task_id, None, "task"
-        # 如果使用subtask，则使用下面的逻辑
-        subtask_ids = np.asarray(subtask_ids, dtype=np.int64)
-        for subtask_id in np.unique(subtask_ids):
-            if subtask_id != -1 and subtask_id not in self.subtask_texts:
-                raise ValueError(f"Unknown subtask ID {subtask_id}")
         subtask_ids = subtask_ids[:-1]
         video_offsets = np.asarray(video_offsets)
         video_offsets = video_offsets[video_offsets < len(subtask_ids)]
@@ -261,16 +294,10 @@ class LeRobotFrameDataset(Dataset, ABC):
 
     def _concat_subtask_caption(self, task_id, subtask_ids, block_span):
         """跳过 -1；首尾段覆盖至少一个 block 才保留，中间段保留；无保留段时使用 task。"""
-        task_id = int(task_id)
-        if task_id not in self.task_texts:
-            raise ValueError(f"Unknown task ID {task_id}")
+        task_id, subtask_ids = self._validate_label_ids(task_id, subtask_ids)
         task_caption = self.task_texts[task_id]
         if subtask_ids is None:
             return task_caption, task_id, [], "task"
-        subtask_ids = np.asarray(subtask_ids, dtype=np.int64)
-        for subtask_id in np.unique(subtask_ids):
-            if subtask_id != -1 and subtask_id not in self.subtask_texts:
-                raise ValueError(f"Unknown subtask ID {subtask_id}")
         # 最后一帧是末端观测，不增加 subtask 的覆盖时长，也不单独形成一段。
         subtask_ids = subtask_ids[:-1]
         change_indices = np.flatnonzero(subtask_ids[1:] != subtask_ids[:-1]) + 1

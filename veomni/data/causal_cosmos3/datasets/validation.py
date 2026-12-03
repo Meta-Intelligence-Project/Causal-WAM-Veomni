@@ -34,10 +34,11 @@ def _init_validation_worker(subsets):
 def _screen_validation_episode(task):
     subset_id, start, stop = task
     ds = _VALIDATION_SUBSETS[subset_id]
+    data = ds.read_validation_episode(start)
     valid = []
     for index in range(start, stop):
         try:
-            ds.read_sample(index, video=False)
+            ds.validate_candidate(index, data)
         except EmptyTemporalSampleError:
             continue
         valid.append(index)
