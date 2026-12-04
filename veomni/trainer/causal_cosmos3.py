@@ -139,9 +139,7 @@ class CausalCosmos3Trainer(DiTTrainer):
         data_uses_image = self.dataset_config.get("sample", {}).get("use_und_image", False)
         model_uses_image = condition_options.get("use_und_image", False)
         if data_uses_image and not model_uses_image:
-            raise ValueError(
-                "data.sample.use_und_image=true requires model.condition_model_cfg.use_und_image=true"
-            )
+            raise ValueError("data.sample.use_und_image=true requires model.condition_model_cfg.use_und_image=true")
         if "stage" in condition_options and condition_options["stage"] != stage:
             raise ValueError("Condition stage must match the data stage")
         # Check the effective architecture, including JSON defaults and YAML

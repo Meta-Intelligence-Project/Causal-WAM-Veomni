@@ -131,6 +131,7 @@ design/qwen4_exp_ple_2d_parallelism.md
 design/verl_topk_distill_integration.md
 design/deepseek_v4_context_parallel.md
 design/deepseek_v4_indexer_loss.md
+design/causal_cosmos3_und_image_changes_zh.md
 ```
 
 ```{toctree}
