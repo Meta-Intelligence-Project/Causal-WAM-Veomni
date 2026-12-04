@@ -61,6 +61,48 @@ def wait_robot_target(piper, left, right, tolerance, stop_check, timeout=3.0):
     return feedback
 
 
+
+class MoveJGuard:
+    """Read fresh MOVE_J joint feedback and check arrival at existing keyframes."""
+
+    max_frame_age = 0.5
+
+    def __init__(self, piper):
+        self.arms = (piper.robot_l, piper.robot_r)
+
+    def read(self):
+        angles, stamps = [], []
+        for name, arm in zip(("left", "right"), self.arms):
+            # pyAgxArm's public aggregate only carries the timestamp of joint_56.
+            for first, pair in ((1, "12"), (3, "34"), (5, "56")):
+                frame = getattr(arm._parser, "joint_" + pair, None)
+                if frame is None:
+                    raise RuntimeError(f"MOVE_J: missing {name} joint_{pair} feedback")
+                stamps.append(frame.timestamp)
+                angles.extend((getattr(frame.msg, f"joint_{first}"), getattr(frame.msg, f"joint_{first + 1}")))
+        measured = np.asarray(angles, dtype=float)
+        timestamps = np.asarray(stamps, dtype=float)
+        age = time.time() - timestamps
+        if not np.isfinite(measured).all() or not np.all((age >= 0) & (age <= self.max_frame_age)):
+            raise RuntimeError(f"MOVE_J: invalid or stale joint feedback; CAN frame ages (s): {age.tolist()}")
+        return measured, timestamps
+
+    def wait(self, target, tolerance, sent_at, stop_check, timeout=3.0):
+        deadline = time.monotonic() + timeout
+        while True:
+            if stop_check():
+                raise KeyboardInterrupt("Stop requested")
+            measured, stamps = self.read()
+            error = np.max(np.abs(target - measured))
+            reached = bool(np.all(stamps > sent_at) and error <= tolerance)
+            if reached or time.monotonic() >= deadline:
+                return dict(reached=reached, target_deg=np.degrees(target).tolist(),
+                            measured_deg=np.degrees(measured).tolist(), max_error_deg=float(np.degrees(error)),
+                            can_timestamps=stamps.tolist(), sent_at=sent_at)
+            time.sleep(0.01)
+
+
+
 class RunReport:
     def __init__(self, cfg):
         self.path = Path(cfg.report_dir) / "report.json" if cfg.report_dir else None
@@ -80,7 +122,9 @@ class RunReport:
         print(
             "CLIENT_STATUS "
             + json.dumps(
-                {key: self.data[key] for key in ("status", "robot_commands_sent", "completed_chunks", "round")}
+                {key: self.data[key] for key in ("status", "robot_commands_sent", "completed_chunks", "round",
+                                                      "real_dataset_dir", "real_recording_error",
+                                                      "prediction_video_path", "prediction_video_error") if key in self.data}
             ),
             flush=True,
         )
@@ -299,13 +343,23 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
         frames = camera.get_frames()
         return protocol.observe(piper, frames, feedback_only=feedback_only), frames
 
+    guard = MoveJGuard(piper) if cfg.control_mode == "movej" else None
+    sent_at = None
+
     def wait_target(left, right):
         check_stop()
         wait = wait_eef_target if cfg.control_mode == "eef" else wait_robot_target
-        feedback = wait(piper, left, right, np.radians(cfg.wait_tol_deg), stop_check)
+        tolerance = np.radians(cfg.wait_tol_deg)
+        if guard is None:
+            feedback = wait(piper, left, right, tolerance, stop_check)
+        else:
+            feedback = guard.wait(np.asarray(left + right), tolerance, sent_at, stop_check)
         report.data["last_motion_feedback"] = feedback
         with (logger.save_dir / "motion_feedback.jsonl").open("a") as stream:
             stream.write(json.dumps(dict(command_step=total, **feedback)) + "\n")
+        if guard is not None and not feedback["reached"]:
+            raise RuntimeError(f"MOVE_J: target not reached at command {total}, "
+                               f"joint error {feedback['max_error_deg']:.2f} deg")
         check_stop()
 
     check_stop()
@@ -360,8 +414,11 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
             gl = 0 if gl <= cfg.gripper_close_threshold else gl
             gr = 0 if gr <= cfg.gripper_close_threshold else gr
             # A partially sent command can move one arm even if sending raises.
+            if guard is not None:
+                guard.read()
             report.data["motion_started"] = True
             send_action(piper, left, right, gl, gr, cfg.control_mode, first)
+            sent_at = time.time()
             total += 1
             report.data["robot_commands_sent"] = total
             if step_idx in wait_at:
@@ -373,10 +430,13 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
                 check_stop()
                 protocol.submit_feedback(observations)
                 if step_idx in wait_at:
-                    logger.log_key_frame(completed, total, *frames, action)
-                    frame_dir = logger.save_dir / "key_frames"
-                    frame_dir.mkdir(exist_ok=True)
-                    cv2.imwrite(str(frame_dir / ("step_%04d.jpg" % total)), np.hstack(frames))
+                    if getattr(cfg, "save_key_frame_media", True):
+                        logger.log_key_frame(completed, total, *frames, action)
+                        frame_dir = logger.save_dir / "key_frames"
+                        frame_dir.mkdir(exist_ok=True)
+                        cv2.imwrite(str(frame_dir / ("step_%04d.jpg" % total)), np.hstack(frames))
+                    else:
+                        logger.log_key_action(action)
             if step_idx not in wait_at:
                 time.sleep(max(0, cfg.action_dt - (time.monotonic() - step_start)))
         wait_target(left, right)
