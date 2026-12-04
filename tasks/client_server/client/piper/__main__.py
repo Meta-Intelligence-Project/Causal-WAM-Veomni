@@ -68,17 +68,31 @@ def load_lingbot(directory):
     return module
 
 
-def stop_requested(path):
-    try:
-        return bool(json.loads(Path(path).read_text()).get("emergency_stop", False))
-    except (FileNotFoundError, json.JSONDecodeError):
-        return False
+def stop_requested(path, report=None):
+    """At a control checkpoint, keep the current execution open until resume or stop."""
+    previous = None
+    while True:
+        try:
+            control = json.loads(Path(path).read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            control = {"paused": previous is not None}
+        if control.get("emergency_stop"):
+            return True
+        if report is None or not control.get("paused"):
+            if previous is not None:
+                report.update(status=previous)
+            return False
+        if previous is None:
+            previous = report.data["status"]
+            report.update(status="paused")
+        time.sleep(0.05)
 
 
 def configuration(args, hardware):
     raw = json.loads(Path(args.config_file).read_text()) if args.config_file else {}
     values = dict(raw.get("client", raw))
     aliases = {"left_can": "can_left", "right_can": "can_right", "fps": "model_fps"}
+    aliases['dagger_fps'] = 'real_video_fps'  # Archived DAgger runs.
     values = {aliases.get(k, k): v for k, v in values.items()}
     mode = args.control_mode or values.get("control_mode", "movej")
     hardware_mode = "movej" if mode == "eef" else mode
@@ -93,6 +107,11 @@ def configuration(args, hardware):
         right_gripper_scale=0.9,
         gripper_close_threshold=0.02,
         save_prediction_video=False,
+        prediction_video_dir='',
+        save_key_frame_media=True,
+        save_real_video=False,
+        real_rollout_task_dir='',
+        real_video_fps=None,
         eef_position_scale=1.0,
         server_port=8000,
         cpv_acc=0.5,
@@ -105,8 +124,16 @@ def configuration(args, hardware):
     if set(values) - allowed:
         raise ValueError("Unknown client configuration: " + str(sorted(set(values) - allowed)))
     cfg.__dict__.update(values)
+    if cfg.real_video_fps is None and cfg.real_rollout_task_dir:
+        cfg.real_video_fps = cfg.cam_fps
+    if cfg.real_video_fps is not None and (type(cfg.real_video_fps) is not int or not 1 <= cfg.real_video_fps <= 60):
+        raise ValueError('real_video_fps must be an integer from 1 to 60')
     if type(cfg.save_prediction_video) is not bool:
         raise ValueError("save_prediction_video must be boolean")
+    if type(cfg.save_real_video) is not bool:
+        raise ValueError('save_real_video must be boolean')
+    if type(cfg.save_key_frame_media) is not bool or not isinstance(cfg.prediction_video_dir, str):
+        raise ValueError('Invalid media storage configuration')
     cfg.control_mode = mode
     cfg.prompt = args.prompt if args.prompt is not None else raw.get("prompt", "")
     if not isinstance(cfg.prompt, str) or not cfg.prompt.strip():
@@ -163,10 +190,12 @@ def run(cfg, hardware, stop_file, loop=None):
     logger_started = False
     cpv_robots = []
     lock = open("/tmp/piper-real-robot.lock", "a+")
+    recording = None
+    real_video_fps = getattr(cfg, 'real_video_fps', None)
     interrupted_flag = False
 
     def check_stop():
-        return interrupted_flag or stop_requested(stop_file)
+        return interrupted_flag or stop_requested(stop_file, report)
 
     def check_startup_stop():
         if check_stop():
@@ -175,7 +204,8 @@ def run(cfg, hardware, stop_file, loop=None):
     def interrupted(signum, frame):
         nonlocal interrupted_flag
         interrupted_flag = True
-        raise KeyboardInterrupt("Stop requested")
+        if not (recording and recording.writing_frame):
+            raise KeyboardInterrupt("Stop requested")
 
     try:
         fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -183,6 +213,19 @@ def run(cfg, hardware, stop_file, loop=None):
             handlers[sig] = signal.signal(sig, interrupted)
         check_startup_stop()
         directory = cfg.report_dir or str(Path(cfg.save_dir) / time.strftime("%Y%m%d_%H%M%S"))
+        if getattr(cfg, "save_real_video", False):
+            sys.path.insert(0, "/home/agilex/cobot_magic/collect_data")
+            from cosmos_recording import RealEpisode
+
+            task_dir = cfg.real_rollout_task_dir
+            options = dict(source_run=Path(directory).name if task_dir else None, family="veomni")
+            episode_type = RealEpisode
+            if real_video_fps is not None:
+                from cosmos_recording import TimedPolicyEpisode
+                episode_type = TimedPolicyEpisode
+                options['is_paused'] = lambda: report.data['status'] in ('paused', 'stopped', 'complete', 'failed')
+            recording = episode_type(task_dir or Path(directory) / "lerobot_v21", cfg.prompt,
+                                     real_video_fps or max(1, round(1 / cfg.action_dt)), cfg.control_mode, **options)
         logger = hardware.InferenceLogger(directory, cfg.prompt)
         client = PiperPolicyClient(
             f"ws://{cfg.server_host}:{cfg.server_port}",
@@ -264,6 +307,11 @@ def run(cfg, hardware, stop_file, loop=None):
                 info = json.loads(info_path.read_text())
                 info.update(action_space="eef_14_xyzrpy_metres_radians", quaternion_order="xyzw")
                 info_path.write_text(json.dumps(info, indent=2) + "\n")
+        send = send_eef_action if cfg.control_mode == "eef" else hardware.send_action
+        if recording is not None:
+            # The control loop checks pause before sampling. Only a stop may
+            # interrupt the interval between the measured frame and its command.
+            send = recording.wrap_sender(send, camera, lambda: interrupted_flag or stop_requested(stop_file))
         (loop or run_loop)(
             piper,
             camera,
@@ -271,7 +319,7 @@ def run(cfg, hardware, stop_file, loop=None):
             cfg,
             logger,
             smoother,
-            send_eef_action if cfg.control_mode == "eef" else hardware.send_action,
+            send,
             check_stop,
             report,
         )
@@ -284,6 +332,8 @@ def run(cfg, hardware, stop_file, loop=None):
     finally:
         for sig in handlers:
             signal.signal(sig, signal.SIG_IGN)
+        if real_video_fps is not None and recording is not None:
+            recording.stop_sampling()
         # Restore only arms whose CPV setup began; cleanup remains allowed after a stop.
         for robot in cpv_robots:
             try:
@@ -317,7 +367,9 @@ def run(cfg, hardware, stop_file, loop=None):
             previous_status = report.data["status"]
             report.update(status="saving_video")
             try:
-                destination = prediction_video_path(directory, started_at)
+                video_dir = Path(getattr(cfg, 'prediction_video_dir', '') or directory)
+                video_dir.mkdir(parents=True, exist_ok=True)
+                destination = prediction_video_path(video_dir, started_at)
                 temporary = destination.with_name("." + destination.name)
                 metrics = protocol.save_prediction_video(temporary)
                 temporary.replace(destination)
@@ -333,6 +385,18 @@ def run(cfg, hardware, stop_file, loop=None):
             try:
                 client.close()
             except Exception:
+                traceback.print_exc()
+        if recording is not None:
+            try:
+                destination = recording.finish()
+                if getattr(recording, "settle_warning", None):
+                    report.update(real_recording_warning=recording.settle_warning)
+                if destination:
+                    report.update(real_dataset_dir=destination)
+                    print('实拍 LeRobot v2.1 已保存：' + destination, flush=True)
+            except Exception as exc:
+                code = 1
+                report.update(status='failed', real_recording_error=str(exc))
                 traceback.print_exc()
         lock.close()
         for sig, handler in handlers.items():

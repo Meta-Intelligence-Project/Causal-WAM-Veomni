@@ -384,6 +384,11 @@ Piper 根据服务端 `observation_mode` 自动选择反馈方式，无需新增
 预测视频仅在正常结束时导出，导出等待也响应停止文件和信号；若执行因停止或异常退出，不再发起导出请求。
 `report.json` 中 `observation_upload_mode=async_groups` 表示已启用此路径。
 
+`movej` 在关键帧及动作块末尾检查双臂关节到位情况，按 `wait_tol_deg`
+指定的容差最多等待 3 秒。超时未到位时输出 warning，记录实际误差到
+`motion_feedback.jsonl` 和 `report.json` 的 `last_motion_feedback`，随后继续执行。
+关节反馈缺失、无效或超过 0.5 秒未更新时仍会终止后续动作。
+
 Ctrl+C 或网页停止会结束客户端，不再发送后续动作；已下发的目标可能继续到位，
 不会触发电子急停。首次运行用一个块验证实际输出，当前配置支持控制双臂。
 
