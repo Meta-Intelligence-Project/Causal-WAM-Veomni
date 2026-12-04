@@ -61,7 +61,7 @@ class TimeEmbedder(nn.Module):
         phases = times.float()[:, None] * freqs[None, :]
         embedding = torch.cat((phases.cos(), phases.sin()), dim=-1)
         # Match the source's FP32 autocast scope, casting only the MLP output.
-        if embedding.device.type in ("cuda", "npu"):
+        if embedding.device.type != "cpu":
             with torch.autocast(device_type=embedding.device.type, dtype=torch.float32):
                 output = self.linear_2(F.silu(self.linear_1(embedding)))
             return output.to(self.linear_1.weight.dtype)
