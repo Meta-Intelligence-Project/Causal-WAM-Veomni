@@ -22,11 +22,21 @@ def configure_gradient_accumulation(args, grad_accum_iter):
         train._derive_batch_config(accelerator)
 
 
+def _parse_yaml_mapping(value: str) -> dict:
+    parsed = yaml.safe_load(value)
+    if not isinstance(parsed, dict):
+        raise argparse.ArgumentTypeError("Expected a YAML/JSON mapping")
+    return parsed
+
+
 def parse_causal_cosmos3_args(argv=None):
     """Assemble dataset settings from YAML and parse standard DiT CLI overrides."""
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("config_file", nargs="?", help="Path to YAML config file")
     _add_arguments_recursive(parser, VeOmniDiTArguments)
+    for action in parser._actions:
+        if action.type is dict or getattr(action.type, "__origin__", None) is dict:
+            action.type = _parse_yaml_mapping
     parsed = vars(parser.parse_args(argv))
     config_file = parsed.pop("config_file")
     config = {}

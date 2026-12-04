@@ -42,6 +42,39 @@ class Cosmos3Output(ModelOutput):
     last_hidden_state: torch.Tensor | None = None
 
 
+_ACTION_COPY_EXACT = {
+    "norm_moe_action.weight": "norm_moe_gen.weight",
+    "action_time_embedder.linear_1.weight": "time_embedder.linear_1.weight",
+    "action_time_embedder.linear_1.bias": "time_embedder.linear_1.bias",
+    "action_time_embedder.linear_2.weight": "time_embedder.linear_2.weight",
+    "action_time_embedder.linear_2.bias": "time_embedder.linear_2.bias",
+}
+
+_ACTION_COPY_LAYER_PREFIXES = (
+    ("input_layernorm_moe_action.", "input_layernorm_moe_gen."),
+    ("post_attention_layernorm_moe_action.", "post_attention_layernorm_moe_gen."),
+    ("mlp_moe_action.", "mlp_moe_gen."),
+    ("self_attn.action_q_proj.", "self_attn.add_q_proj."),
+    ("self_attn.action_k_proj.", "self_attn.add_k_proj."),
+    ("self_attn.action_v_proj.", "self_attn.add_v_proj."),
+    ("self_attn.to_action_out.", "self_attn.to_add_out."),
+    ("self_attn.norm_action_q.", "self_attn.norm_added_q."),
+    ("self_attn.norm_action_k.", "self_attn.norm_added_k."),
+)
+
+
+def _action_from_video_gen_source(name: str) -> str | None:
+    if name in _ACTION_COPY_EXACT:
+        return _ACTION_COPY_EXACT[name]
+    if name.startswith("layers."):
+        _, rest = name.split(".", 1)
+        layer_idx, _, suffix = rest.partition(".")
+        for dst_prefix, src_prefix in _ACTION_COPY_LAYER_PREFIXES:
+            if suffix.startswith(dst_prefix):
+                return f"layers.{layer_idx}.{src_prefix}{suffix[len(dst_prefix) :]}"
+    return None
+
+
 class _WeightAudit:
     """按本次配置筛选并校验参数；缺失参数默认补初始化，也可显式限制范围。"""
 
@@ -49,6 +82,13 @@ class _WeightAudit:
         self.model = model
         self.expected = {name: tuple(value.shape) for name, value in model.named_parameters()}
         self.loaded, self.skipped = set(), set()
+        self._source_to_action_targets: dict[str, list[str]] = {}
+        self._copy_cache: dict[str, torch.Tensor] = {}
+        if model.config.has_action_expert and model.config.action_expert_init == "copy_video_gen":
+            for target in self.expected:
+                source = _action_from_video_gen_source(target)
+                if source is not None and source in self.expected:
+                    self._source_to_action_targets.setdefault(source, []).append(target)
         policy = model.config.weight_loading
         fields = {"skip_patterns", "initialize_missing_patterns"}
         if not isinstance(policy, dict) or set(policy) - fields:
@@ -93,27 +133,43 @@ class _WeightAudit:
         if name in self.loaded:
             raise ValueError(f"Duplicate Cosmos3 weight: {name}")
         self.loaded.add(name)
+        if name in self._source_to_action_targets:
+            cached = tensor.detach().cpu().clone()
+            for target in self._source_to_action_targets[name]:
+                self._copy_cache[target] = cached
         return ConvertedCheckpointTensor(name, tensor)
 
     def finalize(self):
         missing = set(self.expected) - self.loaded
+        copied_candidates = {name for name in missing if name in self._copy_cache}
+        unloaded_missing = missing - copied_candidates
         if self.initialize_missing_patterns is not None:
             allowed = {
                 name
-                for name in missing
+                for name in unloaded_missing
                 if any(fnmatchcase(name, pattern) for pattern in self.initialize_missing_patterns)
             }
-            if missing - allowed:
-                raise ValueError(f"Missing Cosmos3 weights: {sorted(missing - allowed)}")
+            if unloaded_missing - allowed:
+                raise ValueError(f"Missing Cosmos3 weights: {sorted(unloaded_missing - allowed)}")
         self.model.weight_loading_report = {
             "mode": "partial" if self.skip_patterns or self.initialize_missing_patterns or missing else "complete",
             "loaded_count": len(self.loaded),
-            "initialized": sorted(missing),
+            "copied_from_video_gen": sorted(copied_candidates),
+            "initialized": sorted(unloaded_missing),
             "skipped": sorted(self.skipped),
         }
         initialized = []
+        ha = (
+            self.model.config.action_hidden_size
+            if self.model.config.has_action_expert
+            else self.model.config.hidden_size
+        )
         for name in sorted(missing):
             parameter = self.model.get_parameter(name)
+            if name in self._copy_cache:
+                tensor = self._copy_cache.pop(name).to(dtype=parameter.dtype)
+                initialized.append(ConvertedCheckpointTensor(name, tensor))
+                continue
             tensor = torch.empty(self.expected[name], dtype=parameter.dtype, device="cpu")
             module_name, _, local_name = name.rpartition(".")
             module = self.model.get_submodule(module_name)
@@ -132,6 +188,8 @@ class _WeightAudit:
                 "proj_out.weight",
                 "time_embedder.linear_1.weight",
                 "time_embedder.linear_2.weight",
+                "action_time_embedder.linear_1.weight",
+                "action_time_embedder.linear_2.weight",
                 "action_proj_in.weight",
                 "action_proj_out.weight",
                 "state_proj_in.weight",
@@ -140,25 +198,31 @@ class _WeightAudit:
                 std = module.in_features**-0.5
                 nn.init.trunc_normal_(tensor, std=std, a=-3 * std, b=3 * std)
             elif name == "action_modality_embed":
-                std = self.model.config.hidden_size**-0.5
+                std = ha**-0.5
                 nn.init.trunc_normal_(tensor, std=std, a=-3 * std, b=3 * std)
             elif name == "state_modality_embed":
-                nn.init.normal_(tensor, std=self.model.config.hidden_size**-0.5)
+                nn.init.normal_(tensor, std=ha**-0.5)
             elif isinstance(module, RMSNorm):
                 nn.init.ones_(tensor)
             else:
                 # 原 reasoner 的其余 Linear/Embedding 沿用 HF 的初始化规则。
                 nn.init.normal_(tensor, std=self.model.config.initializer_range or 0.02)
             initialized.append(ConvertedCheckpointTensor(name, tensor))
-        if initialized:
-            missing_modules = sorted({name.rpartition(".")[0] or "<root>" for name in missing})
+        self._copy_cache.clear()
+        if copied_candidates:
+            logger.info_rank0(
+                "Initialized %d independent Action GEN parameter(s) by copying Video GEN checkpoint weights.",
+                len(copied_candidates),
+            )
+        if unloaded_missing:
+            missing_modules = sorted({name.rpartition(".")[0] or "<root>" for name in unloaded_missing})
             logger.warning_rank0(
                 "Initialized %d missing Cosmos3 parameter(s) using model initialization rules. "
                 "These parameters were not loaded from the checkpoint.\n"
                 "Affected modules: %s\nMissing parameters (name, shape):\n%s",
-                len(initialized),
+                len(unloaded_missing),
                 ", ".join(missing_modules),
-                "\n".join(f"  - {name}: {self.expected[name]}" for name in sorted(missing)),
+                "\n".join(f"  - {name}: {self.expected[name]}" for name in sorted(unloaded_missing)),
             )
         return initialized
 
@@ -176,25 +240,32 @@ class Cosmos3Model(PreTrainedModel):
     def __init__(self, config):
         super().__init__(config)
         h = config.hidden_size
+        ha = config.action_hidden_size if config.has_action_expert else h
         self.embed_tokens = nn.Embedding(config.vocab_size, h)
-        self.layers = nn.ModuleList(Cosmos3DecoderLayer(config) for _ in range(config.num_hidden_layers))
+        self.layers = nn.ModuleList(
+            Cosmos3DecoderLayer(config, has_action_expert=config.has_action_expert_at_layer(i))
+            for i in range(config.num_hidden_layers)
+        )
         self.norm, self.norm_moe_gen = RMSNorm(h, config), RMSNorm(h, config)
+        if config.has_action_expert:
+            self.norm_moe_action = RMSNorm(ha, config)
+            self.action_time_embedder = TimeEmbedder(ha)
         self.lm_head = nn.Linear(h, config.vocab_size, bias=False)
         self.proj_in, self.proj_out = nn.Linear(config.patch_dim, h), nn.Linear(h, config.patch_dim)
         self.time_embedder = TimeEmbedder(h)
         if config.action_interface != "none":
-            self.action_modality_embed = nn.Parameter(torch.empty(h))
+            self.action_modality_embed = nn.Parameter(torch.empty(ha))
             if config.action_interface == "domain":
-                self.action_proj_in = DomainLinear(config.action_dim, h, config.num_embodiment_domains)
-                self.action_proj_out = DomainLinear(h, config.action_dim, config.num_embodiment_domains)
+                self.action_proj_in = DomainLinear(config.action_dim, ha, config.num_embodiment_domains)
+                self.action_proj_out = DomainLinear(ha, config.action_dim, config.num_embodiment_domains)
             else:
                 self.action_proj_in, self.action_proj_out = (
-                    nn.Linear(config.action_dim, h),
-                    nn.Linear(h, config.action_dim),
+                    nn.Linear(config.action_dim, ha),
+                    nn.Linear(ha, config.action_dim),
                 )
         if config.state_dim:
-            self.state_proj_in = nn.Linear(config.state_dim, h)
-            self.state_modality_embed = nn.Parameter(torch.empty(h))
+            self.state_proj_in = nn.Linear(config.state_dim, ha)
+            self.state_modality_embed = nn.Parameter(torch.empty(ha))
         self.gradient_checkpointing = False
         self.weight_loading_report = None
         self.post_init()
@@ -214,6 +285,13 @@ class Cosmos3Model(PreTrainedModel):
             "time_embedder",
             "proj_in",
             "proj_out",
+            "moe_action",
+            "action_q_proj",
+            "action_k_proj",
+            "action_v_proj",
+            "to_action_out",
+            "norm_action_",
+            "action_time_embedder",
             "action_proj_in",
             "action_proj_out",
             "state_proj_in",
@@ -234,7 +312,9 @@ class Cosmos3Model(PreTrainedModel):
             nn.init.normal_(module.fc.weight, std=module.input_size**-0.5)
             nn.init.zeros_(module.bias.weight)
         elif isinstance(module, Cosmos3Model):
-            std = self.config.hidden_size**-0.5
+            std = (
+                self.config.action_hidden_size if self.config.has_action_expert else self.config.hidden_size
+            ) ** -0.5
             if hasattr(module, "action_modality_embed"):
                 nn.init.trunc_normal_(module.action_modality_embed, std=std, a=-3 * std, b=3 * std)
             if hasattr(module, "state_modality_embed"):
@@ -275,7 +355,15 @@ class Cosmos3Model(PreTrainedModel):
         n = len(layout.sample_ids)
         if position_ids.shape != (3, n):
             raise ValueError("position_ids must be [3, packed_length]")
-        plan = prepare_attention(layout, video_tokens.device, attention_backend)
+        plan = prepare_attention(
+            layout,
+            video_tokens.device,
+            attention_backend,
+            separate_action_expert=self.config.has_action_expert,
+            need_video_only_plan=(
+                self.config.has_action_expert and len(self.config.action_layer_indices) < self.config.num_hidden_layers
+            ),
+        )
         ti, vi, ai, si = plan.modality_indexes
         if (
             input_ids.shape != (len(ti),)
@@ -311,55 +399,109 @@ class Cosmos3Model(PreTrainedModel):
             raise ValueError("Domain action projections require one domain ID per action token")
         roles = torch.tensor(layout.roles, device=video_tokens.device)
 
-        def time_embedding(times, indexes):
+        def time_embedding(times, indexes, embedder):
             # Match the source: only targets receive time conditioning, even at t=0.
             is_target = roles[indexes] == 1
             times = times.masked_fill(~is_target, 0)
-            embeddings = self.time_embedder(times * self.config.timestep_scale)
+            embeddings = embedder(times * self.config.timestep_scale)
             return embeddings.masked_fill(~is_target[:, None], 0)
 
-        # GEN rows retain their original packed order, independently of UND.
-        video_rows, action_rows, state_rows = (
-            torch.searchsorted(plan.gen_indexes, indexes) for indexes in (vi, ai, si)
-        )
         und = self.embed_tokens(input_ids)
-        video = self.proj_in(video_tokens) + time_embedding(video_timesteps, vi)
-        gen = video.new_zeros(len(plan.gen_indexes), self.config.hidden_size).index_copy(0, video_rows, video)
-        if len(ai):
-            action = action_tokens.masked_fill(~action_mask, 0)
-            action = (
-                self.action_proj_in(action, action_domains)
-                if self.config.action_interface == "domain"
-                else self.action_proj_in(action)
+        video = self.proj_in(video_tokens) + time_embedding(video_timesteps, vi, self.time_embedder)
+
+        if not self.config.has_action_expert:
+            # GEN rows retain their original packed order, independently of UND.
+            video_rows, action_rows, state_rows = (
+                torch.searchsorted(plan.gen_indexes, indexes) for indexes in (vi, ai, si)
             )
-            action = action + self.action_modality_embed + time_embedding(action_timesteps, ai)
-            gen = gen.index_copy(0, action_rows, action)
-        if len(si):
-            state = self.state_proj_in(state_tokens.masked_fill(~state_mask, 0)) + self.state_modality_embed
-            gen = gen.index_copy(0, state_rows, state)
-        cos, sin = rotary_tables(position_ids, self.config, gen.dtype)
-        tables = ((cos[ti], sin[ti]), (cos[plan.gen_indexes], sin[plan.gen_indexes]))
-        for layer in self.layers:
-            if self.gradient_checkpointing and self.training:
-                und, gen = checkpoint(layer, und, gen, tables, plan, use_reentrant=False)
-            else:
-                und, gen = layer(und, gen, tables, plan)
-        und, gen = self.norm(und), self.norm_moe_gen(gen)
-        action_prediction = None
-        if len(ai):
-            action_prediction = (
-                self.action_proj_out(gen[action_rows], action_domains)
-                if self.config.action_interface == "domain"
-                else self.action_proj_out(gen[action_rows])
-            )
-            action_prediction = action_prediction.masked_fill(~action_mask, 0)
-        normalized = None
-        if output_hidden_states:
-            normalized = (
-                gen.new_zeros(n, self.config.hidden_size).index_copy(0, ti, und).index_copy(0, plan.gen_indexes, gen)
-            )
+            gen = video.new_zeros(len(plan.gen_indexes), self.config.hidden_size).index_copy(0, video_rows, video)
+            if len(ai):
+                action = action_tokens.masked_fill(~action_mask, 0)
+                action = (
+                    self.action_proj_in(action, action_domains)
+                    if self.config.action_interface == "domain"
+                    else self.action_proj_in(action)
+                )
+                action = action + self.action_modality_embed + time_embedding(action_timesteps, ai, self.time_embedder)
+                gen = gen.index_copy(0, action_rows, action)
+            if len(si):
+                state = self.state_proj_in(state_tokens.masked_fill(~state_mask, 0)) + self.state_modality_embed
+                gen = gen.index_copy(0, state_rows, state)
+            cos, sin = rotary_tables(position_ids, self.config, gen.dtype)
+            tables = ((cos[ti], sin[ti]), (cos[plan.gen_indexes], sin[plan.gen_indexes]))
+            for layer in self.layers:
+                if self.gradient_checkpointing and self.training:
+                    und, gen = checkpoint(layer, und, gen, tables, plan, use_reentrant=False)
+                else:
+                    und, gen = layer(und, gen, tables, plan)
+            und, gen = self.norm(und), self.norm_moe_gen(gen)
+            action_prediction = None
+            if len(ai):
+                action_prediction = (
+                    self.action_proj_out(gen[action_rows], action_domains)
+                    if self.config.action_interface == "domain"
+                    else self.action_proj_out(gen[action_rows])
+                )
+                action_prediction = action_prediction.masked_fill(~action_mask, 0)
+            normalized = None
+            if output_hidden_states:
+                normalized = (
+                    gen.new_zeros(n, self.config.hidden_size)
+                    .index_copy(0, ti, und)
+                    .index_copy(0, plan.gen_indexes, gen)
+                )
+            video_prediction = self.proj_out(gen[video_rows])
+        else:
+            asi = plan.action_state_indexes
+            action_rows, state_rows = torch.searchsorted(asi, ai), torch.searchsorted(asi, si)
+            vid = video
+            act = vid.new_zeros(len(asi), self.config.action_hidden_size)
+            if len(ai):
+                action = action_tokens.masked_fill(~action_mask, 0)
+                action = (
+                    self.action_proj_in(action, action_domains)
+                    if self.config.action_interface == "domain"
+                    else self.action_proj_in(action)
+                )
+                action = (
+                    action
+                    + self.action_modality_embed
+                    + time_embedding(action_timesteps, ai, self.action_time_embedder)
+                )
+                act = act.index_copy(0, action_rows, action)
+            if len(si):
+                state = self.state_proj_in(state_tokens.masked_fill(~state_mask, 0)) + self.state_modality_embed
+                act = act.index_copy(0, state_rows, state)
+            cos, sin = rotary_tables(position_ids, self.config, vid.dtype)
+            tables = ((cos[ti], sin[ti]), (cos[vi], sin[vi]), (cos[asi], sin[asi]))
+            for layer in self.layers:
+                if self.gradient_checkpointing and self.training:
+                    und, vid, act = checkpoint(layer, und, vid, tables, plan, act, use_reentrant=False)
+                else:
+                    und, vid, act = layer(und, vid, tables, plan, act)
+            und, vid, act = self.norm(und), self.norm_moe_gen(vid), self.norm_moe_action(act)
+            action_prediction = None
+            if len(ai):
+                action_prediction = (
+                    self.action_proj_out(act[action_rows], action_domains)
+                    if self.config.action_interface == "domain"
+                    else self.action_proj_out(act[action_rows])
+                )
+                action_prediction = action_prediction.masked_fill(~action_mask, 0)
+            normalized = None
+            if output_hidden_states:
+                if self.config.action_hidden_size != self.config.hidden_size:
+                    raise ValueError("output_hidden_states requires action_hidden_size == hidden_size")
+                normalized = (
+                    vid.new_zeros(n, self.config.hidden_size)
+                    .index_copy(0, ti, und)
+                    .index_copy(0, vi, vid)
+                    .index_copy(0, asi, act)
+                )
+            video_prediction = self.proj_out(vid)
+
         outputs = Cosmos3Output(
-            video=self.proj_out(gen[video_rows]),
+            video=video_prediction,
             action=action_prediction,
             text_logits=self.lm_head(und) if output_text_logits else None,
             last_hidden_state=normalized,

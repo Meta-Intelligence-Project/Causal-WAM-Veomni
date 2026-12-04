@@ -82,6 +82,13 @@ class TNDChunk:
     kv_ends: tuple[int, ...]
 
 
+@dataclass(frozen=True)
+class GenerationAttentionPlan:
+    chunks: tuple[TNDChunk, ...]
+    mask: torch.Tensor | None
+    backend: str
+
+
 @dataclass
 class AttentionPlan:
     modality_indexes: tuple[torch.Tensor, ...]
@@ -92,9 +99,89 @@ class AttentionPlan:
     chunks: tuple[TNDChunk, ...]
     mask: torch.Tensor | None
     backend: str
+    action_state_indexes: torch.Tensor | None = None
+    video_plan: GenerationAttentionPlan | None = None
+    action_plan: GenerationAttentionPlan | None = None
+    video_only_plan: GenerationAttentionPlan | None = None
 
 
-def prepare_attention(layout, device, backend="dense", max_kv_tokens=131072):
+def _build_generation_plan(
+    layout,
+    query_indexes,
+    allowed_key_modalities,
+    text,
+    clean_frames,
+    buckets,
+    device,
+    backend,
+    max_kv_tokens,
+    base_mask=None,
+    gen_row_by_pos=None,
+):
+    def indices(values):
+        return torch.tensor(values, dtype=torch.long, device=device)
+
+    allowed_set = set(allowed_key_modalities)
+    chunks, qi, ki, qe, ke = [], [], [], [], []
+
+    def flush():
+        if qe:
+            chunks.append(TNDChunk(indices(qi), indices(ki), tuple(qe), tuple(ke)))
+            qi.clear()
+            ki.clear()
+            qe.clear()
+            ke.clear()
+
+    def signature(pair):
+        i = pair[1]
+        return layout.sample_ids[i], layout.roles[i], layout.block_ids[i]
+
+    for (sample, role, block), items in groupby(enumerate(query_indexes), key=signature):
+        queries = [offset for offset, _ in items]
+        keys = list(text[sample])
+        if role != 3:
+            start = max(0, 1 + block * layout.block_sizes[sample])
+            for frame in range(max(0, start - layout.history_blocks[sample]), start):
+                keys.extend(clean_frames[sample, frame])
+        current_roles = {0: (0,), 1: (1, 2, 3), 2: (2, 3), 3: (3,)}[role]
+        for current in current_roles:
+            keys.extend(buckets[sample, current, block])
+        if len(allowed_set) < 4:
+            keys = [k for k in keys if layout.modalities[k] in allowed_set]
+        keys.sort()
+        if len(keys) > 1_000_000 or len(queries) > 1_000_000:
+            raise ValueError("One attention group exceeds the NPU TND token limit")
+        if qe and (len(ki) + len(keys) > max_kv_tokens or len(qi) + len(queries) > 1_000_000 or len(qe) == 1000):
+            flush()
+        qi.extend(queries)
+        ki.extend(keys)
+        qe.append(len(qi))
+        ke.append(len(ki))
+    flush()
+
+    submask = None
+    if backend == "dense":
+        if base_mask is None:
+            base_mask = dense_generation_mask(layout, device)
+        if gen_row_by_pos is None:
+            submask = base_mask
+        else:
+            rows = [gen_row_by_pos[pos] for pos in query_indexes]
+            submask = base_mask[rows] if rows else base_mask.new_zeros((0, base_mask.shape[1]))
+        if len(allowed_set) < 4:
+            key_allowed = torch.tensor([m in allowed_set for m in layout.modalities], dtype=torch.bool, device=device)
+            submask = submask & key_allowed[None, :]
+    return GenerationAttentionPlan(tuple(chunks), submask, backend)
+
+
+def prepare_attention(
+    layout,
+    device,
+    backend="dense",
+    max_kv_tokens=131072,
+    separate_action_expert=False,
+    need_video_only_plan=False,
+):
     """Group equal (sample, role, block) queries; never allocate a pair mask for TND."""
     if backend not in ("dense", "grouped", "npu_tnd"):
         raise ValueError("attention_backend must be dense, grouped, or npu_tnd")
@@ -125,42 +212,83 @@ def prepare_attention(layout, device, backend="dense", max_kv_tokens=131072):
     text_ends = tuple(accumulate(len(ids) for ids in text.values()))
     if backend == "npu_tnd" and (len(text_ends) > 1000 or len(text_indexes) > 1_000_000):
         raise ValueError("UND attention exceeds the NPU TND token/sequence limits")
-    chunks, qi, ki, qe, ke = [], [], [], [], []
 
-    def flush():
-        if qe:
-            chunks.append(TNDChunk(indices(qi), indices(ki), tuple(qe), tuple(ke)))
-            qi.clear()
-            ki.clear()
-            qe.clear()
-            ke.clear()
-
-    def signature(pair):
-        i = pair[1]
-        return layout.sample_ids[i], layout.roles[i], layout.block_ids[i]
-
-    for (sample, role, block), items in groupby(enumerate(gen), key=signature):
-        queries = [offset for offset, _ in items]
-        keys = list(text[sample])
-        if role != 3:
-            start = max(0, 1 + block * layout.block_sizes[sample])
-            for frame in range(max(0, start - layout.history_blocks[sample]), start):
-                keys.extend(clean_frames[sample, frame])
-        current_roles = {0: (0,), 1: (1, 2, 3), 2: (2, 3), 3: (3,)}[role]
-        for current in current_roles:
-            keys.extend(buckets[sample, current, block])
-        keys.sort()
-        if len(keys) > 1_000_000 or len(queries) > 1_000_000:
-            raise ValueError("One attention group exceeds the NPU TND token limit")
-        if qe and (len(ki) + len(keys) > max_kv_tokens or len(qi) + len(queries) > 1_000_000 or len(qe) == 1000):
-            flush()
-        qi.extend(queries)
-        ki.extend(keys)
-        qe.append(len(qi))
-        ke.append(len(ki))
-    flush()
-    mask = dense_generation_mask(layout, device) if backend == "dense" else None
-    return AttentionPlan(modalities, indices(gen), text_samples, text_indexes, text_ends, tuple(chunks), mask, backend)
+    base_mask = dense_generation_mask(layout, device) if backend == "dense" else None
+    gen_plan = _build_generation_plan(
+        layout,
+        gen,
+        (0, 1, 2, 3),
+        text,
+        clean_frames,
+        buckets,
+        device,
+        backend,
+        max_kv_tokens,
+        base_mask=base_mask,
+    )
+    action_state_indexes = None
+    video_plan = None
+    action_plan = None
+    video_only_plan = None
+    if separate_action_expert:
+        vi = [i for i, m in enumerate(layout.modalities) if m == 1]
+        asi = [i for i, m in enumerate(layout.modalities) if m in (2, 3)]
+        gen_row_by_pos = {pos: row for row, pos in enumerate(gen)}
+        action_state_indexes = indices(asi)
+        video_plan = _build_generation_plan(
+            layout,
+            vi,
+            (0, 1, 2, 3),
+            text,
+            clean_frames,
+            buckets,
+            device,
+            backend,
+            max_kv_tokens,
+            base_mask=base_mask,
+            gen_row_by_pos=gen_row_by_pos,
+        )
+        action_plan = _build_generation_plan(
+            layout,
+            asi,
+            (0, 1, 2, 3),
+            text,
+            clean_frames,
+            buckets,
+            device,
+            backend,
+            max_kv_tokens,
+            base_mask=base_mask,
+            gen_row_by_pos=gen_row_by_pos,
+        )
+        if need_video_only_plan:
+            video_only_plan = _build_generation_plan(
+                layout,
+                vi,
+                (0, 1),
+                text,
+                clean_frames,
+                buckets,
+                device,
+                backend,
+                max_kv_tokens,
+                base_mask=base_mask,
+                gen_row_by_pos=gen_row_by_pos,
+            )
+    return AttentionPlan(
+        modalities,
+        indices(gen),
+        text_samples,
+        text_indexes,
+        text_ends,
+        gen_plan.chunks,
+        gen_plan.mask,
+        backend,
+        action_state_indexes=action_state_indexes,
+        video_plan=video_plan,
+        action_plan=action_plan,
+        video_only_plan=video_only_plan,
+    )
 
 
 def sdpa(query, key, value, mask=None, causal=False):

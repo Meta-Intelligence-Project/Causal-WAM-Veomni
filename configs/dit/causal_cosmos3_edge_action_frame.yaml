@@ -8,6 +8,13 @@ model:
     action_interface: shared
     action_dim: 55
     state_dim: 55
+    # Independent Action GEN expert:
+    #   shared  - legacy 2-expert MoT (Video/Action/State share GEN)
+    #   full    - Case 1: 3-expert MoT, 1:1 layers & same width, copy-initialized from Video GEN
+    #   strided - Case 2: 3-expert MoT, stride 2 + last layer (e.g. 15L on Edge 28L, 19L on Nano 36L), half width, random init
+    # Optional overrides: action_hidden_size, action_intermediate_size,
+    # action_num_attention_heads, action_layer_stride, action_include_last_layer, action_expert_init (copy_video_gen | random)
+    action_expert_mode: shared
     train_generation_only: true
     video_loss_weight: 10.0
     action_loss_weight: 10.0

@@ -101,7 +101,8 @@ Causal-WAM-Veomni/
 | 所在配置 | 字段 | 当前默认 / 作用 |
 | --- | --- | --- |
 | 训练 YAML | `model.optimizer.lr` | `5e-5` |
-| 训练 YAML | `model.model_config.train_generation_only` | `true`，选择 GEN 相关训练参数 |
+| 训练 YAML | `model.model_config.train_generation_only` | `true`，选择 GEN 相关训练参数（3-Expert 时同时训练 Video GEN 与 Action GEN） |
+| 训练 YAML | `model.model_config.action_expert_mode` | `shared`（2-Expert 共用）；可选 `full`（同宽拷贝初始化）或 `strided`（隔层半宽随机初始化） |
 | 训练 YAML | `model.accelerator.dp_shard_size` | `8`，每个 FSDP 分片组的卡数；4 卡训练改为 `4` |
 | 训练 YAML | `train.grad_accum_iter` | `2`，每次更新累积的 pack 数 / DP rank |
 | 训练 YAML | `train.max_steps` / `num_train_epochs` | `10000` / `1`；max_steps 为每个 epoch 的优化器更新上限 |
@@ -128,6 +129,28 @@ Causal-WAM-Veomni/
 - `micro_batch_size` 保持 `1`；指定 `grad_accum_iter` 时省略 `global_batch_size`。8 卡、累积 2 次对应 16 个 pack / 更新，pack 内样本数可变。
 - 当前训练使用至少 2 卡、FSDP2、BF16、meta 初始化，SP / CP 保持 `1`。`cast_forward_inputs` 保持 `false`。
 - 单个样本超过 `max_seq_len` 时仍会独立成包；长窗口需同时评估显存。
+
+### 独立 Action Generator（3-Expert MoT）
+
+在 DiT 训练 YAML 的 `model.model_config` 中通过 `action_expert_mode` 开关切换是否拆分独立的 Action Generator（`state` 归入 Action GEN，独立 `action_time_embedder`，共用 `k_norm_und_for_gen`；`train_generation_only: true` 时冻结 UND、联合训练 Video GEN 与 Action GEN）：
+
+| `action_expert_mode` | 结构与连接 | 默认维度 / Heads | 默认权重初始化 |
+| --- | --- | --- | --- |
+| `shared`（默认） | 原有 2-Expert MoT（Video / Action / State 共用 GEN） | 与 Video GEN 相同 | 原有加载规则 |
+| `full`（Case 1） | 1:1 全层独立 Action GEN，所有层双向可见 | 与 Video GEN 相同 | `copy_video_gen`（从 Video GEN 拷贝） |
+| `strided`（Case 2） | 隔层连接（`action_layer_stride=2`，第 `2j` 层读取 UND/Video 第 `2j` 层 K/V） | 宽度与 head 数减半（按 GQA 对齐） | `random`（随机初始化） |
+
+```yaml
+model:
+  model_config:
+    action_expert_mode: full  # shared | full | strided
+    # 以下覆盖参数可选（未指定时由 action_expert_mode 自动推导）：
+    # action_hidden_size: 1024
+    # action_intermediate_size: 4608
+    # action_num_attention_heads: 8
+    # action_layer_stride: 2
+    # action_expert_init: copy_video_gen  # copy_video_gen | random
+```
 
 ## 4. 启动训练与恢复
 

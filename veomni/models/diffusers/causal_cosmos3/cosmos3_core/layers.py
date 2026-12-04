@@ -35,15 +35,13 @@ class RMSNorm(nn.Module):
 
 
 class MLP(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, hidden_size=None, intermediate_size=None):
         super().__init__()
-        self.up_proj = nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
-        self.down_proj = nn.Linear(config.intermediate_size, config.hidden_size, bias=False)
-        self.gate_proj = (
-            nn.Linear(config.hidden_size, config.intermediate_size, bias=False)
-            if config.hidden_act == "silu"
-            else None
-        )
+        hidden_size = config.hidden_size if hidden_size is None else hidden_size
+        intermediate_size = config.intermediate_size if intermediate_size is None else intermediate_size
+        self.up_proj = nn.Linear(hidden_size, intermediate_size, bias=False)
+        self.down_proj = nn.Linear(intermediate_size, hidden_size, bias=False)
+        self.gate_proj = nn.Linear(hidden_size, intermediate_size, bias=False) if config.hidden_act == "silu" else None
 
     def forward(self, x):
         up = self.up_proj(x)
@@ -108,7 +106,7 @@ def rotary_tables(position_ids, config, dtype):
 
 
 class Cosmos3Attention(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, has_action_expert=False):
         super().__init__()
         h, d = config.hidden_size, config.head_dim
         self.num_heads, self.num_kv_heads, self.head_dim = config.num_attention_heads, config.num_key_value_heads, d
@@ -125,6 +123,16 @@ class Cosmos3Attention(nn.Module):
         self.norm_k = RMSNorm(d, config) if config.qk_norm_for_text else nn.Identity()
         self.norm_added_q, self.norm_added_k = RMSNorm(d, config), RMSNorm(d, config)
         self.k_norm_und_for_gen = RMSNorm(d, config) if config.use_und_k_norm_for_gen else None
+        self.has_action_expert = has_action_expert
+        if has_action_expert:
+            ha = config.action_hidden_size
+            self.action_num_heads = config.action_num_attention_heads
+            qa = self.action_num_heads * d
+            self.action_q_proj = nn.Linear(ha, qa, bias=config.attention_bias)
+            self.action_k_proj = nn.Linear(ha, kv, bias=config.attention_bias)
+            self.action_v_proj = nn.Linear(ha, kv, bias=config.attention_bias)
+            self.to_action_out = nn.Linear(qa, ha, bias=config.attention_bias)
+            self.norm_action_q, self.norm_action_k = RMSNorm(d, config), RMSNorm(d, config)
         self.rope = VeomniOp("rope", "partial", resolve_op_impl("rotary_pos_emb_implementation"))
 
     def apply_rope(self, query, key, cos, sin):
@@ -134,34 +142,69 @@ class Cosmos3Attention(nn.Module):
         )
         return query.squeeze(0), key.squeeze(0)
 
-    def forward(self, und, gen, tables, plan):
-        ui, gi = plan.modality_indexes[0], plan.gen_indexes
-        (cu, su), (cg, sg) = tables
+    def forward(self, und, gen, tables, plan, act=None):
+        if plan.video_plan is None:
+            ui, gi = plan.modality_indexes[0], plan.gen_indexes
+            (cu, su), (cg, sg) = tables
+            qu = self.norm_q(self.to_q(und).view(-1, self.num_heads, self.head_dim))
+            raw_ku = self.to_k(und).view(-1, self.num_kv_heads, self.head_dim)
+            ku = self.norm_k(raw_ku)
+            vu = self.to_v(und).view(-1, self.num_kv_heads, self.head_dim)
+            qg = self.norm_added_q(self.add_q_proj(gen).view(-1, self.num_heads, self.head_dim))
+            kg = self.norm_added_k(self.add_k_proj(gen).view(-1, self.num_kv_heads, self.head_dim))
+            vg = self.add_v_proj(gen).view(-1, self.num_kv_heads, self.head_dim)
+            qu, ku = self.apply_rope(qu, ku, cu, su)
+            qg, kg = self.apply_rope(qg, kg, cg, sg)
+            cross_ku = ku
+            if self.k_norm_und_for_gen is not None:
+                cross_ku = self.k_norm_und_for_gen(raw_ku)
+                _, cross_ku = self.apply_rope(cross_ku, cross_ku, cu, su)
+            n = len(ui) + len(gi)
+            k = kg.new_zeros(n, self.num_kv_heads, self.head_dim).index_copy(0, ui, cross_ku).index_copy(0, gi, kg)
+            v = vg.new_zeros(n, self.num_kv_heads, self.head_dim).index_copy(0, ui, vu).index_copy(0, gi, vg)
+            ou = understanding_attention(qu, ku, vu, plan)
+            og = generation_attention(qg, k, v, plan)
+            return self.to_out(ou.flatten(1)), self.to_add_out(og.flatten(1))
+
+        ui, vi, asi = plan.modality_indexes[0], plan.modality_indexes[1], plan.action_state_indexes
+        (cu, su), (cv, sv), (ca, sa) = tables
         qu = self.norm_q(self.to_q(und).view(-1, self.num_heads, self.head_dim))
         raw_ku = self.to_k(und).view(-1, self.num_kv_heads, self.head_dim)
         ku = self.norm_k(raw_ku)
         vu = self.to_v(und).view(-1, self.num_kv_heads, self.head_dim)
-        qg = self.norm_added_q(self.add_q_proj(gen).view(-1, self.num_heads, self.head_dim))
-        kg = self.norm_added_k(self.add_k_proj(gen).view(-1, self.num_kv_heads, self.head_dim))
-        vg = self.add_v_proj(gen).view(-1, self.num_kv_heads, self.head_dim)
+        qv = self.norm_added_q(self.add_q_proj(gen).view(-1, self.num_heads, self.head_dim))
+        kv = self.norm_added_k(self.add_k_proj(gen).view(-1, self.num_kv_heads, self.head_dim))
+        vv = self.add_v_proj(gen).view(-1, self.num_kv_heads, self.head_dim)
         qu, ku = self.apply_rope(qu, ku, cu, su)
-        qg, kg = self.apply_rope(qg, kg, cg, sg)
+        qv, kv = self.apply_rope(qv, kv, cv, sv)
         cross_ku = ku
         if self.k_norm_und_for_gen is not None:
             cross_ku = self.k_norm_und_for_gen(raw_ku)
             _, cross_ku = self.apply_rope(cross_ku, cross_ku, cu, su)
-        n = len(ui) + len(gi)
-        k = kg.new_zeros(n, self.num_kv_heads, self.head_dim).index_copy(0, ui, cross_ku).index_copy(0, gi, kg)
-        v = vg.new_zeros(n, self.num_kv_heads, self.head_dim).index_copy(0, ui, vu).index_copy(0, gi, vg)
+        n = len(ui) + len(vi) + len(asi)
+        k = kv.new_zeros(n, self.num_kv_heads, self.head_dim).index_copy(0, ui, cross_ku).index_copy(0, vi, kv)
+        v = vv.new_zeros(n, self.num_kv_heads, self.head_dim).index_copy(0, ui, vu).index_copy(0, vi, vv)
         ou = understanding_attention(qu, ku, vu, plan)
-        og = generation_attention(qg, k, v, plan)
-        return self.to_out(ou.flatten(1)), self.to_add_out(og.flatten(1))
+        if self.has_action_expert:
+            qa = self.norm_action_q(self.action_q_proj(act).view(-1, self.action_num_heads, self.head_dim))
+            ka = self.norm_action_k(self.action_k_proj(act).view(-1, self.num_kv_heads, self.head_dim))
+            va = self.action_v_proj(act).view(-1, self.num_kv_heads, self.head_dim)
+            if len(asi):
+                qa, ka = self.apply_rope(qa, ka, ca, sa)
+                k = k.index_copy(0, asi, ka)
+                v = v.index_copy(0, asi, va)
+            ov = generation_attention(qv, k, v, plan.video_plan)
+            oa = generation_attention(qa, k, v, plan.action_plan)
+            return self.to_out(ou.flatten(1)), self.to_add_out(ov.flatten(1)), self.to_action_out(oa.flatten(1))
+        ov = generation_attention(qv, k, v, plan.video_only_plan)
+        return self.to_out(ou.flatten(1)), self.to_add_out(ov.flatten(1)), None
 
 
 class Cosmos3DecoderLayer(nn.Module):
-    def __init__(self, config):
+    def __init__(self, config, has_action_expert=False):
         super().__init__()
-        self.self_attn = Cosmos3Attention(config)
+        self.has_action_expert = has_action_expert
+        self.self_attn = Cosmos3Attention(config, has_action_expert=has_action_expert)
         self.mlp, self.mlp_moe_gen = MLP(config), MLP(config)
         self.input_layernorm, self.input_layernorm_moe_gen = (
             RMSNorm(config.hidden_size, config),
@@ -171,10 +214,34 @@ class Cosmos3DecoderLayer(nn.Module):
             RMSNorm(config.hidden_size, config),
             RMSNorm(config.hidden_size, config),
         )
+        if has_action_expert:
+            ha = config.action_hidden_size
+            self.mlp_moe_action = MLP(config, hidden_size=ha, intermediate_size=config.action_intermediate_size)
+            self.input_layernorm_moe_action = RMSNorm(ha, config)
+            self.post_attention_layernorm_moe_action = RMSNorm(ha, config)
 
-    def forward(self, und, gen, tables, plan):
-        au, ag = self.self_attn(self.input_layernorm(und), self.input_layernorm_moe_gen(gen), tables, plan)
-        und, gen = und + au, gen + ag
+    def forward(self, und, gen, tables, plan, act=None):
+        if act is None:
+            au, ag = self.self_attn(self.input_layernorm(und), self.input_layernorm_moe_gen(gen), tables, plan)
+            und, gen = und + au, gen + ag
+            und = und + self.mlp(self.post_attention_layernorm(und))
+            gen = gen + self.mlp_moe_gen(self.post_attention_layernorm_moe_gen(gen))
+            return und, gen
+        if self.has_action_expert:
+            au, av, aa = self.self_attn(
+                self.input_layernorm(und),
+                self.input_layernorm_moe_gen(gen),
+                tables,
+                plan,
+                act=self.input_layernorm_moe_action(act),
+            )
+            und, gen, act = und + au, gen + av, act + aa
+            und = und + self.mlp(self.post_attention_layernorm(und))
+            gen = gen + self.mlp_moe_gen(self.post_attention_layernorm_moe_gen(gen))
+            act = act + self.mlp_moe_action(self.post_attention_layernorm_moe_action(act))
+            return und, gen, act
+        au, av, _ = self.self_attn(self.input_layernorm(und), self.input_layernorm_moe_gen(gen), tables, plan)
+        und, gen = und + au, gen + av
         und = und + self.mlp(self.post_attention_layernorm(und))
         gen = gen + self.mlp_moe_gen(self.post_attention_layernorm_moe_gen(gen))
-        return und, gen
+        return und, gen, act
