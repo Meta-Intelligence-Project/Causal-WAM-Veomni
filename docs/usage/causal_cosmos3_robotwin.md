@@ -315,7 +315,7 @@ bash scripts/causal_cosmos3/client_scripts/piper_client.sh \
   --prompt "use the left arm to pick up one box"
 ```
 
-默认配置为 `configs/client/causal_cosmos3_piper.json`，MOVE_J 速度为 6%，
+默认配置为 `configs/client/causal_cosmos3_piper.json`，MOVE_J 速度为 10%，
 模型频率 30 Hz，使用 spline 轨迹平滑。默认执行 32 个完整动作块；`H=32` 时共 1024 个模型步。
 `--max-chunks 1` 只执行一个完整块，`--max-chunks 0` 持续执行。
 `--config-file` 可加载旧网页保存的配置（其中的 `client` 和 `prompt`）。
@@ -342,6 +342,11 @@ Piper 根据服务端 `observation_mode` 自动选择反馈方式，无需新增
 客户端保持服务端连接并等待当前 RPC 结束后，在退出清理阶段导出已累积的预测视频，
 随后再关闭连接（未开启或无预测块时直接中止并关闭连接）。
 `report.json` 中 `observation_upload_mode=async_groups` 表示已启用此路径。
+
+`movej` 在关键帧及动作块末尾检查双臂关节到位情况，按 `wait_tol_deg`
+指定的容差最多等待 3 秒。超时未到位时输出 warning，记录实际误差到
+`motion_feedback.jsonl` 和 `report.json` 的 `last_motion_feedback`，随后继续执行。
+关节反馈缺失、无效或超过 0.5 秒未更新时仍会终止后续动作。
 
 Ctrl+C 或网页停止会结束客户端，不再发送后续动作；已下发的目标可能继续到位，
 不会触发电子急停。首次运行用一个块验证实际输出，当前配置支持控制双臂。

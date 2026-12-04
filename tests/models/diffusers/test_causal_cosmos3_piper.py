@@ -205,8 +205,13 @@ class StreamingConnection(Connection):
             self.active = False
 
 
+@pytest.mark.parametrize("motion_reached", [False, True])
+@pytest.mark.parametrize("save_media", [False, True])
 @pytest.mark.parametrize("duplicate_mapping", [False, True])
-def test_piper_loop_uploads_during_motion_and_preserves_feedback(tmp_path, monkeypatch, duplicate_mapping):
+def test_piper_loop_uploads_during_motion_and_preserves_feedback(
+    tmp_path, monkeypatch, caplog, duplicate_mapping, save_media, motion_reached
+):
+    import json
     import sys
 
     from tasks.client_server.client.piper import protocol as module
@@ -214,6 +219,8 @@ def test_piper_loop_uploads_during_motion_and_preserves_feedback(tmp_path, monke
     p = protocol(streaming=True)
     p.client.connection = wire = StreamingConnection()
     cfg = p.cfg
+    cfg.save_key_frame_media = save_media
+    media_calls, action_calls = [], []
     cfg.__dict__.update(
         max_chunks=2,
         model_family="causal-cosmos",
@@ -227,7 +234,8 @@ def test_piper_loop_uploads_during_motion_and_preserves_feedback(tmp_path, monke
     report = module.RunReport(cfg)
     logger = SimpleNamespace(
         save_dir=tmp_path,
-        log_key_frame=lambda *args: None,
+        log_key_frame=lambda *args: media_calls.append(args),
+        log_key_action=lambda action: action_calls.append(action),
     )
     frames = [np.zeros((2, 2, 3), dtype=np.uint8)] * 3
     camera = SimpleNamespace(get_frames=lambda: frames)
@@ -241,7 +249,10 @@ def test_piper_loop_uploads_during_motion_and_preserves_feedback(tmp_path, monke
 
     p.observe = observe
     monkeypatch.setattr(module.time, "sleep", lambda _: None)
-    monkeypatch.setattr(module, "wait_robot_target", lambda *args: dict(reached=True))
+    feedback = dict(reached=motion_reached, max_error_deg=0.0 if motion_reached else 10.0)
+    monkeypatch.setattr(
+        module, "MoveJGuard", lambda _: SimpleNamespace(read=lambda: None, wait=lambda *args: feedback)
+    )
     monkeypatch.setitem(sys.modules, "cv2", SimpleNamespace(imwrite=lambda *args: True))
     commands = []
     factor = 2 if duplicate_mapping else 1
@@ -262,6 +273,18 @@ def test_piper_loop_uploads_during_motion_and_preserves_feedback(tmp_path, monke
         wire.release.set()
         p.close()
     assert total == len(commands) == 64 // factor
+    assert report.data["status"] == "complete"
+    motion_records = [json.loads(line) for line in (tmp_path / "motion_feedback.jsonl").read_text().splitlines()]
+    assert motion_records
+    assert all(record["reached"] == motion_reached for record in motion_records)
+    assert all(record["max_error_deg"] == feedback["max_error_deg"] for record in motion_records)
+    assert report.data["last_motion_feedback"] == feedback
+    warnings = [record for record in caplog.records if "MOVE_J: target not reached" in record.message]
+    assert len(warnings) == (0 if motion_reached else len(motion_records))
+    assert all(record.levelname == "WARNING" and "continuing execution" in record.message for record in warnings)
+    assert bool(media_calls) == save_media
+    assert bool(action_calls) != save_media
+    assert (tmp_path / "key_frames").exists() == save_media
     uploads = [r for r in wire.requests if r.get("observe_only")]
     assert [r["observation_step"] for r in uploads] == [16, 32, 48, 64]
     actual = [int(f["cam_high"][0, 0, 0]) for r in uploads for f in r["obs"]]
@@ -551,8 +574,10 @@ def test_piper_failed_video_export_does_not_poison_cleanup():
     assert p._request is None and p._sender is None
 
 
+@pytest.mark.parametrize("record_real", [False, True])
+@pytest.mark.parametrize("custom_video_dir", [False, True])
 @pytest.mark.parametrize("exit_kind", ["complete", "stop", "sigint", "sigterm", "error", "pending", "export_error"])
-def test_piper_exports_video_on_exit(tmp_path, monkeypatch, exit_kind):
+def test_piper_exports_video_on_exit(tmp_path, monkeypatch, exit_kind, custom_video_dir, record_real):
     import json
     from threading import Event
 
@@ -562,6 +587,30 @@ def test_piper_exports_video_on_exit(tmp_path, monkeypatch, exit_kind):
     stop_file = tmp_path / "stop.json"
 
     cleaned = []
+    recording_events = []
+
+    class Recorder:
+        settle_warning = None
+
+        def __init__(self, destination, prompt, fps, mode, **kwargs):
+            assert destination == str(tmp_path / "rollouts")
+            assert kwargs["family"] == "veomni"
+            assert fps == 30
+            recording_events.append("created")
+
+        def wrap_sender(self, sender, camera, stop_check):
+            recording_events.append("wrapped")
+            return sender
+
+        def stop_sampling(self):
+            assert not cleaned, "Drain recording before camera or robot shutdown"
+            recording_events.append("stopped")
+
+        def finish(self):
+            assert cleaned == ["camera", "piper", "logger"]
+            assert recording_events == ["created", "wrapped", "stopped"]
+            recording_events.append("finished")
+            return str(tmp_path / "rollouts" / "episode")
 
     def export(path):
         assert cleaned == ["camera", "piper", "logger"]
@@ -599,6 +648,10 @@ def test_piper_exports_video_on_exit(tmp_path, monkeypatch, exit_kind):
         server_port=8000,
         model_fps=30,
         save_prediction_video=True,
+        prediction_video_dir=str(tmp_path / "generated" / "veomni") if custom_video_dir else "",
+        save_real_video=record_real,
+        real_rollout_task_dir=str(tmp_path / "rollouts"),
+        real_video_fps=30,
         can_left="left",
         can_right="right",
         movej_speed_percent=0.06,
@@ -614,6 +667,7 @@ def test_piper_exports_video_on_exit(tmp_path, monkeypatch, exit_kind):
     import sys
 
     monkeypatch.setitem(sys.modules, "rospy", SimpleNamespace(core=SimpleNamespace(is_initialized=lambda: True)))
+    monkeypatch.setitem(sys.modules, "cosmos_recording", SimpleNamespace(TimedPolicyEpisode=Recorder))
 
     def loop(piper, camera, protocol, cfg, logger, smoother, send, check_stop, report):
         protocol.predicted_chunks = 1
@@ -637,12 +691,17 @@ def test_piper_exports_video_on_exit(tmp_path, monkeypatch, exit_kind):
     assert entry.run(cfg, hardware, stop_file, loop=loop) == expected_code
     assert entered.is_set() and released.is_set()
     report = json.loads((tmp_path / "report.json").read_text())
+    assert recording_events == (["created", "wrapped", "stopped", "finished"] if record_real else [])
+    if record_real:
+        assert report["real_dataset_dir"] == str(tmp_path / "rollouts" / "episode")
     if exit_kind == "export_error":
         assert report["prediction_video_error"] == "encoder failed"
     else:
         from pathlib import Path
 
         assert Path(report["prediction_video_path"]).read_bytes() == b"test mp4"
+        expected_dir = Path(cfg.prediction_video_dir) if custom_video_dir else tmp_path
+        assert Path(report["prediction_video_path"]).parent == expected_dir
     assert report["status"] == ("stopped" if expected_code == 130 else "failed" if expected_code else "complete")
 
 
@@ -683,3 +742,40 @@ def test_piper_stop_interrupts_every_request_wait(operation):
         finally:
             p.close(abort=True)
     assert p._sender is None
+
+
+@pytest.mark.parametrize("record_real", [False, True])
+@pytest.mark.parametrize("save_prediction", [False, True])
+def test_web_recording_configuration(tmp_path, record_real, save_prediction):
+    import json
+
+    from tasks.client_server.client.piper.__main__ import configuration
+
+    client = dict(
+        save_real_video=record_real,
+        save_prediction_video=save_prediction,
+        save_key_frame_media=False,
+        prediction_video_dir=str(tmp_path / "predictions"),
+    )
+    if record_real:
+        client.update(real_rollout_task_dir=str(tmp_path / "rollouts"), real_video_fps=30)
+    path = tmp_path / "web_config.json"
+    path.write_text(json.dumps(dict(prompt="pick cable", client=client)))
+    args = SimpleNamespace(
+        config_file=str(path), control_mode=None, prompt=None, max_chunks=None, host=None, port=None, output=None
+    )
+    hardware = SimpleNamespace(
+        CONFIG_MAP=dict(
+            movej=lambda: SimpleNamespace(
+                can_left="left", can_right="right", max_chunks=32, action_dt=0.033333, wait_tol_deg=3
+            )
+        )
+    )
+    cfg = configuration(args, hardware)
+    for key, value in client.items():
+        assert getattr(cfg, key) == value
+    # Compatibility must not turn validation into silently accepting typos.
+    client["save_predicton_video"] = True
+    path.write_text(json.dumps(dict(prompt="pick cable", client=client)))
+    with pytest.raises(ValueError, match="Unknown client configuration"):
+        configuration(args, hardware)
