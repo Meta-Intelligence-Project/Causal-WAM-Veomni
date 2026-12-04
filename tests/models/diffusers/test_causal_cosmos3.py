@@ -21,7 +21,7 @@ from veomni.models.diffusers.causal_cosmos3.cosmos3_core.attention import (
 from veomni.models.diffusers.causal_cosmos3.cosmos3_core.layers import Cosmos3Attention, TimeEmbedder
 from veomni.models.diffusers.causal_cosmos3.cosmos3_core.patching import patchify_video, unpatchify_video
 from veomni.models.diffusers.causal_cosmos3.cosmos3_transformer.modeling_cosmos3_transformer import Cosmos3Model
-from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
+from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type
 
 
 @pytest.fixture(autouse=True)
@@ -70,14 +70,7 @@ def action_weight_loading():
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
-@pytest.mark.parametrize(
-    "device",
-    [
-        "cpu",
-        pytest.param("cuda", marks=pytest.mark.skipif(not IS_CUDA_AVAILABLE, reason="requires CUDA")),
-        pytest.param("npu", marks=pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires NPU")),
-    ],
-)
+@pytest.mark.parametrize("device", sorted({"cpu", get_device_type()}))
 def test_time_embedding_precision_and_gradients(device, dtype):
     module = TimeEmbedder(32).to(device=device, dtype=dtype)
     # CUDA/NPU follow the source FP32 MLP; CPU retains its homogeneous dtype path.

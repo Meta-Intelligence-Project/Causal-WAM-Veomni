@@ -37,8 +37,8 @@ each subset's metadata in the worker.
 ## Video latent count
 
 The concrete Dataset owns `num_video_latents(window)`:
-[Action implementation](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L430),
-[Video implementation](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L514).
+[Action implementation](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L432),
+[Video implementation](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L516).
 It receives a legal Reader `Window` and returns the positive number of video
 latent frames **including tail padding**, not the number of latent blocks or
 supervised frames. It must use the same geometry as that Dataset's reader plan,
@@ -46,8 +46,8 @@ perform no reads, and consume no random state. Empty/illegal windows are rejecte
 by candidate construction or Reader planning before this method is called.
 
 Training calls it from
-[Action `make_sample`](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L434)
-and [Video `make_sample`](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L518).
+[Action `make_sample`](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L436)
+and [Video `make_sample`](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L520).
 [Validation](../../../veomni/data/causal_cosmos3/datasets/validation.py#L89)
 uses the same count for full history. A subclass changing its temporal geometry
 must update this method with its read rules; using the wrong count changes
@@ -87,7 +87,8 @@ The validation call flow is:
    through the Dataset's latent count and shared selector.
 3. [Call `__getitem__` with explicit options](../../../veomni/data/causal_cosmos3/datasets/validation.py#L105):
    mode/history for Action, history alone for Video. Existing error handling
-   converts ordinary sample failures to empty packs; memory exhaustion propagates.
+   converts sample failures, including camera read errors, to empty zero-weight
+   packs; memory exhaustion propagates.
 
 This leaves initialized and uninitialized training RNG state unchanged and
 makes history independent of rank, iteration order and previous validation runs.
@@ -101,11 +102,11 @@ for item in iter_validation_batches(video_dataset, rank=0, world_size=1, seed=73
 ```
 
 Coverage resides in
-[shared history selection](../../../tests/data/test_causal_cosmos3_pipeline.py#L503),
+[shared history selection](../../../tests/data/test_causal_cosmos3_pipeline.py#L497),
 [Video enumeration and RNG preservation](../../../tests/data/test_causal_cosmos3_pipeline.py#L2516),
 [short windows and failed reads](../../../tests/data/test_causal_cosmos3_pipeline.py#L2619),
 and [failure scheduling across ranks](../../../tests/data/test_causal_cosmos3_pipeline.py#L2661).
 
-[Real-pool construction](../../../tests/data/test_causal_cosmos3_pipeline.py#L841)
+[Real-pool construction](../../../tests/data/test_causal_cosmos3_pipeline.py#L836)
 also checks that multiple sources reuse one pool, retain cumulative subset seeds
 and callback identities, and scope shared Action processors to their source.
