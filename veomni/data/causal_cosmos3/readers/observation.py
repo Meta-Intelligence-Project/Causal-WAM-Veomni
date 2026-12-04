@@ -17,6 +17,7 @@ from ..transforms.layout import (
     format_prompt,
     resolve_camera_roles,
 )
+from ..transforms.processing import num_valid_video_latents, video_token_layout
 from .lerobot import ActionColumns, plan_window, read_info, read_metadata, read_rows, read_window
 from .video import decode_into
 
@@ -34,7 +35,17 @@ class InitialObservation:
     identity: dict
 
 
-def episode_window(root, episode, start, horizon, source, geometry):
+@dataclass
+class InitialVideoObservation:
+    image: torch.Tensor
+    caption: str
+    fps: float
+    horizon: int
+    timestamp: float
+    identity: dict
+
+
+def episode_window(root, episode, start, horizon, source, geometry, *, video_only=False):
     """Plan only from metadata, including an optional unpadded observation length."""
     viewpoint = source.get("viewpoint", "concat_view")
     info = read_info(root)
@@ -62,34 +73,160 @@ def episode_window(root, episode, start, horizon, source, geometry):
                         if not 2 <= length <= ep["dataset_to_index"] - ep["dataset_from_index"]:
                             raise ValueError("Invalid original episode length")
                         ep["dataset_to_index"] = ep["dataset_from_index"] + length
-    columns = ActionColumns(**source.get("columns", {}))
+    fps = float(ep["source_fps"])
+    if math.isnan(fps):
+        fps = float(info["fps"])
+    if not math.isfinite(fps) or fps <= 0:
+        raise ValueError("Source FPS must be positive and finite")
+    stride = geometry.video_stride(fps) if video_only else geometry.video_stride
+    columns = None if video_only else ActionColumns(**source.get("columns", {}))
     cameras = camera_layout(info, roles, source.get("resolution", "256"), viewpoint)
     window = plan_window(
         root,
         episode,
         start,
-        horizon,
+        max(1, (horizon - 1) * stride) if video_only else horizon,
         columns=columns,
         cameras=cameras,
         info=info,
         ep=ep,
-        block_size=geometry.actions_per_block,
-        video_stride=geometry.video_stride,
+        block_size=stride * geometry.frames_per_block if video_only else geometry.actions_per_block,
+        video_stride=stride,
+        allow_single_frame=video_only,
     )
-    fps = ep["source_fps"]
-    if math.isnan(fps):
-        fps = window.fps
-    if not math.isfinite(fps) or fps <= 0:
-        raise ValueError("Source FPS must be positive and finite")
     preprocessing = dict(
         camera_shapes={camera.key: info["features"][camera.key]["shape"] for camera in cameras},
         camera_rectangles=[dict(key=c.key, top=c.top, left=c.left, height=c.height, width=c.width) for c in cameras],
         canvas=[window.height, window.width],
-        video_stride=geometry.video_stride,
+        video_stride=stride,
         spatial_compression=geometry.spatial_compression,
         temporal_compression=geometry.temporal_compression,
     )
     return window, float(fps), preprocessing
+
+
+def make_video_sample(
+    video,
+    *,
+    source,
+    geometry,
+    tokenize,
+    caption,
+    fps,
+    history,
+    real_frames,
+    padded_frames=None,
+    image_size=None,
+):
+    """Build the same video-only prompt, steering mask, token budget and latent geometry as training."""
+    if not caption.strip() or type(history) is not int or history < 1:
+        raise ValueError("A nonempty caption and positive integer history are required")
+    if padded_frames is None:
+        if video is None:
+            raise ValueError("Provide either a video tensor or explicit padded_frames and image_size")
+        padded_frames = int(video.shape[1])
+    if image_size is None:
+        if video is None:
+            raise ValueError("Provide either a video tensor or explicit image_size")
+        image_size = tuple(video.shape[-2:])
+    if type(real_frames) is not int or not 1 <= real_frames <= padded_frames:
+        raise ValueError("Real video frames must fit in the padded video")
+    viewpoint = source.get("viewpoint", "concat_view")
+    sample = dict(
+        mode="video",
+        caption=caption,
+        source=source.get("name", "inference"),
+        viewpoint=viewpoint,
+        additional_view_description=VIEW_DESCRIPTION[viewpoint],
+        resolution=str(source.get("resolution", "256")),
+        image_size=tuple(image_size),
+        conditioning_fps=fps / geometry.video_stride(fps),
+        source_fps=fps,
+        history_blocks=history,
+        block_size=geometry.latent_block_size,
+        condition_frame_indexes_vision=[0],
+        num_valid_video_latents=num_valid_video_latents(real_frames - 1, 1, geometry.temporal_compression),
+        real_video_frames=real_frames,
+    )
+    if video is not None:
+        sample["video"] = video
+    sample["prompt"] = format_prompt(sample)
+    sample["text_token_ids"] = torch.as_tensor(tokenize(sample["prompt"]), dtype=torch.long)
+    uncond_ids = torch.as_tensor(tokenize(format_prompt(sample, unconditional=True)), dtype=torch.long)
+    if sample["text_token_ids"].ndim != 1 or uncond_ids.ndim != 1:
+        raise ValueError("tokenize must return a 1D sequence")
+    sample["text_steering_mask"] = build_text_steering_mask(sample["text_token_ids"], uncond_ids)
+    sample["token_length"] = sum(
+        video_token_layout(
+            padded_frames,
+            *sample["image_size"],
+            len(sample["text_token_ids"]),
+            temporal_compression=geometry.temporal_compression,
+            spatial_compression=geometry.spatial_compression,
+            patch_size=geometry.patch_size,
+        ).values()
+    )
+    return sample
+
+
+def read_video_teacher_window(root, episode, start, horizon, *, source, geometry, tokenize, history, prompt=None):
+    if type(horizon) is not int or horizon < 1:
+        raise ValueError("Video frame count must be a positive integer")
+    window, fps, preprocessing = episode_window(root, episode, start, horizon, source, geometry, video_only=True)
+    raw = read_window(window, **source.get("read", {}))
+    real_frames = min(horizon, 1 + window.real_intervals // window.video_stride)
+    sample = make_video_sample(
+        raw["video"],
+        source=source,
+        geometry=geometry,
+        tokenize=tokenize,
+        caption=prompt if prompt is not None else task_caption(root, raw["task_index"]),
+        fps=fps,
+        history=history,
+        real_frames=real_frames,
+    )
+    sample["timestamps"] = raw["timestamps"]
+    sample["identity"] = dict(
+        dataset=str(Path(root).resolve()), episode=episode, start=start, preprocessing=preprocessing
+    )
+    return sample
+
+
+def read_initial_video_observation(root, episode, start, horizon, *, source, geometry, prompt=None):
+    """Read exactly one timestamp/task row and one image per real camera."""
+    if type(horizon) is not int or horizon < 1:
+        raise ValueError("Video frame count must be a positive integer")
+    window, fps, preprocessing = episode_window(root, episode, start, 2, source, geometry, video_only=True)
+    values = read_rows(window.data_path, window.row_start, window.row_start + 1, ["timestamp", "task_index"])
+    timestamp = float(values["timestamp"][0])
+    image = np.zeros((3, 1, window.height, window.width), dtype=np.uint8)
+    options = source.get("read", {})
+    for camera, path, offset in zip(window.cameras, window.video_paths, window.video_offsets, strict=True):
+        crop = image[:, :, camera.top : camera.top + camera.height, camera.left : camera.left + camera.width]
+        decode_into(
+            path,
+            [timestamp + offset],
+            crop,
+            tolerance_s=options.get("tolerance_s", 1e-4),
+            threads=options.get("decode_threads", 0),
+        )
+    caption = prompt if prompt is not None else task_caption(root, int(values["task_index"][0]))
+    if not caption.strip():
+        raise ValueError("A nonempty fixed task caption is required")
+    return InitialVideoObservation(
+        torch.from_numpy(image),
+        caption,
+        fps,
+        horizon,
+        timestamp,
+        dict(
+            dataset=str(Path(root).resolve()),
+            episode=episode,
+            start=start,
+            image_size=[window.height, window.width],
+            preprocessing=preprocessing,
+        ),
+    )
 
 
 def task_caption(root, task_index):
@@ -236,7 +373,7 @@ def read_initial_observation(root, episode, start, horizon, *, source, processor
     )
 
 
-def read_npz_observation(path, *, source, processor, geometry, fps, horizon, prompt=None):
+def read_npz_observation(path, *, source, processor=None, geometry, fps, horizon, prompt=None, video_only=False):
     """Load physical state and RGB/HWC images; use native bucket/layout/bicubic resize."""
     import av
     from av.video.reformatter import Interpolation
@@ -256,10 +393,10 @@ def read_npz_observation(path, *, source, processor, geometry, fps, horizon, pro
             if image.dtype != np.uint8 or image.ndim != 3 or image.shape[-1] != 3:
                 raise ValueError(f"{key} must be RGB uint8 [H,W,3]")
             images[key] = image.copy()
-            features[key] = dict(shape=image.shape, names=["height", "width", "channels"])
-        layout = camera_layout(
-            dict(features=features), cameras, source.get("resolution", "256"), source.get("viewpoint", "concat_view")
-        )
+            features[key] = dict(dtype="video", shape=image.shape, names=["height", "width", "channels"])
+        viewpoint = source.get("viewpoint", "concat_view")
+        cameras = resolve_camera_roles(features, cameras, viewpoint, root=path)
+        layout = camera_layout(dict(features=features), cameras, source.get("resolution", "256"), viewpoint)
         canvas = np.zeros(
             (3, 1, max(c.top + c.height for c in layout), max(c.left + c.width for c in layout)), dtype=np.uint8
         )
@@ -270,6 +407,32 @@ def read_npz_observation(path, *, source, processor, geometry, fps, horizon, pro
             ).to_ndarray()
             canvas[:, 0, camera.top : camera.top + camera.height, camera.left : camera.left + camera.width] = (
                 image.transpose(2, 0, 1)
+            )
+        if video_only:
+            caption = prompt if prompt is not None else str(data["prompt"].item()) if "prompt" in data else ""
+            if not caption.strip():
+                raise ValueError("NPZ requires a nonempty fixed task prompt")
+            return InitialVideoObservation(
+                torch.from_numpy(canvas),
+                caption,
+                float(fps),
+                horizon,
+                0.0,
+                dict(
+                    input_npz=str(Path(path).resolve()),
+                    image_size=list(canvas.shape[-2:]),
+                    metadata=metadata,
+                    preprocessing=dict(
+                        camera_shapes={key: value["shape"] for key, value in features.items()},
+                        camera_rectangles=[
+                            dict(key=c.key, top=c.top, left=c.left, height=c.height, width=c.width) for c in layout
+                        ],
+                        canvas=list(canvas.shape[-2:]),
+                        video_stride=geometry.video_stride(fps),
+                        spatial_compression=geometry.spatial_compression,
+                        temporal_compression=geometry.temporal_compression,
+                    ),
+                ),
             )
         # The documented POC schema has fixed Piper validity; other inputs provide masks explicitly.
         if "state_mask" in data:

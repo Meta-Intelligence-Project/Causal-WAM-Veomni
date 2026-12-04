@@ -24,12 +24,15 @@ import torch
 from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.data.causal_cosmos3.readers.observation import (
     make_sample,
+    make_video_sample,
     read_initial_observation,
+    read_initial_video_observation,
     read_npz_observation,
     read_teacher_window,
+    read_video_teacher_window,
 )
 from veomni.data.causal_cosmos3.transforms.layout import format_prompt
-from veomni.data.causal_cosmos3.transforms.processing import ActionProcessor, Geometry
+from veomni.data.causal_cosmos3.transforms.processing import ActionProcessor, Geometry, VideoGeometry
 from veomni.data.causal_cosmos3.transforms.tokenization import build_prompt_tokenizer, tokenize_prompt
 from veomni.models import build_foundation_model
 from veomni.models.checkpoint.weights import load_model_weights
@@ -42,7 +45,14 @@ from .cosmos3_core.vae import Cosmos3VideoVAE
 from .cosmos3_transformer.configuration_cosmos3_transformer import Cosmos3Config
 
 
-__all__ = ["CausalCosmos3Pipeline", "InferenceResult", "save_result"]
+__all__ = [
+    "CausalCosmos3Pipeline",
+    "InferenceResult",
+    "save_result",
+    "video_rollout",
+    "video_rollout_pixel",
+    "video_teacher_forcing",
+]
 
 
 # Model loading
@@ -60,11 +70,19 @@ def _empty_model(config, dtype, ops_implementation=None):
     )
 
 
-def load_trained_model(checkpoint, *, config_path=None, device="cpu", dtype=torch.bfloat16, ops_implementation=None):
-    """Missing trained parameters, including action/state, are always errors."""
+def load_trained_model(
+    checkpoint, *, config_path=None, device="cpu", dtype=torch.bfloat16, ops_implementation=None, stage="action"
+):
+    """Load complete stage-matched weights; never initialize missing trained parameters."""
     checkpoint = pathlib.Path(checkpoint)
     config = Cosmos3Config.from_json_file(str(config_path or checkpoint / "config.json"))
-    if config.action_interface != "shared" or config.action_dim != 55 or config.state_dim != 55:
+    if stage not in ("action", "video"):
+        raise ValueError("Inference stage must be action or video")
+    if stage == "video" and (config.action_interface != "none" or config.state_dim != 0):
+        raise ValueError("Video inference requires action_interface=none and state_dim=0")
+    if stage == "action" and (
+        config.action_interface != "shared" or config.action_dim != 55 or config.state_dim != 55
+    ):
         raise ValueError("Causal action inference requires the trained shared 55D action/state configuration")
     model = _empty_model(config, dtype, ops_implementation)
     load_model_weights(model, str(checkpoint), init_device=device)
@@ -173,7 +191,18 @@ class CausalCosmos3Pipeline:
         self.vae, self.processor, self.tokenize = vae, processor, tokenize
         self.config, self.device = copy.deepcopy(config), torch.device(device)
         self.source = self.config["source"]
-        self.geometry = Geometry(**config.get("geometry", {}))
+        self.stage = config.get("stage", "action")
+        if self.stage not in ("action", "video"):
+            raise ValueError("Inference stage must be action or video")
+        feedback_mode = config.get("feedback_mode", "latent")
+        if feedback_mode not in ("latent", "pixel"):
+            raise ValueError("feedback_mode must be 'latent' or 'pixel'")
+        if self.stage == "action" and feedback_mode != "latent":
+            raise ValueError("Action rollout only supports feedback_mode='latent'")
+        self.feedback_mode = feedback_mode
+        self.config["stage"] = self.stage
+        self.config["feedback_mode"] = self.feedback_mode
+        self.geometry = (VideoGeometry if self.stage == "video" else Geometry)(**config.get("geometry", {}))
         options = self.config.setdefault("sampling", {})
         enable_cfg = options.get("enable_cfg", False)
         if type(enable_cfg) is not bool:
@@ -239,12 +268,30 @@ class CausalCosmos3Pipeline:
         txt_steering_scale = float(txt_steering_scale)
         txt_steering_min_timestep = float(txt_steering_min_timestep)
         txt_steering_max_timestep = float(txt_steering_max_timestep)
+        txt_steering_layer_range = (
+            getattr(model.config, "txt_steering_layer_range", None)
+            if options.get("txt_steering_layer_range") is None
+            else options["txt_steering_layer_range"]
+        )
+        if txt_steering_layer_range is not None:
+            num_layers = getattr(model.config, "num_hidden_layers", None)
+            if (
+                not isinstance(txt_steering_layer_range, (list, tuple))
+                or len(txt_steering_layer_range) != 2
+                or any(isinstance(v, bool) or not isinstance(v, int) for v in txt_steering_layer_range)
+                or txt_steering_layer_range[0] < 0
+                or txt_steering_layer_range[0] >= txt_steering_layer_range[1]
+                or (num_layers is not None and txt_steering_layer_range[1] > num_layers)
+            ):
+                raise ValueError("txt_steering_layer_range must be None or valid [start, end) layer ints")
+            txt_steering_layer_range = [int(txt_steering_layer_range[0]), int(txt_steering_layer_range[1])]
         options.update(
             enable_txt_steering=enable_txt_steering,
             txt_steering_method=txt_steering_method,
             txt_steering_scale=txt_steering_scale,
             txt_steering_min_timestep=txt_steering_min_timestep,
             txt_steering_max_timestep=txt_steering_max_timestep,
+            txt_steering_layer_range=txt_steering_layer_range,
         )
         negative_prompt = options.get("negative_prompt")
         if negative_prompt is not None and not isinstance(negative_prompt, str):
@@ -263,6 +310,11 @@ class CausalCosmos3Pipeline:
         self.history = options.get("history", 32)
         if type(self.history) is not int or self.history < 1:
             raise ValueError("history must be a positive integer")
+        truncate_history = options.get("truncate_history", False if self.stage == "video" else True)
+        if type(truncate_history) is not bool:
+            raise ValueError("sampling.truncate_history must be a boolean")
+        self.truncate_history = truncate_history
+        options["truncate_history"] = truncate_history
         self.sampling_options = dict(
             steps=options.get("steps", 20),
             shift=float(options.get("shift", 1.0)),
@@ -278,6 +330,7 @@ class CausalCosmos3Pipeline:
             txt_steering_scale=txt_steering_scale,
             txt_steering_min_timestep=txt_steering_min_timestep,
             txt_steering_max_timestep=txt_steering_max_timestep,
+            txt_steering_layer_range=txt_steering_layer_range,
             fixed_step_sampler_config=fixed_step,
             seed=options.get("seed", 42),
             attention_backend=config.get("attention_backend", "grouped"),
@@ -296,18 +349,24 @@ class CausalCosmos3Pipeline:
     def from_pretrained(cls, checkpoint, config):
         device = config.get("device", "cpu")
         dtype = getattr(torch, config.get("dtype", "bfloat16"))
+        stage = config.get("stage", "action")
         model = load_trained_model(
             checkpoint,
             config_path=config.get("model_config"),
             device=device,
             dtype=dtype,
             ops_implementation=config.get("ops_implementation"),
+            stage=stage,
         )
         vae = Cosmos3VideoVAE(config["vae"], device=device, dtype=dtype)
-        processor = ActionProcessor(
-            config["statistics"],
-            state_mapping=config["source"].get("state_mapping"),
-            action_mapping=config["source"].get("action_mapping"),
+        processor = (
+            None
+            if stage == "video"
+            else ActionProcessor(
+                config["statistics"],
+                state_mapping=config["source"].get("state_mapping"),
+                action_mapping=config["source"].get("action_mapping"),
+            )
         )
         tokenizer = build_prompt_tokenizer(config["tokenizer"])
         pipe = cls(model, vae, processor, partial(tokenize_prompt, tokenizer=tokenizer), config, device=device)
@@ -317,7 +376,24 @@ class CausalCosmos3Pipeline:
         }
         return pipe
 
-    def teacher_forcing(self, dataset, episode, start, horizon, *, task="policy", prompt=None):
+    def teacher_forcing(self, dataset, episode, start, horizon, *, task=None, prompt=None):
+        if self.stage == "video":
+            if task not in (None, "video"):
+                raise ValueError("Video inference supports task=video")
+            if type(horizon) is not int or horizon < 1:
+                raise ValueError("Video frame count must be a positive integer")
+            sample = read_video_teacher_window(
+                dataset,
+                episode,
+                start,
+                horizon,
+                source=self.source,
+                geometry=self.geometry,
+                tokenize=self.tokenize,
+                history=self.history,
+                prompt=prompt,
+            )
+            return video_teacher_forcing(self, sample)
         sample = read_teacher_window(
             dataset,
             episode,
@@ -327,7 +403,7 @@ class CausalCosmos3Pipeline:
             processor=self.processor,
             geometry=self.geometry,
             tokenize=self.tokenize,
-            task=task,
+            task=task or "policy",
             history=self.history,
             prompt=prompt,
         )
@@ -336,14 +412,33 @@ class CausalCosmos3Pipeline:
     def rollout(self, *, dataset=None, input_npz=None, episode=0, start=0, horizon=32, fps=None, prompt=None):
         if (dataset is None) == (input_npz is None):
             raise ValueError("Choose exactly one dataset or initial NPZ input")
-        common = dict(source=self.source, processor=self.processor, geometry=self.geometry, prompt=prompt)
+        if self.stage == "video" and (type(horizon) is not int or horizon < 1):
+            raise ValueError("Video frame count must be a positive integer")
+        common = dict(source=self.source, geometry=self.geometry, prompt=prompt)
         if input_npz is not None:
             if fps is None:
                 raise ValueError("An initial NPZ requires explicit --fps")
-            initial = read_npz_observation(input_npz, fps=fps, horizon=horizon, **common)
+            initial = read_npz_observation(
+                input_npz,
+                fps=fps,
+                horizon=horizon,
+                processor=self.processor,
+                video_only=self.stage == "video",
+                **common,
+            )
         else:
-            initial = read_initial_observation(dataset, episode, start, horizon, **common)
-        result = rollout(self, initial)
+            if self.stage == "video":
+                initial = read_initial_video_observation(dataset, episode, start, horizon, **common)
+            else:
+                initial = read_initial_observation(
+                    dataset, episode, start, horizon, processor=self.processor, **common
+                )
+        if self.stage == "video":
+            result = (
+                video_rollout_pixel(self, initial) if self.feedback_mode == "pixel" else video_rollout(self, initial)
+            )
+        else:
+            result = rollout(self, initial)
         self.last_input_identity = initial.identity
         return result
 
@@ -375,6 +470,7 @@ def sample_block(
     txt_steering_scale=None,
     txt_steering_min_timestep=None,
     txt_steering_max_timestep=None,
+    txt_steering_layer_range=None,
     fixed_step_sampler_config=None,
     seed=42,
     seed_block=None,
@@ -412,6 +508,19 @@ def sample_block(
             if isinstance(raw, bool) or not isinstance(raw, (int, float)) or not math.isfinite(raw):
                 raise ValueError(f"{key} must be a finite number")
             txt_steering_overrides[key] = float(raw)
+    if txt_steering_layer_range is not None:
+        if (
+            not isinstance(txt_steering_layer_range, (list, tuple))
+            or len(txt_steering_layer_range) != 2
+            or any(isinstance(v, bool) or not isinstance(v, int) for v in txt_steering_layer_range)
+            or txt_steering_layer_range[0] < 0
+            or txt_steering_layer_range[0] >= txt_steering_layer_range[1]
+        ):
+            raise ValueError("txt_steering_layer_range must be None or valid [start, end) layer ints")
+        txt_steering_overrides["txt_steering_layer_range"] = [
+            int(txt_steering_layer_range[0]),
+            int(txt_steering_layer_range[1]),
+        ]
     if txt_steering_overrides:
         eff_scale = txt_steering_overrides.get(
             "txt_steering_scale", float(getattr(model.config, "txt_steering_scale", 1.3))
@@ -438,35 +547,54 @@ def sample_block(
     ):
         raise ValueError("guidance_interval must be finite nonnegative [lo, hi] in model time with lo < hi")
     video = sample["video_latents"].float()
-    action = sample["action"].to(video.device).float()
+    has_action = sample.get("mode") != "video"
+    action = sample["action"].to(video.device).float() if has_action else None
     size = sample["block_size"]
     start, stop = 1 + block * size, min(1 + (block + 1) * size, video.shape[1])
     if block < 0 or start >= stop:
         raise ValueError("Requested prediction block is outside the sample")
-    channels = sample["action_mask"].to(video.device).bool().expand_as(action)
     vm = torch.zeros_like(video, dtype=torch.bool)
     vm[:, start:stop] = True
     vm[:, sample["condition_frame_indexes_vision"]] = False
-    af = torch.as_tensor(sample["action_frame_ids"], device=video.device)
-    am = ((af >= start) & (af < stop))[:, None] & channels
-    am[sample["condition_frame_indexes_action"]] = False
-    active = torch.cat((vm.flatten(), am.flatten()))
-    reference = torch.cat((video.flatten(), action.masked_fill(~channels, 0).flatten()))
+    tensors = dict(video=video)
+    masks, references = [vm.flatten()], [video.flatten()]
+    channels = am = None
+    if has_action:
+        channels = sample["action_mask"].to(video.device).bool().expand_as(action)
+        af = torch.as_tensor(sample["action_frame_ids"], device=video.device)
+        am = ((af >= start) & (af < stop))[:, None] & channels
+        am[sample["condition_frame_indexes_action"]] = False
+        tensors["action"] = action
+        masks.append(am.flatten())
+        references.append(action.masked_fill(~channels, 0).flatten())
+    active, reference = torch.cat(masks), torch.cat(references)
     sid = block if seed_block is None else seed_block
-    seeds = {name: noise_seed(seed, sid, name) for name in ("video", "action")}
+    seeds = {name: noise_seed(seed, sid, name) for name in tensors}
     if initial_noise is None:
         noises = [
             torch.randn(t.shape, generator=torch.Generator(device=t.device).manual_seed(seeds[name]), device=t.device)
-            for name, t in (("video", video), ("action", action))
+            for name, t in tensors.items()
         ]
     else:
-        noises = [initial_noise[name].to(device=video.device, dtype=torch.float32) for name in ("video", "action")]
-        if any(n.shape != t.shape for n, t in zip(noises, (video, action), strict=True)):
+        noises = [initial_noise[name].to(device=video.device, dtype=torch.float32) for name in tensors]
+        if any(n.shape != t.shape for n, t in zip(noises, tensors.values(), strict=True)):
             raise ValueError("Initial noise shapes must match video/action")
     latent = torch.where(active, torch.cat([n.flatten() for n in noises]), reference)
+
+    def _pack_result(current, diagnostics=None):
+        output = dict(
+            video_latents=current[: video.numel()].reshape_as(video),
+            seeds=seeds,
+            cfg_diagnostics=diagnostics,
+        )
+        if has_action:
+            output["action"] = current[video.numel() :].reshape_as(action).masked_fill(~channels, 0)
+        return output
+
     if not active.any():
-        return dict(video_latents=video.clone(), action=action.masked_fill(~channels, 0), seeds=seeds)
-    cfg_enabled = (vg != 1.0 or ag != 1.0) if enable_cfg is None else (enable_cfg and (vg != 1.0 or ag != 1.0))
+        return _pack_result(reference.clone())
+    has_guided_scale = (vg != 1.0 or ag != 1.0) if has_action else (vg != 1.0)
+    cfg_enabled = has_guided_scale if enable_cfg is None else (enable_cfg and has_guided_scale)
     if cfg_enabled and negative_text_ids is None:
         if tokenize is None:
             raise ValueError("CFG requires explicit negative/empty-prompt token IDs or a tokenize callback")
@@ -486,18 +614,24 @@ def sample_block(
         inputs, spans, _ = pack_model_inputs(
             [branch],
             [current[:v_len].reshape_as(video)],
-            [current[v_len:].reshape_as(action)],
+            [current[v_len:].reshape_as(action)] if has_action else None,
             timesteps=[frame_times],
+            has_action=has_action,
             patch_size=model.config.patch_size,
             **(position_options or {}),
         )
         for key in ("video_tokens", "action_tokens", "state_tokens"):
-            inputs[key] = inputs[key].to(dtype=dtype)
-        inputs["action_tokens"] = inputs["action_tokens"].masked_fill(~inputs["action_mask"], 0)
+            if key in inputs:
+                inputs[key] = inputs[key].to(dtype=dtype)
+        if has_action:
+            inputs["action_tokens"] = inputs["action_tokens"].masked_fill(~inputs["action_mask"], 0)
         outputs = model(**inputs, attention_backend=attention_backend, **txt_steering_overrides)
         pred_v = unpatchify_video(outputs.video[spans[0].current_video_rows], video.shape, model.config.patch_size)
-        pred_a = outputs.action[spans[0].action_rows].masked_fill(~channels, 0)
-        return torch.cat((pred_v.float().flatten(), pred_a.float().flatten())).masked_fill(~active, 0)
+        predictions = [pred_v.float().flatten()]
+        if has_action:
+            pred_a = outputs.action[spans[0].action_rows].masked_fill(~channels, 0)
+            predictions.append(pred_a.float().flatten())
+        return torch.cat(predictions).masked_fill(~active, 0)
 
     if fixed_step_sampler_config is None:
         scheduler = FlowUniPCMultistepScheduler(num_train_timesteps=1000, shift=1.0, use_dynamic_shifting=False)
@@ -510,11 +644,12 @@ def sample_block(
     timesteps_cpu = scheduler.timesteps.detach().float().cpu().tolist()
     collect_video_diag = collect_action_diag = False
     if cfg_diagnostics and cfg_enabled:
-        has_active_video, has_active_action = (
-            bool(x) for x in torch.stack((vm.any(), am.any())).cpu().tolist()
-        )
-        collect_video_diag = has_active_video
-        collect_action_diag = has_active_action
+        if has_action:
+            has_active_video, has_active_action = (bool(x) for x in torch.stack((vm.any(), am.any())).cpu().tolist())
+            collect_video_diag = has_active_video
+            collect_action_diag = has_active_action
+        else:
+            collect_video_diag = bool(vm.any().cpu().item())
     pending_cfg_steps = []
     for timestep, timestep_val in zip(scheduler.timesteps, timesteps_cpu, strict=True):
         current = torch.where(active, latent, reference)
@@ -528,10 +663,14 @@ def sample_block(
             vel_v, stats_v = _apply_cfg_modality(
                 conditional[:v_len], unconditional[:v_len], vg, cfg_norm_rho, collect_video_diag
             )
-            vel_a, stats_a = _apply_cfg_modality(
-                conditional[v_len:], unconditional[v_len:], ag, cfg_norm_rho, collect_action_diag
-            )
-            velocity = torch.cat((vel_v, vel_a))
+            if has_action:
+                vel_a, stats_a = _apply_cfg_modality(
+                    conditional[v_len:], unconditional[v_len:], ag, cfg_norm_rho, collect_action_diag
+                )
+                velocity = torch.cat((vel_v, vel_a))
+            else:
+                stats_a = None
+                velocity = vel_v
             if cfg_diagnostics:
                 pending_cfg_steps.append((timestep_val, stats_v, stats_a))
         latent = scheduler.step(velocity, timestep, current.unsqueeze(0), return_dict=False, **step_options)[0]
@@ -562,12 +701,7 @@ def sample_block(
         if cfg_step_records
         else None
     )
-    return dict(
-        video_latents=latent[:v_len].reshape_as(video),
-        action=latent[v_len:].reshape_as(action).masked_fill(~channels, 0),
-        seeds=seeds,
-        cfg_diagnostics=diagnostics_payload,
-    )
+    return _pack_result(latent, diagnostics_payload)
 
 
 # Teacher forcing and rollout
@@ -576,9 +710,9 @@ def sample_block(
 @dataclass
 class InferenceResult:
     video: torch.Tensor
-    actions: torch.Tensor
-    action_mask: torch.Tensor
-    action_timestamps: torch.Tensor
+    actions: torch.Tensor | None
+    action_mask: torch.Tensor | None
+    action_timestamps: torch.Tensor | None
     video_timestamps: torch.Tensor
     semantics: str
     blocks: list[dict] = field(default_factory=list)
@@ -652,9 +786,7 @@ def teacher_forcing(pipe, sample):
     )
 
 
-def rollout_sample(
-    initial, state, latent_history, *, source, processor, geometry, tokenize, history_blocks, valid
-):
+def rollout_sample(initial, state, latent_history, *, source, processor, geometry, tokenize, history_blocks, valid):
     """Build synthetic unknown targets directly from historical video latents."""
     latent_block = geometry.actions_per_block // geometry.actions_per_latent
     if latent_history.ndim != 4 or latent_history.shape[1] < 1:
@@ -745,7 +877,9 @@ def rollout(pipe, initial):
             raise ValueError("Nonfinite generated video latents")
         full_latents.append(added_latents.cpu())
         latent_history = torch.cat((latent_history, added_latents), dim=1)
-        latent_history = latent_history[:, -history_latent_limit:].contiguous()
+        if getattr(pipe, "truncate_history", True):
+            latent_history = latent_history[:, -history_latent_limit:]
+        latent_history = latent_history.contiguous()
         step_seconds = time.monotonic() - begin + (encode_seconds if index == 0 else 0.0)
         record = dict(
             block=index,
@@ -785,6 +919,236 @@ def rollout(pipe, initial):
         "model_only_open_loop_action_as_state_latent_feedback",
         records,
         video_fps=initial.fps / pipe.geometry.video_stride,
+        identity=initial.identity,
+    )
+
+
+@torch.no_grad()
+def video_teacher_forcing(pipe, sample):
+    """Generate video blocks with measured history, without any action/state input."""
+    encoded = pipe.vae.encode_pack([sample])[0]
+    encoded["video_latents"] = encoded["video_latents"].to(pipe.device)
+    size, real = pipe.geometry.frames_per_block, sample["real_video_frames"]
+    videos, records = [sample["video"][:, :1].cpu()], []
+    for index, start in enumerate(range(1, real, size)):
+        begin = time.monotonic()
+        valid = min(size, real - start)
+        generated = sample_block(pipe.model, encoded, index, seed_block=index, **pipe.sampling_options)
+        pixels = pipe.vae.decode(generated["video_latents"])
+        videos.append(pixels[:, start : start + valid])
+        record = dict(
+            block=index,
+            valid_frames=valid,
+            seeds=generated["seeds"],
+            history_blocks=min(1 + index * pipe.geometry.latent_block_size, pipe.history),
+            input_pixel_frames=sample["video"].shape[1],
+            latent_shape=list(encoded["video_latents"].shape),
+            temporal_padding_frames=max(0, start + size - real),
+            seconds=time.monotonic() - begin,
+            feedback="measured video history",
+        )
+        if generated.get("cfg_diagnostics") is not None:
+            record["cfg_diagnostics"] = generated["cfg_diagnostics"]
+        records.append(record)
+    video = torch.cat(videos, dim=1)
+    return InferenceResult(
+        video,
+        None,
+        None,
+        None,
+        _times(real, sample["conditioning_fps"], 1, float(sample["timestamps"][0])),
+        "teacher_forcing_video_measured_history",
+        records,
+        ground_truth_video=sample["video"][:, :real].cpu(),
+        reconstruction=pipe.vae.decode(encoded["video_latents"])[:, :real],
+        video_fps=sample["conditioning_fps"],
+        identity=sample.get("identity", {}),
+    )
+
+
+def video_rollout_sample(initial, latent_history, *, source, geometry, tokenize, history_blocks, valid):
+    """Build video-only unknown target latents directly from historical video latents."""
+    latent_block = geometry.latent_block_size
+    size = geometry.frames_per_block
+    if latent_history.ndim != 4 or latent_history.shape[1] < 1:
+        raise ValueError("Latent history must be a [C, T, H, W] tensor with at least the initial latent")
+    context, remainder = divmod(latent_history.shape[1] - 1, latent_block)
+    if remainder or not 1 <= valid <= size:
+        raise ValueError("Latent history must end on a complete video-block boundary")
+    padded_frames = 1 + (context + 1) * size
+    real_frames = 1 + context * size + valid
+    sample = make_video_sample(
+        None,
+        source=source,
+        geometry=geometry,
+        tokenize=tokenize,
+        caption=initial.caption,
+        fps=initial.fps,
+        history=history_blocks,
+        real_frames=real_frames,
+        padded_frames=padded_frames,
+        image_size=tuple(initial.image.shape[-2:]),
+    )
+    future_latents = latent_history.new_zeros((latent_history.shape[0], latent_block, *latent_history.shape[2:]))
+    sample["video_latents"] = torch.cat((latent_history, future_latents), dim=1)
+    sample["condition_frame_indexes_vision"] = list(range(1 + context * latent_block))
+    return sample, context
+
+
+@torch.no_grad()
+def video_rollout(pipe, initial):
+    """Encode initial frame once, feed generated video latents directly, and decode once at the end."""
+    size = pipe.geometry.frames_per_block
+    latent_block = pipe.geometry.latent_block_size
+    context_limit = (pipe.history + latent_block - 1) // latent_block
+    history_latent_limit = 1 + context_limit * latent_block
+    initial_image = initial.image.cpu().clone()
+    if initial_image.ndim != 4 or initial_image.shape[:2] != (3, 1):
+        raise ValueError("Initial video rollout observation requires a single RGB frame [3, 1, H, W]")
+    fps = initial.fps / pipe.geometry.video_stride(initial.fps)
+    if initial.horizon == 1:
+        return InferenceResult(
+            initial_image,
+            None,
+            None,
+            None,
+            _times(1, fps, 1, initial.timestamp),
+            "video_open_loop_latent_feedback",
+            [],
+            video_fps=fps,
+            identity=initial.identity,
+        )
+    encode_begin = time.monotonic()
+    initial_latent = pipe.vae.encode_pack([{"video": initial_image}])[0]["video_latents"].to(pipe.device)
+    encode_seconds = time.monotonic() - encode_begin
+    if initial_latent.ndim != 4 or initial_latent.shape[1] != 1:
+        raise ValueError("Encoded initial observation must contain exactly one video latent frame")
+    latent_history = initial_latent
+    full_latents = [initial_latent.cpu()]
+    records = []
+    for index, start in enumerate(range(1, initial.horizon, size)):
+        begin = time.monotonic()
+        valid = min(size, initial.horizon - start)
+        sample, context = video_rollout_sample(
+            initial,
+            latent_history,
+            source=pipe.source,
+            geometry=pipe.geometry,
+            tokenize=pipe.tokenize,
+            history_blocks=pipe.history,
+            valid=valid,
+        )
+        generated = sample_block(pipe.model, sample, context, seed_block=index, **pipe.sampling_options)
+        added_latents = generated["video_latents"][:, -latent_block:]
+        if not torch.isfinite(added_latents).all():
+            raise ValueError("Nonfinite generated video latents")
+        full_latents.append(added_latents.cpu())
+        truncate_history = getattr(pipe, "truncate_history", False)
+        latent_history = torch.cat((latent_history, added_latents), dim=1)
+        if truncate_history:
+            latent_history = latent_history[:, -history_latent_limit:]
+        latent_history = latent_history.contiguous()
+        step_seconds = time.monotonic() - begin + (encode_seconds if index == 0 else 0.0)
+        record = dict(
+            block=index,
+            valid_frames=valid,
+            seeds=generated["seeds"],
+            history_blocks=min(1 + context * latent_block, pipe.history),
+            context_blocks=context,
+            truncate_history=truncate_history,
+            history_latent_frames=latent_history.shape[1],
+            history_pixel_frames=1 + (latent_history.shape[1] - 1) * pipe.geometry.temporal_compression,
+            latent_shape=list(sample["video_latents"].shape),
+            temporal_padding_frames=size - valid,
+            seconds=step_seconds,
+            feedback="generated video latents",
+        )
+        if generated.get("cfg_diagnostics") is not None:
+            record["cfg_diagnostics"] = generated["cfg_diagnostics"]
+        records.append(record)
+    decode_begin = time.monotonic()
+    pixels = pipe.vae.decode(torch.cat(full_latents, dim=1))
+    decode_seconds = time.monotonic() - decode_begin
+    if records:
+        records[-1]["vae_decode_seconds"] = decode_seconds
+        records[-1]["seconds"] += decode_seconds
+    if pixels.shape != (3, 1 + len(records) * size, *initial_image.shape[-2:]):
+        raise ValueError("Decoded pixels do not match the native input geometry")
+    video = torch.cat((initial_image, pixels[:, 1 : initial.horizon]), dim=1)
+    return InferenceResult(
+        video,
+        None,
+        None,
+        None,
+        _times(video.shape[1], fps, 1, initial.timestamp),
+        "video_open_loop_latent_feedback",
+        records,
+        video_fps=fps,
+        identity=initial.identity,
+    )
+
+
+@torch.no_grad()
+def video_rollout_pixel(pipe, initial):
+    """Feed generated uint8 pixels back through the VAE, reading no future observations."""
+    size = pipe.geometry.frames_per_block
+    latent_block = pipe.geometry.latent_block_size
+    context_limit = (pipe.history + latent_block - 1) // latent_block
+    history_pixel_limit = 1 + context_limit * size
+    history = initial.image.cpu().clone()
+    videos, records = [history.clone()], []
+    for index, start in enumerate(range(1, initial.horizon, size)):
+        begin = time.monotonic()
+        valid = min(size, initial.horizon - start)
+        context = (history.shape[1] - 1) // size
+        future = torch.zeros((3, size, *history.shape[-2:]), dtype=torch.uint8)
+        sample = make_video_sample(
+            torch.cat((history, future), dim=1),
+            source=pipe.source,
+            geometry=pipe.geometry,
+            tokenize=pipe.tokenize,
+            caption=initial.caption,
+            fps=initial.fps,
+            history=pipe.history,
+            real_frames=history.shape[1] + valid,
+        )
+        sample["condition_frame_indexes_vision"] = list(range(1 + context * latent_block))
+        encoded = pipe.vae.encode_pack([sample])[0]
+        encoded["video_latents"] = encoded["video_latents"].to(pipe.device)
+        generated = sample_block(pipe.model, encoded, context, seed_block=index, **pipe.sampling_options)
+        pixels = pipe.vae.decode(generated["video_latents"])
+        if pixels.shape != (3, history.shape[1] + size, *history.shape[-2:]):
+            raise ValueError("Decoded pixels do not match the native input geometry")
+        added = pixels[:, -size:]
+        videos.append(added[:, :valid])
+        history = torch.cat((history, added), dim=1)[:, -history_pixel_limit:].contiguous()
+        record = dict(
+            block=index,
+            valid_frames=valid,
+            seeds=generated["seeds"],
+            history_blocks=min(1 + context * latent_block, pipe.history),
+            context_blocks=context,
+            history_pixel_frames=history.shape[1],
+            input_pixel_frames=sample["video"].shape[1],
+            latent_shape=list(encoded["video_latents"].shape),
+            temporal_padding_frames=size - valid,
+            seconds=time.monotonic() - begin,
+            feedback="generated uint8 video pixels",
+        )
+        if generated.get("cfg_diagnostics") is not None:
+            record["cfg_diagnostics"] = generated["cfg_diagnostics"]
+        records.append(record)
+    video = torch.cat(videos, dim=1)
+    fps = initial.fps / pipe.geometry.video_stride(initial.fps)
+    return InferenceResult(
+        video,
+        None,
+        None,
+        None,
+        _times(video.shape[1], fps, 1, initial.timestamp),
+        "video_open_loop_pixel_feedback",
+        records,
+        video_fps=fps,
         identity=initial.identity,
     )
 
@@ -843,15 +1207,16 @@ def save_result(result, output, *, config, checkpoint, identity, loading_report=
     output.mkdir(parents=True, exist_ok=True)
     if (output / "run.json").exists():
         raise FileExistsError(f"Inference output already exists: {output}")
-    arrays = dict(
-        actions=result.actions.numpy(),
-        action_mask=result.action_mask.numpy(),
-        action_timestamps=result.action_timestamps.numpy(),
-        video_timestamps=result.video_timestamps.numpy(),
-    )
-    if result.ground_truth_actions is not None:
-        arrays["ground_truth_actions"] = result.ground_truth_actions.numpy()
-    np.savez_compressed(output / "actions.npz", **arrays)
+    arrays = dict(video_timestamps=result.video_timestamps.numpy())
+    if result.actions is not None:
+        arrays.update(
+            actions=result.actions.numpy(),
+            action_mask=result.action_mask.numpy(),
+            action_timestamps=result.action_timestamps.numpy(),
+        )
+        if result.ground_truth_actions is not None:
+            arrays["ground_truth_actions"] = result.ground_truth_actions.numpy()
+    np.savez_compressed(output / ("actions.npz" if result.actions is not None else "video.npz"), **arrays)
     fps = result.video_fps
     if fps is None and result.video.shape[1] > 1:
         fps = 1 / float(result.video_timestamps[1] - result.video_timestamps[0])
@@ -861,13 +1226,14 @@ def save_result(result, output, *, config, checkpoint, identity, loading_report=
     for name, video in (("ground_truth", result.ground_truth_video), ("vae_reconstruction", result.reconstruction)):
         if video is not None:
             write_video(output / f"{name}.mp4", video, fps)
-    action_plot(
-        output / "actions.svg",
-        arrays["actions"],
-        arrays["action_mask"],
-        arrays["action_timestamps"],
-        arrays.get("ground_truth_actions"),
-    )
+    if result.actions is not None:
+        action_plot(
+            output / "actions.svg",
+            arrays["actions"],
+            arrays["action_mask"],
+            arrays["action_timestamps"],
+            arrays.get("ground_truth_actions"),
+        )
     (output / "blocks.jsonl").write_text("".join(json.dumps(block, allow_nan=False) + "\n" for block in result.blocks))
     metadata = dict(
         semantics=result.semantics,
@@ -875,7 +1241,7 @@ def save_result(result, output, *, config, checkpoint, identity, loading_report=
         config=config,
         identity={**identity, **result.identity},
         weight_loading=loading_report,
-        valid_actions=len(result.actions),
+        valid_actions=0 if result.actions is None else len(result.actions),
         video_frames=result.video.shape[1],
         image_size=list(result.video.shape[-2:]),
         video_fps=fps,

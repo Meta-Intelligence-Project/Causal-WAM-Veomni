@@ -46,6 +46,7 @@ class Cosmos3Config(PretrainedConfig):
         txt_steering_scale=1.3,
         txt_steering_min_timestep=250.0,
         txt_steering_max_timestep=1000.0,
+        txt_steering_layer_range=None,
         **kwargs,
     ):
         kwargs.setdefault("tie_word_embeddings", False)
@@ -84,6 +85,7 @@ class Cosmos3Config(PretrainedConfig):
         self.txt_steering_scale = txt_steering_scale
         self.txt_steering_min_timestep = txt_steering_min_timestep
         self.txt_steering_max_timestep = txt_steering_max_timestep
+        self.txt_steering_layer_range = txt_steering_layer_range
         self._validate_txt_steering()
         # 本次加载的筛选与补初始化规则，由 _WeightAudit 消费。
         self.weight_loading = {} if weight_loading is None else weight_loading
@@ -132,6 +134,23 @@ class Cosmos3Config(PretrainedConfig):
         self.txt_steering_scale = float(self.txt_steering_scale)
         self.txt_steering_min_timestep = float(self.txt_steering_min_timestep)
         self.txt_steering_max_timestep = float(self.txt_steering_max_timestep)
+        if self.txt_steering_layer_range is not None:
+            if (
+                not isinstance(self.txt_steering_layer_range, (list, tuple))
+                or len(self.txt_steering_layer_range) != 2
+                or any(isinstance(v, bool) or not isinstance(v, int) for v in self.txt_steering_layer_range)
+                or not 0
+                <= self.txt_steering_layer_range[0]
+                < self.txt_steering_layer_range[1]
+                <= self.num_hidden_layers
+            ):
+                raise ValueError(
+                    f"txt_steering_layer_range must be None or [start, end) ints within [0, {self.num_hidden_layers}]"
+                )
+            self.txt_steering_layer_range = [
+                int(self.txt_steering_layer_range[0]),
+                int(self.txt_steering_layer_range[1]),
+            ]
 
     def update(self, config_dict):
         super().update(config_dict)

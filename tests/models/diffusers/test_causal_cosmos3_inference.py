@@ -1,7 +1,6 @@
 """Inference contracts: causality, frozen conditions, CFG and physical feedback."""
 
 import copy
-import math
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -853,7 +852,10 @@ def test_inference_txt_steering_inherits_checkpoint_and_supports_runtime_overrid
 
     # Real make_sample attaches command-only text_steering_mask and clears it on the unconditional CFG pass.
     initial, processor, source = feedback_fixture()
-    byte_tokenize = lambda text: [1] + list(text.encode()) + [2]
+
+    def byte_tokenize(text):
+        return [1] + list(text.encode()) + [2]
+
     real_sample, _ = inference.rollout_sample(
         initial,
         initial.state,
@@ -999,9 +1001,7 @@ def test_soft_cfg_norm_interpolation_diagnostics_and_cli_parsing(tmp_path, monke
         torch.testing.assert_close(
             out["video_latents"][:, 1:], torch.full_like(noise["video"][:, 1:], -0.5 * 4.0 * scale_v)
         )
-        torch.testing.assert_close(
-            out["action"][:, 0], torch.full_like(noise["action"][:, 0], -0.5 * 9.0 * scale_a)
-        )
+        torch.testing.assert_close(out["action"][:, 0], torch.full_like(noise["action"][:, 0], -0.5 * 9.0 * scale_a))
         diag = out["cfg_diagnostics"]
         assert diag is not None and diag["normalize_cfg_rho"] == rho and diag["guided_steps"] == 1
         assert diag["action"]["cond_diff_cosine"] == pytest.approx(1.0, abs=1e-6)
@@ -1139,7 +1139,9 @@ def test_soft_cfg_norm_interpolation_diagnostics_and_cli_parsing(tmp_path, monke
         return pipe
 
     monkeypatch.setattr(inference.CausalCosmos3Pipeline, "from_pretrained", staticmethod(fake_build))
-    monkeypatch.setattr(inference, "save_result", lambda result, output, **kwargs: resolved_cli.append(kwargs["config"]))
+    monkeypatch.setattr(
+        inference, "save_result", lambda result, output, **kwargs: resolved_cli.append(kwargs["config"])
+    )
     base_argv = [
         "inference",
         "--config",
@@ -1158,7 +1160,10 @@ def test_soft_cfg_norm_interpolation_diagnostics_and_cli_parsing(tmp_path, monke
     ):
         monkeypatch.setattr(sys, "argv", [*base_argv, *extra, "--output", str(tmp_path / f"rho_{idx}")])
         cli.main()
-    assert resolved_cli[0]["sampling"]["normalize_cfg"] is True and resolved_cli[0]["sampling"]["cfg_diagnostics"] is False
+    assert (
+        resolved_cli[0]["sampling"]["normalize_cfg"] is True
+        and resolved_cli[0]["sampling"]["cfg_diagnostics"] is False
+    )
     assert resolved_cli[1]["sampling"]["normalize_cfg"] is False
     assert resolved_cli[2]["sampling"]["normalize_cfg"] == 0.5
     assert resolved_cli[3]["sampling"]["normalize_cfg"] is True
@@ -1166,3 +1171,307 @@ def test_soft_cfg_norm_interpolation_diagnostics_and_cli_parsing(tmp_path, monke
     monkeypatch.setattr(sys, "argv", [*base_argv, "--normalize-cfg", "1.5", "--output", str(tmp_path / "bad_rho")])
     with pytest.raises(SystemExit):
         cli.main()
+
+
+class VideoVelocity(torch.nn.Module):
+    def __init__(self):
+        super().__init__()
+        self.weight = torch.nn.Parameter(torch.zeros(()))
+        self.config = SimpleNamespace(patch_size=2)
+        self.calls = []
+
+    def forward(self, **inputs):
+        assert not {"action_tokens", "state_tokens", "action_mask", "state_mask"} & inputs.keys()
+        value = float(inputs["input_ids"][0])
+        self.calls.append((value, inputs["video_timesteps"].clone()))
+        return SimpleNamespace(video=torch.full_like(inputs["video_tokens"], value), action=None)
+
+
+class VideoVAE:
+    def __init__(self):
+        self.seen = []
+        self.decoded = 0
+
+    def encode_pack(self, samples):
+        self.seen.extend(copy.deepcopy(samples))
+        return [
+            {
+                **{key: value for key, value in sample.items() if key != "video"},
+                "video_latents": torch.full(
+                    (
+                        2,
+                        1 + (sample["video"].shape[1] - 1) // 4,
+                        sample["video"].shape[2] // 16,
+                        sample["video"].shape[3] // 16,
+                    ),
+                    float(len(self.seen)),
+                ),
+            }
+            for sample in samples
+        ]
+
+    def decode(self, latents):
+        self.decoded += 1
+        return torch.full(
+            (3, 1 + (latents.shape[1] - 1) * 4, latents.shape[2] * 16, latents.shape[3] * 16),
+            20 + self.decoded,
+            dtype=torch.uint8,
+        )
+
+
+def test_video_stage_loader_and_make_video_sample_text_steering_mask(tmp_path):
+    from veomni.data.causal_cosmos3.readers.observation import make_video_sample
+    from veomni.data.causal_cosmos3.transforms.processing import VideoGeometry
+
+    video_cfg = tiny_config(action_interface="none", state_dim=0)
+    with ops_config_scope(eager_ops_config()):
+        video_model = Cosmos3Model(video_cfg).eval()
+    ckpt_dir = tmp_path / "video_ckpt"
+    ckpt_dir.mkdir()
+    video_cfg.save_pretrained(ckpt_dir)
+    save_file({k: v.cpu() for k, v in video_model.state_dict().items()}, str(ckpt_dir / "model.safetensors"))
+
+    with ops_config_scope(eager_ops_config()):
+        loaded = load_trained_model(ckpt_dir, stage="video")
+    assert loaded.config.action_interface == "none" and loaded.config.state_dim == 0
+    with pytest.raises(ValueError, match="55D action/state"):
+        load_trained_model(ckpt_dir, stage="action")
+
+    # Verify make_video_sample isolates pure task-command tokens in text_steering_mask.
+    sample = make_video_sample(
+        None,
+        source=dict(viewpoint="ego_view", resolution="256"),
+        geometry=VideoGeometry(),
+        tokenize=lambda text: [ord(ch) for ch in text],
+        caption="Retrieve yellow box from the shelf using right arm",
+        fps=30.0,
+        history=32,
+        real_frames=9,
+        padded_frames=9,
+        image_size=(256, 320),
+    )
+    assert "text_steering_mask" in sample
+    steered_chars = "".join(
+        chr(int(tok))
+        for tok, keep in zip(sample["text_token_ids"].tolist(), sample["text_steering_mask"].tolist())
+        if keep
+    )
+    assert "Retrieve yellow box from the shelf using right arm." in steered_chars
+    assert "cinematography" not in steered_chars and "aspect_ratio" not in steered_chars
+
+
+@pytest.mark.parametrize("frames,history", [(1, 2), (9, 2), (20, 3)])
+@pytest.mark.parametrize("feedback_mode", ["latent", "pixel"])
+def test_video_rollout_latent_and_pixel_feedback_and_artifact_export(tmp_path, frames, history, feedback_mode):
+    import json
+
+    import numpy as np
+
+    from veomni.data.causal_cosmos3.readers.observation import InitialVideoObservation
+    from veomni.models.diffusers.causal_cosmos3.inference import save_result
+
+    vae = VideoVAE()
+    pipe = CausalCosmos3Pipeline(
+        VideoVelocity(),
+        vae,
+        None,
+        lambda text: [ord(ch) for ch in text[:16]],
+        dict(
+            stage="video",
+            feedback_mode=feedback_mode,
+            source=dict(viewpoint="ego_view"),
+            sampling=dict(
+                history=history,
+                steps=1,
+                shift=3.0,
+                enable_txt_steering=True,
+                txt_steering_method="addition",
+                txt_steering_scale=1.5,
+            ),
+        ),
+    )
+    initial = InitialVideoObservation(
+        torch.full((3, 1, 32, 32), 7, dtype=torch.uint8), "pick up cup", 16.0, frames, 3.0, {}
+    )
+    result = (
+        pipe.rollout_direct(initial)
+        if hasattr(pipe, "rollout_direct")
+        else (
+            pipe.vae
+            and (
+                __import__(
+                    "veomni.models.diffusers.causal_cosmos3.inference",
+                    fromlist=["video_rollout", "video_rollout_pixel"],
+                ).video_rollout(pipe, initial)
+                if feedback_mode == "latent"
+                else __import__(
+                    "veomni.models.diffusers.causal_cosmos3.inference",
+                    fromlist=["video_rollout", "video_rollout_pixel"],
+                ).video_rollout_pixel(pipe, initial)
+            )
+        )
+    )
+    assert result.video.shape == (3, frames, 32, 32) and result.actions is None
+    assert result.video[:, 0].eq(7).all()
+    assert result.video_timestamps[-1] == pytest.approx(3.0 + (frames - 1) / 16.0)
+    if feedback_mode == "latent":
+        assert result.semantics == "video_open_loop_latent_feedback"
+        assert len(vae.seen) == (0 if frames == 1 else 1)
+        assert vae.decoded == (0 if frames == 1 else 1)
+    else:
+        assert result.semantics == "video_open_loop_pixel_feedback"
+    output = save_result(
+        result, tmp_path / f"video_{feedback_mode}_{frames}", config=pipe.config, checkpoint=tmp_path, identity={}
+    )
+    assert (output / "generated.mp4").exists()
+    assert not (output / "actions.npz").exists() and not (output / "actions.svg").exists()
+    with np.load(output / "video.npz", allow_pickle=False) as arrays:
+        assert set(arrays.files) == {"video_timestamps"}
+        np.testing.assert_array_equal(arrays["video_timestamps"], result.video_timestamps.numpy())
+    assert json.loads((output / "run.json").read_text())["valid_actions"] == 0
+
+
+def test_video_rollout_untruncated_vs_truncated_latent_history():
+    from veomni.data.causal_cosmos3.readers.observation import InitialVideoObservation
+    from veomni.models.diffusers.causal_cosmos3.inference import video_rollout
+
+    def make_pipe(truncate_history):
+        return CausalCosmos3Pipeline(
+            VideoVelocity(),
+            VideoVAE(),
+            None,
+            lambda text: [ord(ch) for ch in text[:16]],
+            dict(
+                stage="video",
+                feedback_mode="latent",
+                source=dict(viewpoint="ego_view"),
+                sampling=dict(
+                    history=2,
+                    truncate_history=truncate_history,
+                    steps=1,
+                    shift=3.0,
+                    enable_txt_steering=True,
+                    txt_steering_method="addition",
+                    txt_steering_scale=1.3,
+                ),
+            ),
+        )
+
+    # Within history budget (<= 1 + 2*4 = 9 frames), truncated and untruncated are identical.
+    obs_short = InitialVideoObservation(
+        torch.full((3, 1, 32, 32), 5, dtype=torch.uint8), "pick up cup", 16.0, 9, 0.0, {}
+    )
+    res_short_full = video_rollout(make_pipe(False), obs_short)
+    res_short_trunc = video_rollout(make_pipe(True), obs_short)
+    torch.testing.assert_close(res_short_full.video, res_short_trunc.video, atol=0, rtol=0)
+
+    # Beyond history budget (25 frames = 3 blocks of 8 frames), untruncated preserves full latent prefix from t=0.
+    obs_long = InitialVideoObservation(
+        torch.full((3, 1, 32, 32), 5, dtype=torch.uint8), "pick up cup", 16.0, 25, 0.0, {}
+    )
+    res_full = video_rollout(make_pipe(False), obs_long)
+    res_trunc = video_rollout(make_pipe(True), obs_long)
+    assert [b["context_blocks"] for b in res_full.blocks] == [0, 1, 2]
+    assert [b["history_latent_frames"] for b in res_full.blocks] == [3, 5, 7]
+    assert [b["history_blocks"] for b in res_full.blocks] == [1, 2, 2]
+    assert [b["truncate_history"] for b in res_full.blocks] == [False, False, False]
+
+    assert [b["context_blocks"] for b in res_trunc.blocks] == [0, 1, 1]
+    assert [b["history_latent_frames"] for b in res_trunc.blocks] == [3, 3, 3]
+    assert [b["truncate_history"] for b in res_trunc.blocks] == [True, True, True]
+
+
+def test_video_real_model_addsteer_modulates_video_and_preserves_causality():
+    from veomni.data.causal_cosmos3.readers.observation import make_video_sample
+    from veomni.data.causal_cosmos3.transforms.processing import VideoGeometry
+
+    sample = make_video_sample(
+        None,
+        source=dict(viewpoint="ego_view", resolution="256"),
+        geometry=VideoGeometry(),
+        tokenize=lambda text: [ord(ch) % 31 for ch in text],
+        caption="Grasp white plastic bag with left arm",
+        fps=30.0,
+        history=4,
+        real_frames=17,
+        padded_frames=17,
+        image_size=(32, 32),
+    )
+    assert sample["text_steering_mask"].any() and not sample["text_steering_mask"].all()
+    sample["video_latents"] = torch.randn(2, 5, 2, 2)
+    with ops_config_scope(eager_ops_config()):
+        model = Cosmos3Model(tiny_config(action_interface="none", state_dim=0, enable_txt_steering=False)).eval()
+    noise = dict(video=torch.randn_like(sample["video_latents"]))
+
+    plain = sample_block(model, sample, 0, steps=2, shift=3.0, initial_noise=noise)
+    steered = sample_block(
+        model,
+        sample,
+        0,
+        steps=2,
+        shift=3.0,
+        enable_txt_steering=True,
+        txt_steering_method="addition",
+        txt_steering_scale=1.5,
+        initial_noise=noise,
+    )
+    assert model.config.enable_txt_steering is False
+    torch.testing.assert_close(steered["video_latents"][:, 0], sample["video_latents"][:, 0], atol=0, rtol=0)
+    assert not torch.allclose(plain["video_latents"][:, 1:3], steered["video_latents"][:, 1:3])
+
+    # Causality check: perturbing unknown future latents must not change block 0 output under addsteer.
+    perturbed = copy.deepcopy(sample)
+    perturbed["video_latents"][:, 1:] += 500.0
+    steered_perturbed = sample_block(
+        model,
+        perturbed,
+        0,
+        steps=2,
+        shift=3.0,
+        enable_txt_steering=True,
+        txt_steering_method="addition",
+        txt_steering_scale=1.5,
+        initial_noise=noise,
+    )
+    torch.testing.assert_close(
+        steered["video_latents"][:, 1:3], steered_perturbed["video_latents"][:, 1:3], atol=1e-6, rtol=1e-6
+    )
+
+
+@pytest.mark.parametrize(
+    "flags",
+    [
+        ["--stage", "video", "--task", "policy"],
+        ["--stage", "action", "--task", "video"],
+        ["--stage", "video", "--max-actions", "32"],
+        ["--stage", "action", "--num-frames", "17"],
+        ["--stage", "video", "--num-frames", "0"],
+        ["--stage", "action", "--feedback-mode", "pixel"],
+    ],
+)
+def test_cli_rejects_stage_task_and_horizon_mismatches_before_loading(tmp_path, monkeypatch, flags):
+    import tasks.infer.infer_causal_cosmos3 as cli
+
+    path = tmp_path / "infer.yaml"
+    path.write_text("{}")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "infer",
+            "--config",
+            str(path),
+            "--checkpoint",
+            "unused",
+            "--mode",
+            "rollout",
+            "--dataset",
+            "unused",
+            "--output",
+            str(tmp_path / "out"),
+            *flags,
+        ],
+    )
+    with pytest.raises(SystemExit) as error:
+        cli.main()
+    assert error.value.code == 2

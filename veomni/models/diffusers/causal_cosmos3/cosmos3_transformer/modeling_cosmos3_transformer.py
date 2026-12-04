@@ -3,9 +3,10 @@
 
 """Native Cosmos3 video/action network; no dataset or Cosmos runtime dependency."""
 
+import copy
+import math
 from dataclasses import dataclass
 from fnmatch import fnmatchcase
-import math
 from types import SimpleNamespace
 
 import torch
@@ -273,6 +274,7 @@ class Cosmos3Model(PreTrainedModel):
         txt_steering_scale: float | None = None,
         txt_steering_min_timestep: float | None = None,
         txt_steering_max_timestep: float | None = None,
+        txt_steering_layer_range: list[int] | tuple[int, int] | None = None,
         text_steering_mask: torch.Tensor | None = None,
         output_text_logits: bool = False,
         output_hidden_states: bool = False,
@@ -370,7 +372,25 @@ class Cosmos3Model(PreTrainedModel):
             raise ValueError(
                 "txt_steering_scale must be finite positive and 0 <= txt_steering_min_timestep < txt_steering_max_timestep <= 1000"
             )
+        eff_layer_range = (
+            getattr(self.config, "txt_steering_layer_range", None)
+            if txt_steering_layer_range is None
+            else txt_steering_layer_range
+        )
+        if eff_layer_range is not None:
+            if (
+                not isinstance(eff_layer_range, (list, tuple))
+                or len(eff_layer_range) != 2
+                or any(isinstance(v, bool) or not isinstance(v, int) for v in eff_layer_range)
+                or not 0 <= eff_layer_range[0] < eff_layer_range[1] <= len(self.layers)
+            ):
+                raise ValueError(
+                    f"txt_steering_layer_range must be None or [start, end) ints within [0, {len(self.layers)}]"
+                )
+        base_plan = plan
+        steered_plan = None
         if eff_enable_txt_steering and len(plan.gen_indexes):
+            steered_plan = copy.copy(base_plan)
             gen_times = torch.zeros(len(plan.gen_indexes), device=video_tokens.device, dtype=torch.float32)
             if len(vi):
                 gen_times = gen_times.index_copy(
@@ -388,7 +408,10 @@ class Cosmos3Model(PreTrainedModel):
                     max_timestep=eff_max_t,
                 )
                 apply_txt_steering_to_plan(
-                    plan, layout, gen_txt_steering_biases=txt_steering_biases, text_steering_mask=text_steering_mask
+                    steered_plan,
+                    layout,
+                    gen_txt_steering_biases=txt_steering_biases,
+                    text_steering_mask=text_steering_mask,
                 )
             else:
                 txt_steering_scales = compute_txt_steering_scale(
@@ -397,7 +420,9 @@ class Cosmos3Model(PreTrainedModel):
                     min_timestep=eff_min_t,
                     max_timestep=eff_max_t,
                 )
-                apply_txt_steering_to_plan(plan, layout, txt_steering_scales, text_steering_mask=text_steering_mask)
+                apply_txt_steering_to_plan(
+                    steered_plan, layout, txt_steering_scales, text_steering_mask=text_steering_mask
+                )
         und = self.embed_tokens(input_ids)
         video = self.proj_in(video_tokens) + time_embedding(video_timesteps, vi)
         gen = video.new_zeros(len(plan.gen_indexes), self.config.hidden_size).index_copy(0, video_rows, video)
@@ -416,11 +441,17 @@ class Cosmos3Model(PreTrainedModel):
             gen = gen.index_copy(0, state_rows, state)
         cos, sin = rotary_tables(position_ids, self.config, gen.dtype)
         tables = ((cos[ti], sin[ti]), (cos[plan.gen_indexes], sin[plan.gen_indexes]))
-        for layer in self.layers:
+        for layer_idx, layer in enumerate(self.layers):
+            layer_plan = (
+                steered_plan
+                if steered_plan is not None
+                and (eff_layer_range is None or eff_layer_range[0] <= layer_idx < eff_layer_range[1])
+                else base_plan
+            )
             if self.gradient_checkpointing and self.training:
-                und, gen = checkpoint(layer, und, gen, tables, plan, use_reentrant=False)
+                und, gen = checkpoint(layer, und, gen, tables, layer_plan, use_reentrant=False)
             else:
-                und, gen = layer(und, gen, tables, plan)
+                und, gen = layer(und, gen, tables, layer_plan)
         und, gen = self.norm(und), self.norm_moe_gen(gen)
         action_prediction = None
         if len(ai):
