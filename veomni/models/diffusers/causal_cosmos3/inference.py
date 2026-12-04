@@ -24,12 +24,13 @@ import torch
 from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.data.causal_cosmos3.readers.observation import (
     make_sample,
+    prepare_prompt_condition,
     read_initial_observation,
     read_npz_observation,
     read_teacher_window,
 )
 from veomni.data.causal_cosmos3.transforms.processing import ActionProcessor, Geometry
-from veomni.data.causal_cosmos3.transforms.tokenization import build_prompt_tokenizer, tokenize_prompt
+from veomni.data.causal_cosmos3.transforms.tokenization import build_prompt_processor, tokenize_prompt
 from veomni.models import build_foundation_model
 from veomni.models.checkpoint.weights import load_model_weights
 
@@ -82,6 +83,10 @@ class CausalCosmos3Pipeline:
         self.model = model.eval().requires_grad_(False)
         self.vae, self.processor, self.tokenize = vae, processor, tokenize
         self.config, self.device = copy.deepcopy(config), torch.device(device)
+        self.use_und_image = self.config.setdefault("use_und_image", False)
+        if not isinstance(self.use_und_image, bool):
+            raise ValueError("use_und_image must be a boolean")
+        self.vision_encoder = None
         self.source = self.config["source"]
         self.geometry = Geometry(**config.get("geometry", {}))
         options = self.config.setdefault("sampling", {})
@@ -93,6 +98,7 @@ class CausalCosmos3Pipeline:
             # The source inference entry uses distilled guidance, already learned by the student.
             options["guidance"] = 1.0
         self.history = options.get("history", 32)
+        self.negative_prompt = options.get("negative_prompt", "")
         if type(self.history) is not int or self.history < 1:
             raise ValueError("history must be a positive integer")
         self.sampling_options = dict(
@@ -104,7 +110,6 @@ class CausalCosmos3Pipeline:
             fixed_step_sampler_config=fixed_step,
             seed=options.get("seed", 42),
             attention_backend=config.get("attention_backend", "grouped"),
-            negative_text_ids=torch.as_tensor(tokenize(options.get("negative_prompt", "")), dtype=torch.long),
             position_options=dict(
                 base_fps=config.get("base_fps", 24.0),
                 temporal_compression=self.geometry.temporal_compression,
@@ -116,6 +121,12 @@ class CausalCosmos3Pipeline:
 
     @classmethod
     def from_pretrained(cls, checkpoint, config):
+        config = copy.deepcopy(config)
+        processor_path = config.get("processor_path")
+        if not processor_path:
+            raise ValueError("processor_path must point to the complete Cosmos3 processor root (formerly tokenizer)")
+        if config.get("use_und_image", False):
+            config.setdefault("vision_encoder_path", processor_path)
         device = config.get("device", "cpu")
         dtype = getattr(torch, config.get("dtype", "bfloat16"))
         model = load_trained_model(
@@ -131,13 +142,46 @@ class CausalCosmos3Pipeline:
             state_mapping=config["source"].get("state_mapping"),
             action_mapping=config["source"].get("action_mapping"),
         )
-        tokenizer = build_prompt_tokenizer(config["tokenizer"])
-        pipe = cls(model, vae, processor, partial(tokenize_prompt, tokenizer=tokenizer), config, device=device)
+        prompt_processor = build_prompt_processor(processor_path)
+        pipe = cls(model, vae, processor, partial(tokenize_prompt, processor=prompt_processor), config, device=device)
+        pipe.prompt_processor = prompt_processor
         pipe.loading_report = {
             **model.weight_loading_report,
             "vae": dict(source=config["vae"], loader="diffusers_pretrained", dtype=str(dtype)),
+            "processor": dict(source=processor_path, loader="build_prompt_processor"),
         }
         return pipe
+
+    @torch.no_grad()
+    def prepare_und_conditions(self, sample):
+        """Prepare fixed positive/negative UND prefixes once per inference request."""
+        keys = ("text_token_ids", "und_pixels", "und_grid", "und_image_start")
+        positive = {key: sample.get(key) for key in keys}
+        if self.use_und_image:
+            if any(positive[key] is None for key in keys):
+                raise ValueError("use_und_image requires token IDs and complete UND image metadata")
+            if self.vision_encoder is None:
+                from .cosmos3_core.vision_encoder import EdgeVisionEncoder
+
+                root = self.config.get("vision_encoder_path") or self.config.get("processor_path")
+                if not root:
+                    raise ValueError("UND image encoding requires vision_encoder_path or processor_path")
+                self.vision_encoder = EdgeVisionEncoder.from_checkpoint(
+                    root, self.device, next(self.model.parameters()).dtype
+                )
+            positive = self.vision_encoder.encode_pack([positive])[0]
+        elif any(positive[key] is not None for key in keys[1:]):
+            raise ValueError("UND image metadata requires use_und_image=true")
+        negative = None
+        if self.sampling_options["guidance"] != 1:
+            image = sample["video"][:, 0] if self.use_und_image else None
+            negative = prepare_prompt_condition(self.tokenize, self.negative_prompt, image=image)
+            if self.use_und_image:
+                if negative["und_grid"] != positive["und_grid"]:
+                    raise ValueError("Positive and negative prompts must use the same UND image grid")
+                negative.pop("und_pixels")
+                negative["und_image_features"] = positive["und_image_features"]
+        return positive, negative
 
     def teacher_forcing(self, dataset, episode, start, horizon, *, task="policy", prompt=None):
         sample = read_teacher_window(
@@ -152,6 +196,7 @@ class CausalCosmos3Pipeline:
             task=task,
             history=self.history,
             prompt=prompt,
+            use_und_image=self.use_und_image,
         )
         return teacher_forcing(self, sample)
 
@@ -192,6 +237,7 @@ def sample_block(
     seed=42,
     seed_block=None,
     negative_text_ids=None,
+    negative_condition=None,
     attention_backend="grouped",
     initial_noise=None,
     position_options=None,
@@ -239,15 +285,23 @@ def sample_block(
     latent = torch.where(active, torch.cat([n.flatten() for n in noises]), reference)
     if not active.any():
         return dict(video_latents=video.clone(), action=action.masked_fill(~channels, 0), seeds=seeds)
-    if guidance != 1 and negative_text_ids is None:
+    if negative_text_ids is not None:
+        if negative_condition is not None:
+            raise ValueError("Pass either negative_condition or negative_text_ids")
+        if sample.get("und_grid") is not None:
+            raise ValueError("Image CFG requires a complete negative_condition")
+        negative_condition = dict(text_token_ids=negative_text_ids)
+    if guidance != 1 and negative_condition is None:
         raise ValueError("CFG requires explicit negative/empty-prompt token IDs")
     dtype = next(model.parameters()).dtype
 
-    def predict(current, timestep, text_ids):
+    def predict(current, timestep, condition):
         branch = dict(sample)
-        if text_ids is not None:
-            branch["text_token_ids"] = text_ids
-            branch["token_length"] += len(text_ids) - len(sample["text_token_ids"])
+        if condition is not None:
+            for key in ("und_pixels", "und_grid", "und_image_start", "und_image_features"):
+                branch.pop(key, None)
+            branch.update(condition)
+            branch["token_length"] += len(branch["text_token_ids"]) - len(sample["text_token_ids"])
         frame_times = torch.zeros(video.shape[1], device=video.device, dtype=torch.float32)
         frame_times[start:stop] = timestep.float()
         inputs, spans, _ = pack_model_inputs(
@@ -281,7 +335,7 @@ def sample_block(
             guidance_interval is None or guidance_interval[0] < float(timestep) < guidance_interval[1]
         )
         if use_cfg:
-            unconditional = predict(current, timestep, negative_text_ids)
+            unconditional = predict(current, timestep, negative_condition)
             conditional = velocity
             velocity = unconditional + guidance * (conditional - unconditional)
             if normalize_cfg:
@@ -315,6 +369,7 @@ class InferenceResult:
     reconstruction: torch.Tensor | None = None
     video_fps: float | None = None
     identity: dict = field(default_factory=dict)
+    und_input_ids: torch.Tensor | None = None
 
 
 def _times(count, fps, stride, offset):
@@ -325,20 +380,25 @@ def _times(count, fps, stride, offset):
 def teacher_forcing(pipe, sample):
     """Generate each block using measured clean history and measured block state."""
     encoded = pipe.vae.encode_pack([sample])[0]
+    positive, negative = pipe.prepare_und_conditions(sample)
+    encoded.pop("und_pixels", None)
+    encoded.update(positive)
     for key in ("video_latents", "action", "states", "action_mask", "state_mask"):
         encoded[key] = encoded[key].to(pipe.device)
-    block = pipe.geometry.actions_per_block
-    frames = block // pipe.geometry.video_stride
-    real = sample["real_action_steps"]
+    actions_per_block = pipe.geometry.actions_per_block
+    frames = actions_per_block // pipe.geometry.video_stride
+    horizon_length = sample["real_action_steps"]
     actions, videos, records = [], [sample["video"][:, :1].cpu()], []
-    for index in range((real + block - 1) // block):
+    for index in range((horizon_length + actions_per_block - 1) // actions_per_block):
         begin = time.monotonic()
-        generated = sample_block(pipe.model, encoded, index, seed_block=index, **pipe.sampling_options)
-        physical = pipe.processor.decode(
-            generated["action"].cpu(), sample["anchors"].repeat_interleave(block, 0), sample["action_mask"]
+        generated = sample_block(
+            pipe.model, encoded, index, seed_block=index, negative_condition=negative, **pipe.sampling_options
         )
-        valid = min(block, real - index * block)
-        actions.append(physical[index * block : index * block + valid])
+        physical = pipe.processor.decode(
+            generated["action"].cpu(), sample["anchors"].repeat_interleave(actions_per_block, 0), sample["action_mask"]
+        )
+        valid = min(actions_per_block, horizon_length - index * actions_per_block)
+        actions.append(physical[index * actions_per_block : index * actions_per_block + valid])
         pixels = pipe.vae.decode(generated["video_latents"])
         videos.append(pixels[:, 1 + index * frames : 1 + index * frames + valid // pipe.geometry.video_stride])
         records.append(
@@ -350,8 +410,8 @@ def teacher_forcing(pipe, sample):
                 history_blocks=min(1 + index * encoded["block_size"], pipe.history),
                 input_pixel_frames=sample["video"].shape[1],
                 latent_shape=list(encoded["video_latents"].shape),
-                padded_action_steps=len(sample["action"]) - real,
-                temporal_padding_frames=sample["video"].shape[1] - (1 + real // pipe.geometry.video_stride),
+                padded_action_steps=len(sample["action"]) - horizon_length,
+                temporal_padding_frames=sample["video"].shape[1] - (1 + horizon_length // pipe.geometry.video_stride),
                 seconds=time.monotonic() - begin,
                 feedback="measured history and measured block state",
             )
@@ -361,13 +421,13 @@ def teacher_forcing(pipe, sample):
     actions = torch.cat(actions)
     video = torch.cat(videos, dim=1)
     # Preserve measured targets before normalization clipping for honest GT curves.
-    gt = sample["ground_truth_actions"][:real].cpu()
+    gt = sample["ground_truth_actions"][:horizon_length].cpu()
     reconstruction = pipe.vae.decode(encoded["video_latents"])[:, : video.shape[1]]
     return InferenceResult(
         video,
         actions,
         sample["action_mask"].cpu(),
-        _times(real, fps, 1, offset + 1 / fps),
+        _times(horizon_length, fps, 1, offset + 1 / fps),
         _times(video.shape[1], fps, pipe.geometry.video_stride, offset),
         f"teacher_forcing_{sample['mode']}_measured_history_and_state",
         records,
@@ -376,10 +436,24 @@ def teacher_forcing(pipe, sample):
         reconstruction,
         video_fps=fps / pipe.geometry.video_stride,
         identity=sample.get("identity", {}),
+        und_input_ids=positive["text_token_ids"],
     )
 
 
-def rollout_sample(initial, state, history, *, source, processor, geometry, tokenize, history_blocks, valid):
+def rollout_sample(
+    initial,
+    state,
+    history,
+    *,
+    source,
+    processor,
+    geometry,
+    tokenize,
+    history_blocks,
+    valid,
+    use_und_image=False,
+    prompt_condition=None,
+):
     """Build synthetic unknown targets without reading any episode data."""
     frame_count = geometry.actions_per_block // geometry.video_stride
     context, remainder = divmod(history.shape[1] - 1, frame_count)
@@ -411,6 +485,8 @@ def rollout_sample(initial, state, history, *, source, processor, geometry, toke
         fps=initial.fps,
         task="policy",
         history=history_blocks,
+        use_und_image=use_und_image,
+        prompt_condition=prompt_condition,
     )
     sample["condition_frame_indexes_vision"] = list(
         range(1 + context * geometry.actions_per_block // geometry.actions_per_latent)
@@ -421,17 +497,20 @@ def rollout_sample(initial, state, history, *, source, processor, geometry, toke
 @torch.no_grad()
 def rollout(pipe, initial):
     """Model-only open-loop rollout: generated pixels and absolute action feedback."""
-    size = pipe.geometry.actions_per_block
-    new_frames = size // pipe.geometry.video_stride
-    latent_block = size // pipe.geometry.actions_per_latent
+    actions_per_block = pipe.geometry.actions_per_block
+    horizon_length = initial.horizon
+    new_frames = actions_per_block // pipe.geometry.video_stride
+    latent_block = actions_per_block // pipe.geometry.actions_per_latent
     context_limit = (pipe.history + latent_block - 1) // latent_block
     history_pixel_limit = 1 + context_limit * new_frames
     state = initial.state.cpu().clone()
     history = initial.image.cpu().clone()
     videos, actions, records = [history.clone()], [], []
-    for index, start in enumerate(range(0, initial.horizon, size)):
+    # Request-local UND cache: GEN history slides, but the initial image/text stay fixed.
+    positive = negative = None
+    for index in range((horizon_length + actions_per_block - 1) // actions_per_block):
         begin = time.monotonic()
-        valid = min(size, initial.horizon - start)
+        valid = min(actions_per_block, horizon_length - index * actions_per_block)
         sample, context = rollout_sample(
             initial,
             state,
@@ -442,13 +521,21 @@ def rollout(pipe, initial):
             tokenize=pipe.tokenize,
             history_blocks=pipe.history,
             valid=valid,
+            use_und_image=pipe.use_und_image,
+            prompt_condition=positive,
         )
         encoded = pipe.vae.encode_pack([sample])[0]
+        if positive is None:
+            positive, negative = pipe.prepare_und_conditions(sample)
+        encoded.pop("und_pixels", None)
+        encoded.update(positive)
         for key in ("video_latents", "action", "states", "action_mask", "state_mask"):
             encoded[key] = encoded[key].to(pipe.device)
-        generated = sample_block(pipe.model, encoded, context, seed_block=index, **pipe.sampling_options)
-        normalized = generated["action"][-size:].cpu()
-        absolute = pipe.processor.decode(normalized, state.expand(size, -1), initial.action_mask)
+        generated = sample_block(
+            pipe.model, encoded, context, seed_block=index, negative_condition=negative, **pipe.sampling_options
+        )
+        normalized = generated["action"][-actions_per_block:].cpu()
+        absolute = pipe.processor.decode(normalized, state.expand(actions_per_block, -1), initial.action_mask)
         if not torch.isfinite(absolute).all():
             raise ValueError("Nonfinite decoded action")
         anchor = state.clone()
@@ -474,7 +561,7 @@ def rollout(pipe, initial):
                 history_pixel_frames=history.shape[1],
                 input_pixel_frames=sample["video"].shape[1],
                 latent_shape=list(encoded["video_latents"].shape),
-                padded_action_steps=size - valid,
+                padded_action_steps=actions_per_block - valid,
                 temporal_padding_frames=new_frames - valid // pipe.geometry.video_stride,
                 state_clip_fraction=sample["state_clip_fraction"].tolist(),
                 seconds=time.monotonic() - begin,
@@ -486,12 +573,13 @@ def rollout(pipe, initial):
         video,
         torch.cat(actions),
         initial.action_mask.cpu(),
-        _times(initial.horizon, initial.fps, 1, initial.timestamp + 1 / initial.fps),
+        _times(horizon_length, initial.fps, 1, initial.timestamp + 1 / initial.fps),
         _times(video.shape[1], initial.fps, pipe.geometry.video_stride, initial.timestamp),
         "model_only_open_loop_action_as_state_pixel_feedback",
         records,
         video_fps=initial.fps / pipe.geometry.video_stride,
         identity=initial.identity,
+        und_input_ids=positive["text_token_ids"],
     )
 
 
@@ -544,7 +632,7 @@ def action_plot(path, actions, mask, timestamps, truth=None):
     path.write_text("\n".join(parts) + "\n")
 
 
-def save_result(result, output, *, config, checkpoint, identity, loading_report=None):
+def save_result(result, output, *, config, checkpoint, identity, loading_report=None, und_text=None):
     output = Path(output)
     output.mkdir(parents=True, exist_ok=True)
     if (output / "run.json").exists():
@@ -589,5 +677,7 @@ def save_result(result, output, *, config, checkpoint, identity, loading_report=
         preprocessing="native VeOmni resolution buckets, camera rectangles and bicubic resize",
         evaluation_scope="training-data replay unless the selected input is explicitly held out",
     )
+    if und_text is not None:
+        metadata["und_text"] = und_text
     (output / "run.json").write_text(json.dumps(metadata, indent=2, allow_nan=False) + "\n")
     return output

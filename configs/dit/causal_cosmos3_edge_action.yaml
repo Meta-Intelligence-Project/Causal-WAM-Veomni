@@ -13,6 +13,7 @@ model:
     weight_loading:
       skip_patterns: ["audio_*", "action_*"]
   condition_model_cfg:
+    use_und_image: false
     attention_backend: npu_tnd
   ops_implementation:
     attn_implementation: eager
@@ -57,6 +58,7 @@ data:
     overlap: 0
     use_subtask: true
   sample:
+    use_und_image: false
     mode: joint
     mode_weights: [1, 1, 1]  # forward_dynamics, inverse_dynamics, policy
     full_history: true

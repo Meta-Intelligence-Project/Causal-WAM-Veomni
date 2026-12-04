@@ -240,9 +240,14 @@ def build_position_ids(
         text_length = sample["text_token_ids"].numel()
 
         with torch.device("cpu"):
-            text_positions, text_end = mrope.get_3d_mrope_ids_text_tokens(
-                text_length, temporal_offset=0, use_float_positions=True
-            )
+            if sample.get("und_grid") is not None:
+                text_positions, text_end = mrope.get_3d_mrope_ids_one_image_text_prompt(
+                    text_length, sample["und_image_start"], sample["und_grid"]
+                )
+            else:
+                text_positions, text_end = mrope.get_3d_mrope_ids_text_tokens(
+                    text_length, temporal_offset=0, use_float_positions=True
+                )
             # 视频与动作共用文本结束后的时间起点。
             offset = text_end + temporal_modality_margin
             video_positions, _ = mrope.get_3d_mrope_ids_vae_tokens(
@@ -436,16 +441,29 @@ def pack_model_inputs(
     state = _ModalityBuffer("state_tokens", "state_mask")
     buffers = dict(text=text, clean_video=video, current_video=video, action=action, state=state)
     video_rows, action_rows = [None] * len(samples), [None] * len(samples)
+    image_rows, image_features = [], []
 
     # 同一份最终段顺序驱动所有模态；append 返回实际追加的行区间，无需再查表推导。
     for sample_id, name in _segment_order(spans):
         rows = buffers[name].append(sample_parts[sample_id][name])  # 把sample按照key，塞到类别里
-        if name == "current_video":
+        sample = samples[sample_id]
+        if name == "text" and sample.get("und_grid") is not None:
+            features = sample["und_image_features"]
+            if features.ndim != 2 or len(features) != math.prod(sample["und_grid"]):
+                raise ValueError("Projected image row count must match the sample's merged patch grid")
+            start = rows.start + sample["und_image_start"]
+            image_rows.extend(range(start, start + len(features)))
+            image_features.append(features)
+        elif name == "current_video":
             video_rows[sample_id] = rows
         elif name == "action":
             action_rows[sample_id] = rows
 
     inputs = {}
+    if image_features:
+        inputs.update(
+            und_image_features=torch.cat(image_features), und_image_rows=torch.tensor(image_rows, device=device)
+        )
     for buffer in (text, video, action, state):
         if buffer.num_rows:
             inputs.update(buffer.finish())

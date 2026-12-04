@@ -7,7 +7,9 @@ ops_implementation:
   attn_implementation: eager
   rotary_pos_emb_implementation: torch_npu
   rms_norm_implementation: torch_npu
-tokenizer: /mnt/sfs_turbo/public/ckpts/Cosmos/Cosmos3-Edge
+processor_path: /mnt/sfs_turbo/public/ckpts/Cosmos/Cosmos3-Edge
+use_und_image: false
+# Optional vision_encoder_path defaults to processor_path (complete Edge checkpoint root).
 vae: /mnt/sfs_turbo/public/ckpts/Wan-AI/Wan2.2-TI2V-5B-Diffusers/vae
 statistics: /mnt/sfs_turbo/zheng/cosmos-ascend-profile/cosmos-framework-1030_poc/examples/action_posttrain/group_causal_action_stats.json
 base_fps: 24.0

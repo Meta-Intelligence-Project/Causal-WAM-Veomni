@@ -303,16 +303,28 @@ def test_video_prepare_without_action_fields_at_packing_boundary(monkeypatch, dt
         assert torch.equal(state, reference.rng_state_dict()[key])
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 @pytest.mark.parametrize("backend", ["dense", "grouped"])
-def test_video_prepare_packing_and_model_forward_backward(dtype, backend):
+@pytest.mark.parametrize("use_und_image", [False, True])
+def test_video_prepare_packing_and_model_forward_backward(dtype, backend, use_und_image):
     samples = [
         {**video_payload_sample(frames=frames, height=height, width=width, history=2), "resolution": "256"}
         for frames, height, width in ((1, 2, 2), (4, 3, 5), (7, 2, 2))
     ]
     for sample in samples:
         sample["video_latents"] = sample["video_latents"].to(dtype)
-    condition = CausalCosmos3ConditionModel(device="cpu", dtype=dtype, stage="video", seed=73)
+        if use_und_image:
+            sample.update(
+                text_token_ids=torch.tensor([1, 19, 19, 19, 19, 2]),
+                und_grid=(2, 2),
+                und_image_start=1,
+                und_image_features=torch.randn(4, 32, dtype=dtype),
+            )
+            sample["token_length"] += 4
+    condition = CausalCosmos3ConditionModel(
+        device="cpu", dtype=dtype, stage="video", seed=73, use_und_image=use_und_image
+    )
     sigmas = [torch.full((s["video_latents"].shape[1],), 0.25) for s in samples]
     noises = [torch.full_like(s["video_latents"], 0.5, dtype=torch.float32) for s in samples]
     inputs, targets = condition.prepare(samples, sigmas=sigmas, epsilon_video=noises)
@@ -839,7 +851,9 @@ def test_native_dit_train_step_accumulates_variable_loader_packs(raw_condition_p
     args.data.dataloader.pin_memory = False
     args.data.dataloader.shuffle = False
     trainer = CausalCosmos3Trainer.__new__(CausalCosmos3Trainer)
-    trainer.tokenize = lambda prompt: [1]
+    trainer.tokenize = lambda prompt, *, image=None: dict(
+        text_token_ids=[1], und_pixels=None, und_grid=None, und_image_start=None
+    )
     trainer.dataset_config = {"stage": stage}
     args.train.checkpoint.output_dir = str(tmp_path / "output")
     trainer.base = BaseTrainer.__new__(BaseTrainer)
@@ -1472,7 +1486,7 @@ def validation_loss_harness(tmp_path, monkeypatch, request):
         model_fwd_context=nullcontext(),
         validation_config=validation_config,
         args=SimpleNamespace(
-            model=SimpleNamespace(tokenizer_path=None),
+            model=SimpleNamespace(processor_path=None),
             train=SimpleNamespace(
                 global_rank=0,
                 wandb=SimpleNamespace(enable=False),
@@ -1611,7 +1625,13 @@ def test_causal_trainer_connects_validation_dataset_to_callback(validation_loss_
     base.args.train.eval_steps, base.args.train.eval_epochs = 2, 1
     monkeypatch.setattr(DiTTrainer, "__init__", lambda self, args: setattr(self, "base", base))
     monkeypatch.setattr(callbacks, "get_parallel_state", lambda: validator.parallel)
-    trainer = CausalCosmos3Trainer(base.args, dataset_config=base.validation_config or {}, tokenize=lambda prompt: [1])
+    trainer = CausalCosmos3Trainer(
+        base.args,
+        dataset_config=base.validation_config or {},
+        tokenize=lambda prompt, *, image=None: dict(
+            text_token_ids=[1], und_pixels=None, und_grid=None, und_image_start=None
+        ),
+    )
     if not enabled:
         assert base.evaluate_callback is previous and base._callbacks == [base.global_state_callback, previous]
         assert not hasattr(trainer, "validator")
@@ -1798,3 +1818,99 @@ def test_validation_restores_state_after_persistence_failure(validation_loss_har
     assert validator.runtime.model.training
     assert torch.equal(before_cpu, torch.get_rng_state())
     assert all(torch.equal(value, condition.rng_state_dict()[key]) for key, value in before_condition.items())
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_disabled_und_image_rejects_pixels_before_loading(raw_condition_pack, tmp_path):
+    condition, samples, _ = raw_condition_pack
+    assert condition.config.use_und_image is False
+    condition.config.vision_encoder_path = str(tmp_path)
+    samples[-1]["und_pixels"] = torch.zeros(16, 12)
+    with pytest.raises(ValueError, match="model.condition_model_cfg.use_und_image=true"):
+        condition.get_condition(samples)
+    assert condition.vision_encoder is None and condition.video_vae is None
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("generation_only", [False, True])
+def test_und_image_conditioning_packing_positions_and_gradients(raw_condition_pack, tmp_path, generation_only):
+    from veomni.models.diffusers.causal_cosmos3.cosmos3_core.vision_encoder import EdgeVisionEncoder
+
+    condition, samples, _ = raw_condition_pack
+    condition.config.use_und_image = True
+    condition.config.vision_encoder_path = str(tmp_path)
+    for sample in samples:
+        sample.update(und_pixels=None, und_grid=None, und_image_start=None)
+    text_only = condition.get_condition(samples)
+    assert all("und_image_features" not in sample for sample in text_only["samples"])
+    assert condition.vision_encoder is None
+    # Exercise the actual checkpoint loader with a small Edge tower.
+    config = dict(
+        model_type="cosmos3_edge",
+        vision_config=dict(
+            hidden_size=8,
+            intermediate_size=12,
+            num_attention_heads=2,
+            num_hidden_layers=1,
+            num_patches=4,
+            patch_size=2,
+        ),
+        projector_config=dict(
+            input_hidden_size=8, spatial_merge_size=2, merger_intermediate_size=12, out_hidden_size=32
+        ),
+    )
+    (tmp_path / "config.json").write_text(json.dumps(config))
+    (tmp_path / "vision_encoder").mkdir()
+    weights = EdgeVisionEncoder(config).state_dict()
+    save_file({f"model.{k}": v for k, v in weights.items()}, tmp_path / "vision_encoder/model.safetensors")
+    for sample in samples:
+        sample["text_token_ids"] = torch.tensor([1, 19, 19, 19, 19, 2])
+        sample["token_length"] += 4
+        sample.update(und_pixels=torch.randn(16, 12), und_grid=(2, 2), und_image_start=1)
+    encoded = condition.get_condition(samples)
+    assert all("und_pixels" not in sample for sample in encoded["samples"])
+    image_sample = samples[1]
+    image_pixels = image_sample["und_pixels"]
+    vision_pack = condition.vision_encoder.encode_pack([text_only["samples"][0], image_sample])
+    assert "und_image_features" not in vision_pack[0]
+    assert "und_pixels" not in vision_pack[1]
+    assert image_sample["und_pixels"] is image_pixels
+    torch.testing.assert_close(vision_pack[1]["und_image_features"], encoded["samples"][1]["und_image_features"])
+    assert not vision_pack[1]["und_image_features"].requires_grad
+    mixed = condition.process_condition(samples=[text_only["samples"][0], encoded["samples"][1]])
+    assert mixed["und_image_rows"].tolist() == [3, 4, 5, 6]
+    torch.testing.assert_close(mixed["und_image_features"], encoded["samples"][1]["und_image_features"])
+    # Independent raster index oracle for the native 2x2-block order on this 4x4 patch grid.
+    raster_indexes = [0, 1, 4, 5, 2, 3, 6, 7, 8, 9, 12, 13, 10, 11, 14, 15]
+    captured = []
+    with condition.vision_encoder.visual.register_forward_pre_hook(lambda module, args: captured.append(args[0])):
+        condition.get_condition(samples)
+    for pixels, sample in zip(captured, samples, strict=True):
+        torch.testing.assert_close(pixels[0], sample["und_pixels"][raster_indexes])
+    inputs = condition.process_condition(**encoded)
+    assert inputs["und_image_rows"].tolist() == [1, 2, 3, 4, 7, 8, 9, 10]
+    expected = torch.tensor([[0, 1, 1, 1, 1, 3], [0, 1, 1, 2, 2, 3], [0, 1, 2, 1, 2, 3]]).float()
+    for i, span in enumerate(inputs["targets"]["spans"]):
+        torch.testing.assert_close(inputs["position_ids"][:, span.text], expected)
+        torch.testing.assert_close(
+            inputs["und_image_features"][4 * i : 4 * i + 4], encoded["samples"][i]["und_image_features"]
+        )
+    model = training_model(train_generation_only=generation_only)
+    model.freeze_model()
+    prediction = model(**inputs)
+    # Swapping only the first image must affect that sample's actions, and leave the second independent.
+    first, second = (span.action_rows for span in inputs["targets"]["spans"])
+    changed = dict(inputs, und_image_features=inputs["und_image_features"].clone())
+    changed["und_image_features"][:4] = changed["und_image_features"][4:]
+    with torch.no_grad():
+        other = model(**changed)
+        assert not torch.equal(prediction.action[first], other.action[first])
+        torch.testing.assert_close(prediction.action[second], other.action[second])
+    prediction.loss["action_loss"].backward()
+    assert model.action_proj_out.weight.grad.abs().sum() > 0
+    und_grad = model.layers[0].self_attn.to_v.weight.grad
+    if generation_only:
+        assert und_grad is None
+    else:
+        assert und_grad.abs().sum() > 0 and model.embed_tokens.weight.grad.abs().sum() > 0
+    assert all(not p.requires_grad and p.grad is None for p in condition.vision_encoder.parameters())

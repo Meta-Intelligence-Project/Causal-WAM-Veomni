@@ -211,7 +211,9 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
     """Build one stage's sources without batching or inferring optimizer step counts.
 
     Config paths are ordered subset roots, directory globs or JSON manifests. No HF
-    dataset conversion cache. tokenize(prompt) must return actual final token IDs.
+    dataset conversion cache. tokenize(prompt, image=...) must return a dictionary
+    with text_token_ids, und_pixels, und_grid and und_image_start; image fields are
+    None for text-only samples. Returning token IDs directly is not supported.
     Geometry must match the chosen VAE/network, supplied by the caller's config.
     stage defaults to action; video construction never loads action statistics.
     """
@@ -219,7 +221,7 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
     if stage not in ("action", "video"):
         raise ValueError("stage must be action or video")
     if not callable(tokenize):
-        raise ValueError("The causal Cosmos3 pipeline requires an explicit tokenize(prompt) callback")
+        raise ValueError("The causal Cosmos3 pipeline requires an explicit tokenize(prompt, image=...) callback")
     parallel = get_parallel_state()
     if parallel.sp_size != 1:
         raise ValueError("The causal Cosmos3 pipeline currently supports DP with SP/CP=1")

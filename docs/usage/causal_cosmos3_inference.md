@@ -1,7 +1,7 @@
 # Causal Cosmos3 independent inference
 
 The [CLI](../../tasks/infer/infer_causal_cosmos3.py) runs a complete trained model
-on one NPU, reusing the native network, action transforms, tokenizer, packing
+on one NPU, reusing the native network, action transforms, prompt processor, packing
 and Wan VAE. It creates no Trainer, optimizer, training FSDP wrapper or validation
 callback. Existing training and validation loss are unchanged.
 
@@ -60,9 +60,41 @@ conventions.
 ## Run inference
 
 Edit [the configuration](../../configs/infer/causal_cosmos3.yaml) for the
-tokenizer, VAE, measured statistics, cameras and device. Its resource paths
+prompt processor, VAE, measured statistics, cameras and device. Its resource paths
 refer to the authorized 1030 POC example. Keep the exported model's `config.json`
 with its weights.
+
+`processor_path` replaces the old `tokenizer` setting and must point to the
+complete Cosmos3 processor root, not its `text_tokenizer` subdirectory. Both
+text-only and image/text prompts use the training `build_prompt_processor()` /
+`tokenize_prompt()` path, including `processor.apply_chat_template()`, the
+4096-token prefix budget and final EOS / vision-start tokens.
+
+```yaml
+processor_path: /path/to/Cosmos3-Edge
+use_und_image: false
+# Optional; defaults to processor_path when images are enabled.
+vision_encoder_path: /path/to/Cosmos3-Edge
+```
+
+With `use_und_image: true`, the first resized/composed RGB observation also
+conditions the UND prefix through the frozen Edge SigLIP2/projector. The vision
+encoder root must contain `config.json` and `vision_encoder/model.safetensors`.
+With the switch off, the prompt remains text-only and no vision weights load;
+the GEN video/VAE conditioning is still present.
+
+UND conditions are fixed **per inference request**. Teacher forcing uses its
+input window's first frame for all blocks. Rollout tokenizes the prompt and
+encodes the initial image once, then reuses the token IDs, image grid/positions
+and projected features. GEN history continues to append generated pixels,
+slide and pass through the VAE; moving that window does not change the UND
+image. A new rollout call rebuilds the conditions for its own initial image
+and prompt. This deliberately retains the initial UND image even when it has
+left the GEN history window.
+
+When CFG is active, the negative prompt is prepared once with the same initial
+image. It uses its own token IDs and image positions while sharing the positive
+branch's visual features. Guidance 1 skips negative-prompt preparation.
 
 ```bash
 python tasks/infer/infer_causal_cosmos3.py \
@@ -89,7 +121,8 @@ python tasks/infer/infer_causal_cosmos3.py \
 
 `--steps`, `--history`, `--seed`, `--guidance`, `--prompt`, `--device`, `--dtype`,
 `--attention-backend`, `--guidance-interval LO HI`, `--normalize-cfg` /
-`--no-normalize-cfg` and `--fixed-step-sigmas SIGMA ...` override configuration.
+`--no-normalize-cfg`, `--use-und-image` / `--no-use-und-image` and
+`--fixed-step-sigmas SIGMA ...` override configuration.
 The CLI always initializes NPU
 and selects the configured `device`, such as `npu:0`. Defaults are BF16, 20 UniPC
 steps, guidance 1 and 32 history blocks. Training evaluation cadence is separate.
@@ -137,8 +170,9 @@ compatibility.
 
 For the POC, state/target both use `action_unified`, masks use `mask_action`, and
 `target_offset=1`. `state_unified` is a zero placeholder. Targets must represent
-next-step state with complete feedback channels. Initial-observation readers reject incompatible
-column offsets and state/action masks. Use measured
+next-step state with complete feedback channels. Feedback validation checks physical
+channel mappings, statistics geometry, and matching nonempty state/action masks;
+it does not restrict source column names or target offsets. Use measured
 training statistics. POC XYZ is in millimeters, joints in radians, grippers in
 meters and quaternions in xyzw order; display conversion must not change inputs.
 Unit labels are optional metadata. Inference does not validate a unit whitelist
@@ -178,7 +212,9 @@ Each new output directory contains `run.json`, `blocks.jsonl`, `generated.mp4`,
 channel masks and action/video timestamps. SVG blue curves are predictions;
 orange curves are measured targets when available. Teacher forcing also saves
 ground-truth and VAE reconstruction videos and target action arrays. Run metadata
-records effective configuration, checkpoint and input semantics. Block records
+records effective configuration, checkpoint and input semantics. The `und_text`
+field stores the decoded positive UND input prefix, including chat markers and
+any image placeholders. Block records
 include anchors, feedback state, seeds, history, valid lengths, actual latent
 shapes and temporal padding.
 
@@ -192,6 +228,9 @@ Regression coverage is in
 [`test_causal_cosmos3_inference.py`](../../tests/models/diffusers/test_causal_cosmos3_inference.py)
 and the inference cases in
 [`test_causal_cosmos3_pipeline.py`](../../tests/data/test_causal_cosmos3_pipeline.py).
+These include text/image processor parity with training, fixed initial UND
+conditions across sliding GEN history, request-local condition reset and CFG
+branches with distinct image positions and shared visual features.
 CPU and tiny-model checks establish contracts. NPU regression coverage also
 compares training and inference BF16 predictions with their configured operations.
 Full-checkpoint hardware acceptance records are kept in

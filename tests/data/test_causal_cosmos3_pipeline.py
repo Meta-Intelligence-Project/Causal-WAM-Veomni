@@ -37,9 +37,10 @@ from veomni.data.causal_cosmos3.datasets.validation import (
 from veomni.data.causal_cosmos3.transforms.layout import resolve_camera_roles
 from veomni.data.causal_cosmos3.transforms.tokenization import (
     add_special_tokens,
-    build_prompt_tokenizer,
+    build_prompt_processor,
     tokenize_prompt,
 )
+from veomni.models import build_processor, build_tokenizer
 from veomni.trainer.base import BaseTrainer
 from veomni.trainer.causal_cosmos3 import CausalCosmos3Trainer
 from veomni.trainer.dit_trainer import (
@@ -51,8 +52,9 @@ from veomni.trainer.dit_trainer import (
 )
 
 
-def tokenize(text):
-    return [1] + list(text.encode()) + [2]
+def tokenize(text, *, image=None):
+    assert image is None, "Image tests must use the native prompt processor"
+    return dict(text_token_ids=[1] + list(text.encode()) + [2], und_pixels=None, und_grid=None, und_image_start=None)
 
 
 def statistics():
@@ -99,25 +101,49 @@ def tokenizer_root(tmp_path):
     return root
 
 
+@pytest.fixture
+def processor_root(tokenizer_root):
+    from transformers import Cosmos3EdgeImageProcessor, Cosmos3EdgeProcessor, Cosmos3EdgeVideoProcessor
+
+    tokenizer = build_tokenizer(str(tokenizer_root / "text_tokenizer"))
+    tokenizer.add_tokens(["<|image_pad|>", "<|video_pad|>"], special_tokens=True)
+    template = (
+        "{% for m in messages %}{{ m.role }} {% for item in m.content %}"
+        "{% if item.type == 'image' %}<|vision_start|><|image_pad|><|vision_end|>"
+        "{% else %}{{ item.text }}{% endif %} {% endfor %}{{ eos_token }} {% endfor %}"
+        "{% if add_generation_prompt %}assistant{% endif %}"
+    )
+    processor = Cosmos3EdgeProcessor(
+        tokenizer=tokenizer,
+        image_processor=Cosmos3EdgeImageProcessor(),
+        video_processor=Cosmos3EdgeVideoProcessor(),
+        chat_template=template,
+    )
+    processor.save_pretrained(tokenizer_root)
+    return tokenizer_root
+
+
 @pytest.mark.parametrize("prompt,chat_ids", [("", [2, 1, 3]), ("hello", [2, 4, 1, 3]), ("机器人", [2, 5, 1, 3])])
-def test_prompt_tokenizer_chat_and_boundaries(tokenizer_root, prompt, chat_ids):
-    tokenizer = build_prompt_tokenizer(tokenizer_root / "text_tokenizer")
-    assert tokenizer.padding_side == "right"
-    assert tokenize_prompt(prompt, tokenizer=tokenizer) == chat_ids + [1, 6]
+def test_prompt_processor_chat_and_boundaries(processor_root, prompt, chat_ids):
+    processor = build_prompt_processor(processor_root)
+    assert processor.tokenizer.padding_side == "right"
+    expected = dict(text_token_ids=chat_ids + [1, 8], und_pixels=None, und_grid=None, und_image_start=None)
+    assert tokenize_prompt(prompt, processor=processor) == expected
+    assert tokenize_prompt(prompt, processor=processor, image=None) == expected
 
 
-def test_prompt_tokenizer_truncates_chat_before_boundaries(tokenizer_root):
-    tokenizer = build_prompt_tokenizer(tokenizer_root / "text_tokenizer")
-    ids = tokenize_prompt("hello " * 5000, tokenizer=tokenizer)
-    assert ids == [2] + [4] * 4095 + [1, 6]
+def test_prompt_processor_truncates_chat_before_boundaries(processor_root):
+    processor = build_prompt_processor(processor_root)
+    ids = tokenize_prompt("hello " * 5000, processor=processor)["text_token_ids"]
+    assert ids == [2] + [4] * 4095 + [1, 8]
     assert len(ids) == 4098
 
 
-def test_prompt_tokenizer_preserves_special_tokens_and_existing_ids(tokenizer_root):
-    tokenizer = build_prompt_tokenizer(tokenizer_root / "text_tokenizer")
+def test_prompt_processor_preserves_special_tokens_and_existing_ids(processor_root):
+    tokenizer = build_prompt_processor(processor_root).tokenizer
     vocab, special = tokenizer.get_vocab(), dict(tokenizer.special_tokens_map)
     _, ids = add_special_tokens(tokenizer)
-    assert ids == {"start_of_generation": 6, "end_of_generation": 7}
+    assert ids == {"start_of_generation": 8, "end_of_generation": 9}
     assert tokenizer.get_vocab() == vocab
     assert tokenizer.special_tokens_map == special
     assert tokenizer.convert_tokens_to_ids("hello") == 4
@@ -674,7 +700,7 @@ def test_getitem_skips_errors_but_make_sample_propagates(roots, monkeypatch, cap
 
 def test_getitem_skips_tokenizer_errors_but_make_sample_propagates(roots):
     ds = dataset(roots[0])
-    ds.tokenize = lambda prompt: [[1, 2]]
+    ds.tokenize = lambda prompt, *, image=None: dict(tokenize(prompt, image=image), text_token_ids=[[1, 2]])
     assert ds[0] == []
     with pytest.raises(ValueError, match="tokenize must return a 1D sequence"):
         ds.make_sample(0)
@@ -788,14 +814,17 @@ def test_dataset_factory_defaults_to_action_and_reuses_statistics(roots, monkeyp
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("sampling", ["sample_uniform", "source_weighted"])
-def test_dataset_factory_video_ignores_action_dependencies(video_root, roots, monkeypatch, sampling):
+@pytest.mark.parametrize("use_und_image", [False, True])
+def test_dataset_factory_video_ignores_action_dependencies(
+    video_root, roots, processor_root, monkeypatch, sampling, use_und_image
+):
     import veomni.data.causal_cosmos3.datasets.pipeline as pipeline
     import veomni.data.causal_cosmos3.readers.lerobot as reader
 
     patch_rank(monkeypatch, 1)
     cfg = config(roots, sampling, 0)
     cfg.update(stage="video", geometry=dict(latent_block_size=3, temporal_compression=4))
-    cfg["sample"] = dict(full_history=False, history_range=[3, 3])
+    cfg["sample"] = dict(full_history=False, history_range=[3, 3], use_und_image=use_und_image)
     cfg["sources"][0].pop("statistics")  # This root also has no action/state columns.
     cfg["sources"][0]["candidates"] = dict(mode="segmented", max_actions=17)
     cfg["sources"][1]["statistics"] = "/not/read/by/video.json"
@@ -811,11 +840,13 @@ def test_dataset_factory_video_ignores_action_dependencies(video_root, roots, mo
     for name in ("Geometry", "ActionColumns", "ActionProcessor"):
         monkeypatch.setattr(pipeline, name, fail)
     monkeypatch.setattr(reader, "decode_into", lambda path, queries, output, **kwargs: output.fill(0))
-    built = build_dataset(cfg, tokenize)
+    encode = partial(tokenize_prompt, processor=build_prompt_processor(processor_root)) if use_und_image else tokenize
+    built = build_dataset(cfg, encode)
     subsets = _split_subsets(built)
     assert len(subsets) == 2 and cfg == original
     for i, subset in enumerate(subsets):
         assert type(subset) is VideoDataset
+        assert subset.use_und_image is use_und_image
         assert subset.root == str(roots[i]) and subset.source == f"source{i}"
         assert subset.seed == 19 + i and subset.rank == 1 and subset.selected_episodes == {17}
         assert subset.decode_threads == 1 and subset.tolerance_s == 0.002
@@ -1173,33 +1204,88 @@ def action_args(tmp_path, roots, monkeypatch, mode, rank=0):
     return args, cfg
 
 
-def test_checkpoint_assets_and_real_tokenizer_reach_dataset(tmp_path, roots, monkeypatch, tokenizer_root):
+@pytest.mark.parametrize("separate_processor", [False, True])
+def test_checkpoint_assets_and_real_processor_reach_dataset(
+    tmp_path, roots, monkeypatch, processor_root, separate_processor
+):
     from tasks.train_causal_cosmos3 import configure_args
 
     args, dataset_config = action_args(tmp_path, roots, monkeypatch, "sample_uniform")
-    args.model.model_path = str(tokenizer_root)
+    weights_root = processor_root
+    if separate_processor:
+        weights_root = tmp_path / "weights"
+        (weights_root / "vae").mkdir(parents=True)
+        (weights_root / "text_tokenizer").mkdir()
+        args.model.processor_path = str(processor_root)
+    args.model.model_path = str(weights_root)
     args.model.condition_model_path = "condition-config"
     args.model.condition_model_cfg = {"shift": 2}
     args.train.checkpoint.load_path = "full-dcp-resume"
     original_config = args.model.config_path
     configure_args(args)
-    assert args.model.model_path == str(tokenizer_root / "transformer")
-    assert args.model.tokenizer_path == str(tokenizer_root / "text_tokenizer")
-    assert args.model.condition_model_cfg == {"shift": 2, "vae_path": str(tokenizer_root / "vae")}
+    assert args.model.model_path == str(weights_root / "transformer")
+    assert args.model.processor_path == str(processor_root)
+    assert args.model.condition_model_cfg == {
+        "shift": 2,
+        "use_und_image": False,
+        "vae_path": str(weights_root / "vae"),
+    }
     assert args.model.config_path == original_config
     assert args.model.condition_model_path == "condition-config"
     assert args.train.checkpoint.load_path == "full-dcp-resume"
 
-    tokenizer = build_prompt_tokenizer(args.model.tokenizer_path)
-    encode = partial(tokenize_prompt, tokenizer=tokenizer)
+    processor = build_prompt_processor(args.model.processor_path)
+    encode = partial(tokenize_prompt, processor=processor)
+    assert encode("hello")["text_token_ids"] == [2, 4, 1, 3, 1, 8]
+    assert encode("hello " * 5000)["text_token_ids"] == [2] + [4] * 4095 + [1, 8]
     trainer = CausalCosmos3Trainer(args, dataset_config=dataset_config, tokenize=encode)
     microbatches = next(iter(trainer.base.train_dataloader))
     assert len(microbatches) == 2
     for batch in microbatches:
         for sample in batch["samples"]:
-            assert sample["text_token_ids"].tolist() == encode(sample["prompt"])
+            assert sample["text_token_ids"].tolist() == encode(sample["prompt"])["text_token_ids"]
             assert sample["token_layout"]["text"] == len(sample["text_token_ids"])
             assert sample["token_length"] == sum(sample["token_layout"].values())
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("model_enabled", [False, True])
+@pytest.mark.parametrize("data_enabled", [False, True])
+def test_und_image_training_startup(tmp_path, roots, processor_root, monkeypatch, data_enabled, model_enabled):
+    import tasks.train_causal_cosmos3 as entry
+
+    args, dataset_config = action_args(tmp_path, roots, monkeypatch, "sample_uniform")
+    args.model.model_path = str(processor_root)
+    args.model.condition_model_cfg["use_und_image"] = model_enabled
+    dataset_config["sample"].update(video=True, use_und_image=data_enabled)
+    monkeypatch.setattr(entry, "parse_causal_cosmos3_args", lambda: (args, dataset_config))
+    # A compatible processor wrapper can supply the same prompt interface.
+    processor = build_processor(str(processor_root))
+    wrapper = SimpleNamespace(
+        tokenizer=processor.tokenizer,
+        apply_chat_template=processor.apply_chat_template,
+        image_processor=processor.image_processor,
+        image_token_id=processor.image_token_id,
+    )
+    monkeypatch.setattr("veomni.data.causal_cosmos3.transforms.tokenization.build_processor", lambda path: wrapper)
+    if data_enabled and not model_enabled:
+        with pytest.raises(ValueError, match=r"data\.sample\.use_und_image=true requires model\.condition_model_cfg"):
+            entry.main()
+        return
+    if model_enabled:
+        (processor_root / "vision_encoder").mkdir()
+    if data_enabled:
+        weights = processor_root / "vision_encoder/model.safetensors"
+        weights.touch()  # Startup checks presence. The first image triggers the actual load.
+    trainers = []
+
+    monkeypatch.setattr(CausalCosmos3Trainer, "train", lambda self: trainers.append(self))
+    entry.main()
+    [trainer] = trainers
+    condition = trainer.base.args.model.condition_model_cfg
+    assert trainer.dataset_config["sample"]["use_und_image"] is data_enabled
+    assert condition["use_und_image"] is model_enabled
+    assert condition.get("vision_encoder_path") == (str(processor_root) if model_enabled else None)
 
 
 def test_checkpoint_assets_require_a_root():
@@ -1210,17 +1296,16 @@ def test_checkpoint_assets_require_a_root():
         configure_args(args)
 
 
-@pytest.mark.parametrize("component", ["text_tokenizer", "vae"])
-def test_checkpoint_assets_report_missing_components(tmp_path, tokenizer_root, component):
+def test_checkpoint_assets_report_missing_vae(tmp_path, tokenizer_root):
     from tasks.train_causal_cosmos3 import configure_args
 
     # 保留组件内容，模拟该组件不在约定的根目录下。
-    (tokenizer_root / component).rename(tmp_path / "moved-component")
+    (tokenizer_root / "vae").rename(tmp_path / "moved-component")
     args = VeOmniDiTArguments(
         model=DiTModelArguments(model_path=str(tokenizer_root), config_path="native-config"),
         data=DiTDataArguments(train_path="unused"),
     )
-    with pytest.raises(FileNotFoundError, match=component):
+    with pytest.raises(FileNotFoundError, match="vae"):
         configure_args(args)
 
 
@@ -1529,9 +1614,9 @@ def test_default_json_prompt_reaches_tokenizer_and_packing(roots, monkeypatch):
     patch_rank(monkeypatch, 0)
     seen = []
 
-    def record_tokenize(prompt):
+    def record_tokenize(prompt, *, image=None):
         seen.append(prompt)
-        return tokenize(prompt)
+        return tokenize(prompt, image=image)
 
     loader = build_action_dataloader(config(roots, "sample_uniform", 0), record_tokenize)
     for pack in next(iter(loader)):
@@ -1542,8 +1627,8 @@ def test_default_json_prompt_reaches_tokenizer_and_packing(roots, monkeypatch):
             assert "duration" not in structured and "time" not in structured["actions"][0]
             assert structured["actions"][0]["description"] == sample["caption"] + "."
             assert structured["fps"] == sample["source_fps"] / 4
-            assert sample["text_token_ids"].tolist() == tokenize(prompt)
-            assert sample["token_layout"]["text"] == len(tokenize(prompt))
+            assert sample["text_token_ids"].tolist() == tokenize(prompt)["text_token_ids"]
+            assert sample["token_layout"]["text"] == len(tokenize(prompt)["text_token_ids"])
             assert sample["token_length"] == sum(sample["token_layout"].values())
 
 
@@ -1605,9 +1690,9 @@ def test_missing_caption_skips_training_and_validation_but_keeps_next_sample(roo
     ds = dataset(root, mode="policy", candidates=CandidateConfig(max_actions=32))
     seen = []
 
-    def record_tokenize(prompt):
+    def record_tokenize(prompt, *, image=None):
         seen.append(prompt)
-        return tokenize(prompt)
+        return tokenize(prompt, image=image)
 
     ds.tokenize = record_tokenize
     assert ds[0] == []
@@ -1634,7 +1719,7 @@ def test_missing_subtask_caption_uses_nonempty_task_text(roots):
 def test_empty_custom_prompt_skips_before_tokenization(roots, prompt):
     ds = dataset(roots[0], prompt_formatter=lambda sample: prompt)
 
-    def reject_tokenization(_):
+    def reject_tokenization(_, *, image=None):
         pytest.fail("An empty prompt must not reach tokenization")
 
     ds.tokenize = reject_tokenization
@@ -2840,7 +2925,7 @@ def _validation_gloo_worker(rank, evaluation, output_dir, endpoint):
                 model_fwd_context=nullcontext(),
                 validation_config=config,
                 args=SimpleNamespace(
-                    model=SimpleNamespace(tokenizer_path=None),
+                    model=SimpleNamespace(processor_path=None),
                     train=SimpleNamespace(
                         global_rank=rank,
                         wandb=SimpleNamespace(enable=False),
@@ -2950,13 +3035,56 @@ def test_inference_initial_reader_requests_only_one_observation(roots, monkeypat
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_inference_fps_prompt_and_payload_match_training_dataset(roots, monkeypatch):
+@pytest.mark.parametrize("use_und_image", [False, True])
+def test_inference_builds_training_prompt_processor(processor_root, monkeypatch, use_und_image):
+    import veomni.models.diffusers.causal_cosmos3.inference as inference
+
+    model = torch.nn.Linear(1, 1)
+    model.config = SimpleNamespace(patch_size=2)
+    model.weight_loading_report = {"mode": "complete"}
+    monkeypatch.setattr(inference, "load_trained_model", lambda *args, **kwargs: model)
+    monkeypatch.setattr(inference, "Cosmos3VideoVAE", lambda *args, **kwargs: None)
+    config = dict(
+        processor_path=str(processor_root),
+        use_und_image=use_und_image,
+        vae="unused",
+        statistics=statistics(),
+        source={},
+    )
+    pipe = inference.CausalCosmos3Pipeline.from_pretrained("unused", config)
+    image = torch.full((3, 64, 64), 13, dtype=torch.uint8) if use_und_image else None
+    expected = tokenize_prompt("move", processor=build_prompt_processor(processor_root), image=image)
+    actual = pipe.tokenize("move", image=image)
+    assert actual["text_token_ids"] == expected["text_token_ids"]
+    assert actual["und_grid"] == expected["und_grid"]
+    assert actual["und_image_start"] == expected["und_image_start"]
+    if use_und_image:
+        torch.testing.assert_close(actual["und_pixels"], expected["und_pixels"])
+        assert pipe.config["vision_encoder_path"] == str(processor_root)
+    assert pipe.vision_encoder is None
+    assert isinstance(pipe.processor, ActionProcessor)
+    assert pipe.prompt_processor is not pipe.processor
+    assert "vision_encoder_path" not in config
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("use_und_image", [False, True])
+def test_inference_fps_prompt_and_payload_match_training_dataset(roots, processor_root, monkeypatch, use_und_image):
     import veomni.data.causal_cosmos3.readers.lerobot as reader
     from veomni.data.causal_cosmos3.readers.observation import read_teacher_window
 
     monkeypatch.setattr(reader, "decode_into", lambda path, timestamps, output, **kwargs: output.fill(13))
-    training = dataset(roots[0], candidates=CandidateConfig(max_actions=64, use_subtask=False))
-    training.video = True
+    encode = partial(tokenize_prompt, processor=build_prompt_processor(processor_root))
+    training = ActionDataset(
+        roots[0],
+        source="fixture",
+        processor=ActionProcessor(statistics()),
+        tokenize=encode,
+        cameras={"head": "cam"},
+        viewpoint="ego_view",
+        candidates=CandidateConfig(max_actions=64, use_subtask=False),
+        use_und_image=use_und_image,
+    )
     expected = training.make_sample(0, mode="policy", history=3)
     actual = read_teacher_window(
         roots[0],
@@ -2966,15 +3094,23 @@ def test_inference_fps_prompt_and_payload_match_training_dataset(roots, monkeypa
         source=dict(cameras=dict(head="cam"), viewpoint="ego_view"),
         processor=training.processor,
         geometry=training.geometry,
-        tokenize=tokenize,
+        tokenize=encode,
         task="policy",
         history=3,
+        use_und_image=use_und_image,
     )
     assert actual["conditioning_fps_action"] == expected["conditioning_fps_action"] == 25
     assert actual["conditioning_fps"] == expected["conditioning_fps"] == 6.25
     assert actual["prompt"] == expected["prompt"]
     for key in ("video", "action", "states", "anchors", "action_mask", "state_mask", "text_token_ids"):
         torch.testing.assert_close(actual[key], expected[key], atol=0, rtol=0)
+    assert actual["token_length"] == expected["token_length"]
+    assert actual["und_grid"] == expected["und_grid"]
+    assert actual["und_image_start"] == expected["und_image_start"]
+    if use_und_image:
+        torch.testing.assert_close(actual["und_pixels"], expected["und_pixels"], atol=0, rtol=0)
+    else:
+        assert actual["und_pixels"] is expected["und_pixels"] is None
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -3044,3 +3180,124 @@ def test_inference_exports_measured_gt_before_normalization_clipping(roots, monk
     )
     assert sample["action"][:, 0].eq(1.5).all()
     torch.testing.assert_close(sample["ground_truth_actions"][:, 0], torch.arange(1, 33, dtype=torch.float32))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("stage", ["action", "video"])
+def test_und_image_requires_decoded_video(roots, stage):
+    factory = dataset if stage == "action" else video_dataset
+    options = {} if stage == "action" else {"video": False}
+    with pytest.raises(ValueError, match="use_und_image requires video=True"):
+        factory(roots[0], use_und_image=True, **options)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize(
+    "encoded",
+    [
+        [1, 2],
+        {"text_token_ids": [1, 2]},
+        dict(text_token_ids=[1, 2], und_pixels=None, und_grid=None, und_image_start=None),
+    ],
+)
+@pytest.mark.parametrize("stage", ["action", "video"])
+def test_image_tokenizer_requires_image_metadata(roots, monkeypatch, encoded, stage, request):
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+
+    monkeypatch.setattr(reader, "decode_into", lambda path, queries, output, **kwargs: output.fill(0))
+    if stage == "action":
+        ds = dataset(roots[0])
+        ds.video = ds.use_und_image = True
+    else:
+        ds = video_dataset(request.getfixturevalue("video_root"), use_und_image=True)
+    ds.tokenize = lambda prompt, *, image: encoded
+    with pytest.raises(ValueError, match="UND image metadata"):
+        ds.make_sample(0, history=1)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("field", ["text_token_ids", "und_pixels", "und_grid", "und_image_start"])
+@pytest.mark.parametrize("omit", [False, True])
+def test_image_tokenizer_reports_each_missing_field(video_root, monkeypatch, field, omit):
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+
+    monkeypatch.setattr(reader, "decode_into", lambda path, queries, output, **kwargs: output.fill(0))
+    encoded = dict(text_token_ids=[1, 2], und_pixels=torch.zeros(4, 12), und_grid=(1, 1), und_image_start=0)
+    if omit:
+        encoded.pop(field)
+    else:
+        encoded[field] = None
+    ds = video_dataset(video_root, use_und_image=True)
+    ds.tokenize = lambda prompt, *, image: encoded
+    with pytest.raises(ValueError, match=rf"UND image metadata fields: {field}$"):
+        ds.make_sample(0, history=1)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("use_und_image", [False, True])
+@pytest.mark.parametrize("stage", ["action", "video"])
+def test_window_first_frame_uses_decoded_window_and_counts_image_tokens(
+    roots, processor_root, monkeypatch, use_und_image, stage, request
+):
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+
+    processor = build_prompt_processor(processor_root)
+
+    def decode(path, queries, output, **kwargs):
+        channel, y, x = np.ogrid[:3, : output.shape[2], : output.shape[3]]
+        for i, timestamp in enumerate(queries):
+            output[:, i] = (round(timestamp * 30) + channel + 2 * y + 3 * x) % 256
+
+    monkeypatch.setattr(reader, "decode_into", decode)
+    common = dict(
+        source="test",
+        cameras={"head": "cam"},
+        viewpoint="ego_view",
+        candidates=CandidateConfig(max_actions=32, start_stride=8),
+        tokenize=partial(tokenize_prompt, processor=processor),
+        use_und_image=use_und_image,
+    )
+    if stage == "action":
+        ds = ActionDataset(roots[0], processor=ActionProcessor(statistics()), **common)
+        sample = ds.make_sample(1, mode="policy", history=1)
+    else:
+        ds = VideoDataset(request.getfixturevalue("video_root"), **common)
+        sample = ds.make_sample(1, history=1)
+    assert sample["window"].start > 0
+    if not use_und_image:
+        assert all(sample[key] is None for key in ("und_pixels", "und_grid", "und_image_start"))
+        assert (
+            sample["text_token_ids"].tolist()
+            == tokenize_prompt(sample["prompt"], processor=processor)["text_token_ids"]
+        )
+        return
+    native = processor.image_processor(images=sample["video"][:, 0], return_tensors="pt")
+    torch.testing.assert_close(sample["und_pixels"], native.pixel_values)
+    assert int(sample["video"][0, 0, 0, 0]) == sample["window"].start
+    start = sample["und_image_start"]
+    h, w = sample["und_grid"]
+    ids = sample["text_token_ids"]
+    assert ids[start : start + h * w].tolist() == [processor.image_token_id] * (h * w)
+    assert sample["token_layout"]["text"] == len(ids)
+    truncated = tokenize_prompt("hello " * 4096, image=sample["video"][:, 0], processor=processor)
+    assert len(truncated["text_token_ids"]) == 4098
+    assert truncated["text_token_ids"][start : start + h * w] == [processor.image_token_id] * (h * w)
+    assert truncated["text_token_ids"][start + h * w] == processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("end_position", [4095, 4096])
+def test_prompt_processor_image_end_truncation_boundary(processor_root, end_position):
+    processor = build_prompt_processor(processor_root)
+    image = np.zeros((3, 32, 32), dtype=np.uint8)
+    baseline = tokenize_prompt("hello", processor=processor, image=image)
+    vision_end_id = processor.tokenizer.convert_tokens_to_ids("<|vision_end|>")
+    original_position = baseline["text_token_ids"].index(vision_end_id)
+    processor.chat_template = "hello " * (end_position - original_position) + processor.chat_template
+    if end_position >= 4096:
+        with pytest.raises(ValueError, match="prefix budget"):
+            tokenize_prompt("hello", processor=processor, image=image)
+    else:
+        result = tokenize_prompt("hello", processor=processor, image=image)
+        assert result["text_token_ids"][4095] == vision_end_id
+        assert len(result["text_token_ids"]) == 4098

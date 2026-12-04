@@ -264,6 +264,8 @@ class Cosmos3Model(PreTrainedModel):
         output_text_logits: bool = False,
         output_hidden_states: bool = False,
         targets: dict | None = None,
+        und_image_features: torch.Tensor | None = None,
+        und_image_rows: torch.Tensor | None = None,
     ) -> Cosmos3Output:
         """Forward prepatchified VAE latents and optional action/state payloads.
 
@@ -323,6 +325,10 @@ class Cosmos3Model(PreTrainedModel):
             torch.searchsorted(plan.gen_indexes, indexes) for indexes in (vi, ai, si)
         )
         und = self.embed_tokens(input_ids)
+        if (und_image_rows is None) != (und_image_features is None):
+            raise ValueError("UND image features and row indexes must be supplied together")
+        if und_image_features is not None:
+            und = und.index_copy(0, und_image_rows, und_image_features.to(und))
         video = self.proj_in(video_tokens) + time_embedding(video_timesteps, vi)
         gen = video.new_zeros(len(plan.gen_indexes), self.config.hidden_size).index_copy(0, video_rows, video)
         if len(ai):

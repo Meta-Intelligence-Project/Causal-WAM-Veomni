@@ -14,6 +14,10 @@
 
 condition 和 transformer 依赖 core；core 不依赖两者。文本 UND 路径仍属于联合网络，不放入冻结的 condition model。数据读取留在 `veomni/data/causal_cosmos3/`，trainer 留在 `veomni/trainer/causal_cosmos3.py`。
 
+Edge 动作训练通过 `data.sample.use_und_image` 把当前采样窗口的首帧加入 UND。开启数据侧时，训练入口要求同时开启 `model.condition_model_cfg.use_und_image`。两个开关均默认关闭。单独开启模型侧时，condition model 只在首次收到图像像素时加载冻结的 vision encoder 和 projector。
+
+原生 processor 的 chat template 生成图像占位行，packing 为这些行分配空间 mRoPE。condition model 在 SigLIP2 前将 processor 输出的 patch 恢复为逐行顺序，编码后再按空间块分组送入 projector。主网络在 embedding 后写入视觉特征，再执行逐样本 causal attention。
+
 网络与条件的注册 key 仍为 `cosmos3` 和 `causal_cosmos3_condition`，配置文件及 checkpoint 参数名不变。直接导入 Python 类时使用新的子包路径；通过 `build_config()` / `build_foundation_model()` 构建的代码无需修改。
 
 ## 选择结构
