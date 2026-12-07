@@ -480,6 +480,106 @@ fields, action noise and action targets, and passes `current_actions=None` and
 before RNG draws. The final dtype conversion only touches payloads returned by
 Packing.
 
+### IDM training on the frame-sampling branch
+
+`data.sample.mode: inverse_dynamics` now trains **both video and action** in
+one packed forward. It replaces this branch's earlier action-only IDM training
+semantics; `policy`, `forward_dynamics` and pure-video visibility are unchanged.
+The literal `joint` option still mixes FD/ID/Policy samples, so its ID subset
+also uses the new semantics. Use `policy` for the joint-denoising baseline.
+
+IDM reuses the existing two video copies: `C` supplies the observed future video
+for action prediction, and `V` is independently supervised for video denoising.
+For the same block, visibility is:
+
+| Query | C | V | Action | State |
+| --- | --- | --- | --- | --- |
+| C | yes | no | no | no |
+| V | no | yes | no | no |
+| Action | yes | no | yes | yes |
+| State | yes | no | yes | yes |
+
+All four streams also read text and the existing bounded history of earlier
+`C` frames. No stream reads future-block state. State remains an unnoised
+condition, using the existing projection without a time embedding or state loss.
+Both video copies exclude state/action KV, preventing cross-layer feedback.
+The model still shares GEN parameters; action gradients can update video
+representations through the condition stream. No detach or additional freeze
+is introduced.
+
+ActionDataset and ActionFrameDataset add `target_frame_indexes_vision` for ID
+training (all latents after the first). Packing independently selects the second
+copy's targets; absent this field, targets remain the complement of
+`condition_frame_indexes_vision`. The first latent is never a video target;
+temporal padding and invalid action channels remain excluded from supervision.
+No token stream, parameter, position convention or token-count formula is added.
+
+The paired IDM recipes are:
+
+- `configs/dit/pretraining/causal_cosmos3_edge_action_frame_idm.yaml`
+- `configs/dit/posttraining/causal_cosmos3_edge_action_frame_idm.yaml`
+
+They preserve their corresponding policy recipe's data, optimizer and batching
+settings, with separate output directories and these explicit condition options:
+
+```yaml
+model:
+  condition_model_cfg:
+    cond_noise_prob: 0.0
+    action_time_sampler: waver
+    action_shift: 3.0
+data:
+  sample:
+    mode: inverse_dynamics
+```
+
+The configuration-class defaults for `action_time_sampler` and `action_shift`
+remain `null`, inheriting the video distribution and shift. The two IDM recipes
+explicitly use the `waver` distribution with action shift `3.0`, matching video
+at the current `256` resolution while keeping independent draws. IDM video
+retains its resolution-dependent shift (`256`: 3, `480`: 5); the explicit action
+shift stays `3.0` if the video resolution changes.
+
+The frame-wise policy recipes (root, pretraining and posttraining) inherit
+`waver` and the resolution-dependent shift from the unchanged `condition.json`.
+At the current `256` resolution, Policy and IDM both use `waver` with shift `3.0`
+for video and action. Policy shares each sampled timestep across video/action;
+IDM samples them independently. At other resolutions, align the explicit IDM
+action shift before comparing the recipes.
+
+ID action times are **independent draws**, one per block; FD/Policy continue
+sharing video times. Explicit
+`prepare(action_sigmas=...)` supplies times on the video-latent grid; they are
+mapped to action steps using `action_frame_ids`. Packing accepts the mapped
+`action_timesteps` separately.
+
+`cond_noise_prob` defaults to `0.0` in both the configuration class and the IDM
+recipes, keeping condition video clean. Set it to `0.5` to enable condition-video
+augmentation with a 50% probability independently per ID sample. When selected,
+fresh sigmas come from the video sampler, one per
+block, and fresh Gaussian noise is mixed as `(1-sigma)*C + sigma*noise`.
+The first latent stays clean. The augmented copy has no direct video loss;
+original clean video/action still define both velocity targets. Noised IDM `C`
+tokens receive their actual time embedding. Zero-noise conditions retain the
+existing video-prior representation without an added time embedding; other tasks
+retain legacy target-only time embeddings. The time and noise RNGs remain checkpointed
+through the existing interface. Enabling augmentation changes later draws;
+FD/Policy/video-only packs do not consume any augmentation RNG.
+
+Both losses retain **uniform** time weighting and the existing `10:10` total
+multipliers; BSMNTW is not introduced. The fixed loss-validation path explicitly
+supplies both time streams and disables condition augmentation, without advancing
+training RNG. Its clean-video-conditioned action loss is not an execution-success
+metric for generated-video conditioning. The existing inference sampler uses its
+condition indexes to select active streams, overriding training target metadata;
+this migration does not add a two-stage rollout, KV cache or policy server.
+
+For review, the core contracts live in
+[`attention.py`](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/attention.py),
+[`packing.py`](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/packing.py)
+and the
+[condition model](../../veomni/models/diffusers/causal_cosmos3/cosmos3_condition/modeling_cosmos3_condition.py).
+
 Packing keeps three responsibilities: `build_packed_layout()` registers final
 token spans, `build_position_ids()` constructs CPU FP32 mRoPE coordinates, and
 `pack_model_inputs()` assembles payloads, timesteps and supervision masks.
@@ -801,8 +901,11 @@ The call sequence is:
    stream only for Action. Video does not require an action seed or action fields.
    It then calls the existing `sample_sigmas()` and `prepare()` methods. Time
    distributions, shifts, block mapping, masks and model loss weights are shared
-   with training. `sample_sigmas(..., generator=...)` accepts an independent
-   generator; training retains its original default generator.
+   with training. Callers explicitly pass `sampler` and `shift` to
+   `sample_sigmas(samples, sampler=..., shift=..., generator=...)`; the method
+   handles block sampling and frame expansion without selecting a modality.
+   The optional `generator` accepts an independent RNG; training retains its
+   original default generator.
 4. The current model runtime executes under `torch.no_grad()` and its own
    parallel state and forward context. Validation does not call backward or
    the training postforward reduction that divides by gradient accumulation.

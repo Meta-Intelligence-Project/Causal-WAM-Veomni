@@ -31,6 +31,7 @@ def sample_input(task="policy", *, actions=32, text=2, height=2, width=2, histor
     geometry = geometry or Geometry()
     frames = 1 + actions // geometry.actions_per_latent
     return dict(
+        mode={"fd": "forward_dynamics", "id": "inverse_dynamics", "policy": "policy"}[task],
         text_token_ids=torch.arange(text),
         video_latents=torch.zeros(2, frames, height, width),
         action=torch.zeros(actions, 4),
@@ -730,6 +731,7 @@ def test_payloads_follow_reordered_final_spans(monkeypatch, has_action):
         },
         history_blocks=old_layout.history_blocks,
         block_sizes=old_layout.block_sizes,
+        modes=old_layout.modes,
     )
     monkeypatch.setattr(
         packing, "build_packed_layout", lambda *args, **kwargs: (reordered_layout, reordered_spans, length)
@@ -989,3 +991,52 @@ def test_invalid_timestep_and_supervision_metadata(key, value, match):
         sample[key] = value
     with pytest.raises(ValueError, match=match):
         pack_model_inputs([sample], [sample["video_latents"]], [sample["action"]], timesteps=times)
+
+
+@pytest.mark.parametrize("task", ["fd", "policy", "id"])
+def test_idm_visibility_and_legacy_visibility_in_mixed_pack(task):
+    samples = [sample_input(task, actions=64), sample_input("policy")]
+    if task == "id":
+        samples[0]["target_frame_indexes_vision"] = [1, 2, 3, 4]
+    layout, _, _ = build_packed_layout(samples)
+    plan = prepare_attention(layout, "cpu", "grouped", max_kv_tokens=13)
+    expected = torch.zeros(len(plan.gen_indexes), len(layout.roles), dtype=torch.bool)
+    for row, q in enumerate(plan.gen_indexes.tolist()):
+        sample, block, role = layout.sample_ids[q], layout.block_ids[q], layout.roles[q]
+        start = max(0, 1 + block * layout.block_sizes[sample])
+        for k, key_role in enumerate(layout.roles):
+            if layout.sample_ids[k] != sample:
+                continue
+            same_block = layout.block_ids[k] == block
+            past = key_role == 0 and start - layout.history_blocks[sample] <= layout.frame_ids[k] < start
+            if sample == 0 and task == "id":
+                if layout.modalities[q] in (2, 3):
+                    same = same_block and (key_role == 0 or layout.modalities[k] in (2, 3))
+                elif role == 0:
+                    same = same_block and key_role == 0
+                else:
+                    same = same_block and layout.modalities[k] == 1 and key_role in (1, 2)
+                allowed = key_role == -1 or past or same
+            elif role == 3:
+                allowed = key_role == -1 or (same_block and key_role == 3)
+            else:
+                # Frozen scalar oracle for the pre-migration policy/FD contract.
+                allowed_roles = {0: (0,), 1: (1, 2, 3), 2: (2, 3)}[role]
+                allowed = key_role == -1 or past or (same_block and key_role in allowed_roles)
+            expected[row, k] = allowed
+    torch.testing.assert_close(dense_generation_mask(layout, "cpu"), expected)
+    grouped = torch.zeros_like(expected)
+    for chunk in plan.chunks:
+        qstart = kstart = 0
+        for qend, kend in zip(chunk.query_ends, chunk.kv_ends, strict=True):
+            grouped[chunk.query_indexes[qstart:qend, None], chunk.kv_indexes[None, kstart:kend]] = True
+            qstart, kstart = qend, kend
+    torch.testing.assert_close(grouped, expected)
+
+
+@pytest.mark.parametrize("targets", [[0], [3], [1, 1], [-1], [1.0]])
+def test_explicit_video_targets_reject_invalid_indexes(targets):
+    sample = sample_input("id")
+    sample["target_frame_indexes_vision"] = targets
+    with pytest.raises(ValueError):
+        build_packed_layout([sample])

@@ -303,3 +303,13 @@ read_sample 将已解析的 subtask 列名传给 read_frame_window；reader 从�
 该模式与 SWAM/DreamZero 的 language 块起点检查粒度一致，不检查块内部和末端观测的 subtask，也不保证窗口位于同一连续段。例如跨度为 16，subtask 0 在第 20 帧切为 1，t=0 时可以保留起点 0、16 的两个块，窗口为 [0,32]，在起点 32 停止扩展。候选数量和无效起点的处理沿用现有规则。
 
 现有 [CPU 测试](../../../tests/data/test_causal_cosmos3_frame_dataset.py) 覆盖扩展顺序、task 边界、末端回退、末帧起点、无效短样本、不同块跨度/stride、state 目标 offset 和纯视频采集。Dataset 测试覆盖实际读取、caption、RNG 恢复、validation 确定性及有限 epoch。
+
+## IDM 训练目标
+
+`mode: inverse_dynamics` 保留原有 frame-wise 选窗和 state/action 处理，但同时训练视频与动作。
+第一份视频作为条件；`target_frame_indexes_vision` 显式标记第二份视频首 latent 之后的去噪目标，
+不再由观测条件的补集推导。padding 的监督排除规则保持不变。`mode: policy` 的联合去噪行为保持原样。
+
+IDM 对照配置默认关闭条件视频加噪（`cond_noise_prob: 0.0`），保留该选项；设为 `0.5` 可启用 50% 概率的加噪。
+独立 action 时间采样保持启用，不启用 BSMNTW。
+配置、attention 可见性和验证边界见 [训练说明](../../usage/causal_cosmos3_training.md#idm-training-on-the-frame-sampling-branch)。

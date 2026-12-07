@@ -20,6 +20,9 @@ class CausalCosmos3ConditionConfig(PretrainedConfig):
         temporal_modality_margin=15000,
         attention_backend="dense",
         stage="action",
+        action_time_sampler=None,
+        action_shift=None,
+        cond_noise_prob=0.0,
         **kwargs,
     ):
         super().__init__(**kwargs)
@@ -33,6 +36,11 @@ class CausalCosmos3ConditionConfig(PretrainedConfig):
         self.seed = seed
         self.train_time_distribution = train_time_distribution
         self.shift = {"256": 3, "480": 5} if shift is None else shift
+        self.action_time_sampler = action_time_sampler
+        self.action_shift = action_shift
+        if not 0.0 <= cond_noise_prob <= 1.0:
+            raise ValueError("cond_noise_prob must be in [0, 1]")
+        self.cond_noise_prob = cond_noise_prob
         self.payload_dtype = payload_dtype
         self.patch_size = patch_size
         self.base_fps = base_fps

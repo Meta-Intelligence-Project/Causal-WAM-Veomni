@@ -855,6 +855,11 @@ def test_prepared_fields_match_existing_block_training(long_root, mode, offset):
             if (old.get_window_metadata(i)[0]["episode_index"], old.get_window_metadata(i)[1]) == (w.episode, first)
         )
         b = old.make_sample(old_index, mode=mode, history=3)
+        if mode == "inverse_dynamics":
+            expected_targets = list(range(1, len(a["condition_frame_indexes_vision"])))
+            assert a["target_frame_indexes_vision"] == b["target_frame_indexes_vision"] == expected_targets
+        else:
+            assert "target_frame_indexes_vision" not in a and "target_frame_indexes_vision" not in b
         for key in (
             "action",
             "states",

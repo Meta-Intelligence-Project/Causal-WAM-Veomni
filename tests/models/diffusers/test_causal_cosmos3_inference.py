@@ -56,6 +56,9 @@ class ConstantVelocity(torch.nn.Module):
 @pytest.mark.parametrize("fixed_step", [None, dict(t_list=[0.999, 0.5])])
 def test_sampling_freezes_other_blocks_conditions_and_invalid_channels(task, steps, fixed_step):
     sample = payload_sample(task, actions=64)
+    if task == "id":
+        # Dataset training metadata must not enable video generation in action-only inference.
+        sample["target_frame_indexes_vision"] = list(range(1, sample["video_latents"].shape[1]))
     model = ConstantVelocity()
     noise = {"video": torch.ones_like(sample["video_latents"]) * 3, "action": torch.ones_like(sample["action"]) * 4}
     before = copy.deepcopy(sample)

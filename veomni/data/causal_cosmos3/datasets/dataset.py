@@ -475,6 +475,8 @@ class ActionDataset(LeRobotDataset):
         layout = self.geometry.token_layout(window.actions, window.height, window.width, len(ids))
         sample.update(token_layout=layout, token_length=sum(layout.values()))
         sample["condition_frame_indexes_vision"] = list(range(latents)) if mode == "inverse_dynamics" else [0]
+        if mode == "inverse_dynamics":
+            sample["target_frame_indexes_vision"] = list(range(1, latents))
         sample["condition_frame_indexes_action"] = list(range(window.actions)) if mode == "forward_dynamics" else []
         return sample
 

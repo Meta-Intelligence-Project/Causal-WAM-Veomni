@@ -73,7 +73,7 @@ def test_teacher_forcing_sampling_indexes(frames, block_size, expected):
 def test_variable_pack_uses_one_draw_per_block(distribution):
     samples = [sigma_sample(7), sigma_sample(4, block_size=3, resolution="480"), sigma_sample(1)]
     condition = CausalCosmos3ConditionModel(device="cpu", seed=7, train_time_distribution=distribution)
-    actual = condition.sample_sigmas(samples)
+    actual = condition.sample_sigmas(samples, sampler=condition.time_sampler, shift=condition.shift)
     generator = torch.Generator(device="cpu").manual_seed(7)
     draws = TrainTimeSampler(distribution)(
         7, generator=generator, shifts=torch.tensor([3, 3, 3, 3, 5, 5, 3], dtype=torch.float32)
@@ -88,8 +88,12 @@ def test_variable_pack_uses_one_draw_per_block(distribution):
 
 def test_resolution_shift_and_scalar_shift():
     samples = [sigma_sample(7), sigma_sample(4, resolution="480")]
-    raw = CausalCosmos3ConditionModel(device="cpu", seed=19, shift=1).sample_sigmas(samples)
-    shifted = CausalCosmos3ConditionModel(device="cpu", seed=19).sample_sigmas(samples)
+    raw_condition = CausalCosmos3ConditionModel(device="cpu", seed=19, shift=1)
+    shifted_condition = CausalCosmos3ConditionModel(device="cpu", seed=19)
+    raw = raw_condition.sample_sigmas(samples, sampler=raw_condition.time_sampler, shift=raw_condition.shift)
+    shifted = shifted_condition.sample_sigmas(
+        samples, sampler=shifted_condition.time_sampler, shift=shifted_condition.shift
+    )
     for source, actual, shift in zip(raw, shifted, (3, 5), strict=True):
         expected = shift * source / (1 + (shift - 1) * source)
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
@@ -99,15 +103,13 @@ def test_resolution_shift_and_scalar_shift():
 @pytest.mark.parametrize("default_dtype", [torch.bfloat16, torch.float64])
 def test_sampling_keeps_fp32_before_any_dtype_conversion(distribution, default_dtype):
     samples = [sigma_sample(7), sigma_sample(4, resolution="480")]
-    expected = CausalCosmos3ConditionModel(device="cpu", seed=13, train_time_distribution=distribution).sample_sigmas(
-        samples
-    )
+    reference = CausalCosmos3ConditionModel(device="cpu", seed=13, train_time_distribution=distribution)
+    expected = reference.sample_sigmas(samples, sampler=reference.time_sampler, shift=reference.shift)
     previous = torch.get_default_dtype()
     try:
         torch.set_default_dtype(default_dtype)
-        actual = CausalCosmos3ConditionModel(
-            device="cpu", seed=13, train_time_distribution=distribution
-        ).sample_sigmas(samples)
+        condition = CausalCosmos3ConditionModel(device="cpu", seed=13, train_time_distribution=distribution)
+        actual = condition.sample_sigmas(samples, sampler=condition.time_sampler, shift=condition.shift)
     finally:
         torch.set_default_dtype(previous)
     for value, reference in zip(actual, expected, strict=True):
@@ -117,9 +119,11 @@ def test_sampling_keeps_fp32_before_any_dtype_conversion(distribution, default_d
 
 def test_sampling_metadata_stays_on_cpu_under_another_default_device():
     samples = [sigma_sample(7), sigma_sample(4, resolution="480")]
-    expected = CausalCosmos3ConditionModel(device="cpu", seed=11).sample_sigmas(samples)
+    reference = CausalCosmos3ConditionModel(device="cpu", seed=11)
+    expected = reference.sample_sigmas(samples, sampler=reference.time_sampler, shift=reference.shift)
     with torch.device("meta"):
-        actual = CausalCosmos3ConditionModel(device="cpu", seed=11).sample_sigmas(samples)
+        condition = CausalCosmos3ConditionModel(device="cpu", seed=11)
+        actual = condition.sample_sigmas(samples, sampler=condition.time_sampler, shift=condition.shift)
     for value, reference in zip(actual, expected, strict=True):
         assert value.device.type == "cpu"
         torch.testing.assert_close(value, reference, atol=0, rtol=0)
@@ -131,20 +135,24 @@ def test_sampling_metadata_stays_on_cpu_under_another_default_device():
 def test_official_runtime_restores_time_and_noise_streams(device):
     samples = [sigma_sample(7), sigma_sample(4, resolution="480")]
     condition = CausalCosmos3ConditionModel(device=device, seed=5)
-    condition.sample_sigmas(samples)
+    condition.sample_sigmas(samples, sampler=condition.time_sampler, shift=condition.shift)
     torch.randn((17,), device=device, dtype=torch.float32, generator=condition.generator)
     # 直接调用官方 runtime 钩子并序列化，不为测试重新实现保存/恢复逻辑。
     runtime = SimpleNamespace(condition_model=condition)
     buffer = io.BytesIO()
     torch.save(DiTModelRuntime.extra_state(runtime), buffer)
-    expected_time = condition.sample_sigmas(samples)
+    expected_time = condition.sample_sigmas(samples, sampler=condition.time_sampler, shift=condition.shift)
     expected_noise = torch.randn((17,), device=device, dtype=torch.float32, generator=condition.generator)
     buffer.seek(0)
     restored = CausalCosmos3ConditionModel(device=device, seed=999)
     DiTModelRuntime.load_extra_state(
         SimpleNamespace(condition_model=restored), torch.load(buffer, map_location=device, weights_only=True)
     )
-    for actual, expected in zip(restored.sample_sigmas(samples), expected_time, strict=True):
+    for actual, expected in zip(
+        restored.sample_sigmas(samples, sampler=restored.time_sampler, shift=restored.shift),
+        expected_time,
+        strict=True,
+    ):
         assert actual.device.type == device and actual.dtype == torch.float32
         torch.testing.assert_close(actual, expected, atol=0, rtol=0)
     actual_noise = torch.randn((17,), device=device, dtype=torch.float32, generator=restored.generator)
@@ -178,13 +186,21 @@ def test_condition_rng_draws_are_independent_across_dp_ranks_and_restore(monkeyp
     assert first.time_generator.initial_seed() == 42
     assert second.time_generator.initial_seed() == 43
     assert second.generator.initial_seed() == 43 + 32768
-    assert not torch.equal(first.sample_sigmas(samples)[0], second.sample_sigmas(samples)[0])
+    assert not torch.equal(
+        first.sample_sigmas(samples, sampler=first.time_sampler, shift=first.shift)[0],
+        second.sample_sigmas(samples, sampler=second.time_sampler, shift=second.shift)[0],
+    )
     assert not torch.equal(torch.randn(17, generator=first.generator), torch.randn(17, generator=second.generator))
     saved = second.rng_state_dict()
-    expected_time = second.sample_sigmas(samples)[0]
+    expected_time = second.sample_sigmas(samples, sampler=second.time_sampler, shift=second.shift)[0]
     expected_noise = torch.randn(17, generator=second.generator)
     second.load_rng_state_dict(saved)
-    torch.testing.assert_close(second.sample_sigmas(samples)[0], expected_time, atol=0, rtol=0)
+    torch.testing.assert_close(
+        second.sample_sigmas(samples, sampler=second.time_sampler, shift=second.shift)[0],
+        expected_time,
+        atol=0,
+        rtol=0,
+    )
     torch.testing.assert_close(torch.randn(17, generator=second.generator), expected_noise, atol=0, rtol=0)
 
 
@@ -194,8 +210,13 @@ def test_time_noise_and_global_rng_are_independent():
     first = CausalCosmos3ConditionModel(device="cpu", seed=3)
     second = CausalCosmos3ConditionModel(device="cpu", seed=3)
     torch.randn((17,), generator=first.generator)
-    torch.testing.assert_close(first.sample_sigmas(samples)[0], second.sample_sigmas(samples)[0], atol=0, rtol=0)
-    second.sample_sigmas(samples)
+    torch.testing.assert_close(
+        first.sample_sigmas(samples, sampler=first.time_sampler, shift=first.shift)[0],
+        second.sample_sigmas(samples, sampler=second.time_sampler, shift=second.shift)[0],
+        atol=0,
+        rtol=0,
+    )
+    second.sample_sigmas(samples, sampler=second.time_sampler, shift=second.shift)
     torch.randn((17,), generator=second.generator)
     torch.testing.assert_close(
         torch.randn((17,), generator=first.generator), torch.randn((17,), generator=second.generator), atol=0, rtol=0
@@ -208,13 +229,16 @@ def test_invalid_geometry_does_not_advance_time_rng(frames, block_size):
     condition = CausalCosmos3ConditionModel(device="cpu")
     before = condition.time_generator.get_state()
     with pytest.raises(ValueError, match="must be >= 1"):
-        condition.sample_sigmas([sigma_sample(frames, block_size)])
+        condition.sample_sigmas(
+            [sigma_sample(frames, block_size)], sampler=condition.time_sampler, shift=condition.shift
+        )
     assert torch.equal(condition.time_generator.get_state(), before)
 
 
 def test_empty_sigma_pack():
     with pytest.raises(ValueError, match="nonempty"):
-        CausalCosmos3ConditionModel(device="cpu").sample_sigmas([])
+        condition = CausalCosmos3ConditionModel(device="cpu")
+        condition.sample_sigmas([], sampler=condition.time_sampler, shift=condition.shift)
 
 
 @pytest.mark.parametrize("task", ["fd", "id", "policy"])
@@ -222,7 +246,7 @@ def test_sampled_sigmas_feed_existing_packing_without_resampling(task):
     sample = payload_sample(task, actions=64)
     sample["resolution"] = "256"
     condition = CausalCosmos3ConditionModel(device="cpu")
-    (sigma,) = condition.sample_sigmas([sample])
+    (sigma,) = condition.sample_sigmas([sample], sampler=condition.time_sampler, shift=condition.shift)
     before = condition.time_generator.get_state()
     inputs, _, _ = pack_model_inputs([sample], [sample["video_latents"]], [sample["action"]], timesteps=[sigma * 1000])
     frames = len(sigma)
@@ -262,7 +286,11 @@ def test_video_prepare_without_action_fields_at_packing_boundary(monkeypatch, dt
     reference = CausalCosmos3ConditionModel(device="cpu", dtype=dtype, stage="video", seed=73)
     sigmas = [torch.full((s["video_latents"].shape[1],), 0.25) for s in samples] if explicit else None
     noise = [torch.full_like(s["video_latents"], 0.5, dtype=torch.float32) for s in samples] if explicit else None
-    expected_sigmas = reference.sample_sigmas(samples) if sigmas is None else sigmas
+    expected_sigmas = (
+        reference.sample_sigmas(samples, sampler=reference.time_sampler, shift=reference.shift)
+        if sigmas is None
+        else sigmas
+    )
     expected_noise = (
         [torch.randn(s["video_latents"].shape, generator=reference.generator) for s in samples]
         if noise is None
@@ -950,7 +978,9 @@ def test_fixed_noise_targets_conditions_and_precision(task, dtype, device):
     sigma = torch.tensor([0.125, 0.25, 0.25, 0.75, 0.75], dtype=torch.float32)
     condition = CausalCosmos3ConditionModel(device=device, dtype=dtype)
     before = condition.rng_state_dict()
-    inputs, targets = condition.prepare([sample], sigmas=[sigma], epsilon_video=[ev], epsilon_action=[ea])
+    inputs, targets = condition.prepare(
+        [sample], sigmas=[sigma], action_sigmas=[sigma], epsilon_video=[ev], epsilon_action=[ea]
+    )
     (span,) = targets["spans"]
     video_rows = modality_rows(inputs, span.current_video, 1)
     clean_rows = modality_rows(inputs, span.clean_video, 1)
@@ -1016,7 +1046,9 @@ def test_generated_noise_preserves_draw_order_and_all_fd_skip(tasks, device):
     ]
     time_state = condition.time_generator.get_state()
     _, targets = condition.prepare(
-        samples, sigmas=[torch.full((v.shape[1],), 0.5, dtype=torch.float32) for v in videos]
+        samples,
+        sigmas=[torch.full((v.shape[1],), 0.5, dtype=torch.float32) for v in videos],
+        action_sigmas=[torch.full((v.shape[1],), 0.5, dtype=torch.float32) for v in videos],
     )
     for i, sample in enumerate(samples):
         torch.testing.assert_close(targets["video"][i], ev[i] - videos[i], atol=0, rtol=0)
@@ -1302,6 +1334,7 @@ def test_loss_follows_reordered_samples_and_clean_current_spans(monkeypatch):
         },
         history_blocks=original_layout.history_blocks,
         block_sizes=original_layout.block_sizes,
+        modes=original_layout.modes,
     )
     monkeypatch.setattr(packing, "build_packed_layout", lambda *args, **kwargs: (layout, spans, length))
     condition.load_rng_state_dict(state)
@@ -1331,7 +1364,7 @@ def test_validation_inputs_repeat_across_steps_orders_and_restore_condition_rng(
     from veomni.data.causal_cosmos3.datasets.validation import validation_seed
     from veomni.trainer.causal_cosmos3 import fixed_validation_inputs
 
-    condition = CausalCosmos3ConditionModel(device="cpu", dtype=torch.float32, stage=stage)
+    condition = CausalCosmos3ConditionModel(device="cpu", dtype=torch.float32, stage=stage, cond_noise_prob=1.0)
     samples = [training_sample(), training_sample("fd", actions=64), training_sample("id")]
     if stage == "video":
         samples = [{**video_payload_sample(frames=f), "resolution": "256"} for f in (3, 5, 7)]
@@ -1339,9 +1372,15 @@ def test_validation_inputs_repeat_across_steps_orders_and_restore_condition_rng(
     seeds = [{name: validation_seed(73, {"window": i}, name) for name in streams} for i in range(3)]
     before = condition.rng_state_dict()
     expected = [fixed_validation_inputs(condition, [sample], seed) for sample, seed in zip(samples, seeds)]
+    for actual in expected:
+        for span in actual["targets"]["spans"]:
+            rows = modality_rows(actual, span.clean_video, 1)
+            assert not actual["video_timesteps"][rows].any()
+    for key, state in before.items():
+        assert torch.equal(condition.rng_state_dict()[key], state)
     for i in (2, 0, 1, 2):
         # Training advances both of its generators, without changing validation.
-        condition.sample_sigmas([samples[i]])
+        condition.sample_sigmas([samples[i]], sampler=condition.time_sampler, shift=condition.shift)
         torch.randn(17, generator=condition.generator)
         actual = fixed_validation_inputs(condition, [samples[i]], seeds[i])
         for name in streams[1:]:
@@ -1389,7 +1428,7 @@ def test_validation_state_restores_mixed_flags_and_every_rng(monkeypatch, fail):
         with validation.validation_state(runtime):
             assert all(not module.training for root in (model, condition) for module in root.modules())
             random.random(), np.random.rand(), torch.randn(7)
-            condition.sample_sigmas([sigma_sample(7)])
+            condition.sample_sigmas([sigma_sample(7)], sampler=condition.time_sampler, shift=condition.shift)
             torch.randn(7, generator=condition.generator)
             condition.video_vae = torch.nn.Linear(1, 1).eval()
             if fail:
@@ -1756,7 +1795,7 @@ def test_validation_npu_noise_is_independent_of_training_rank_and_stream_positio
     for rank in (0, 7, 2):
         monkeypatch.setattr(condition_module, "get_parallel_state", lambda rank=rank: SimpleNamespace(dp_rank=rank))
         condition = CausalCosmos3ConditionModel(device="npu")
-        condition.sample_sigmas([sample])
+        condition.sample_sigmas([sample], sampler=condition.time_sampler, shift=condition.shift)
         torch.randn(31 + rank, device=condition.device, generator=condition.generator)
         before = condition.rng_state_dict()
         actual = fixed_validation_inputs(condition, [sample], seeds)
@@ -1815,3 +1854,253 @@ def test_validation_restores_state_after_persistence_failure(validation_loss_har
     assert validator.runtime.model.training
     assert torch.equal(before_cpu, torch.get_rng_state())
     assert all(torch.equal(value, condition.rng_state_dict()[key]) for key, value in before_condition.items())
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_id_condition_noise_changes_only_condition_payload_and_times(monkeypatch, dtype):
+    samples = [training_sample(task, actions=64, height=3, width=5) for task in ("fd", "id", "policy", "id")]
+    samples[1]["target_frame_indexes_vision"] = [1, 3]
+    originals = copy.deepcopy(samples)
+    options = dict(
+        sigmas=[torch.full((5,), 0.75) for _ in samples],
+        action_sigmas=[torch.full((5,), 0.25) for _ in samples],
+        epsilon_video=[torch.full_like(s["video_latents"], 0.5) for s in samples],
+        epsilon_action=[torch.full_like(s["action"], -0.25) for s in samples],
+    )
+    baseline, baseline_targets = CausalCosmos3ConditionModel(device="cpu", dtype=dtype).prepare(samples, **options)
+    condition = CausalCosmos3ConditionModel(device="cpu", dtype=dtype, cond_noise_prob=1.0)
+    global_state = torch.get_rng_state()
+    noises = []
+    randn = torch.randn
+
+    def record_noise(*args, **kwargs):
+        noise = randn(*args, **kwargs)
+        noises.append(noise)
+        return noise
+
+    monkeypatch.setattr(torch, "randn", record_noise)
+    inputs, targets = condition.prepare(samples, **options)
+    assert len(noises) == 2  # Only the two ID condition branches generate additional noise.
+    assert_prepared_equal((targets,), (baseline_targets,))
+    assert inputs["layout"] == baseline["layout"]
+    for key in ("action_tokens", "action_timesteps", "state_tokens", "position_ids"):
+        torch.testing.assert_close(inputs[key], baseline[key], atol=0, rtol=0)
+    noise_index = 0
+    for sample, span in zip(samples, targets["spans"], strict=True):
+        current = modality_rows(inputs, span.current_video, 1)
+        clean = modality_rows(inputs, span.clean_video, 1)
+        for key in ("video_tokens", "video_timesteps"):
+            torch.testing.assert_close(inputs[key][current], baseline[key][current], atol=0, rtol=0)
+        if sample["mode"] != "inverse_dynamics":
+            for key in ("video_tokens", "video_timesteps"):
+                torch.testing.assert_close(inputs[key][clean], baseline[key][clean], atol=0, rtol=0)
+            continue
+        times = inputs["video_timesteps"][clean].reshape(5, -1)
+        torch.testing.assert_close(times, times[:, :1].expand_as(times), atol=0, rtol=0)
+        assert times.dtype == torch.float32 and (times[0] == 0).all()
+        torch.testing.assert_close(times[1], times[2], atol=0, rtol=0)
+        torch.testing.assert_close(times[3], times[4], atol=0, rtol=0)
+        assert 0 < times[1, 0] < 1000 and 0 < times[3, 0] < 1000
+        assert times[1, 0] != times[3, 0]
+        sigma = times[:, 0][None, :, None, None] / 1000
+        expected = sample["video_latents"] * (1 - sigma) + noises[noise_index] * sigma
+        noise_index += 1
+        torch.testing.assert_close(inputs["video_tokens"][clean], patchify_video(expected, 2).to(dtype))
+        assert not targets["loss_masks"]["video_loss_mask"][clean].any()
+    assert_prepared_equal(samples, originals)
+    assert torch.equal(torch.get_rng_state(), global_state)
+
+
+def test_condition_noise_probability_gates_each_id_sample(monkeypatch):
+    samples = [training_sample("id") for _ in range(12)]
+    condition = CausalCosmos3ConditionModel(device="cpu", seed=7, cond_noise_prob=0.5)
+    # 固定增强强度，单独验证每个样本的概率开关，不依赖 sigma 抽样消耗多少随机数。
+    monkeypatch.setattr(
+        condition,
+        "sample_sigmas",
+        lambda batch, *, sampler, shift: [torch.full((s["video_latents"].shape[1],), 0.25) for s in batch],
+    )
+    expected = torch.rand(12, generator=torch.Generator().manual_seed(7)) < 0.5
+    assert expected.any() and not expected.all()
+    inputs, targets = condition.prepare(
+        samples,
+        sigmas=[torch.tensor([0.5]) for _ in samples],
+        action_sigmas=[torch.tensor([0.5]) for _ in samples],
+    )
+    for enabled, span in zip(expected, targets["spans"], strict=True):
+        rows = modality_rows(inputs, span.clean_video, 1)
+        assert bool(inputs["video_timesteps"][rows].any()) == bool(enabled)
+
+
+@pytest.mark.parametrize("task", ["fd", "policy", "video"])
+def test_condition_noise_does_not_change_other_tasks_or_rng(task):
+    stage = "video" if task == "video" else "action"
+    samples = [{**video_payload_sample(), "resolution": "256"}] if task == "video" else [training_sample(task)]
+    baseline = CausalCosmos3ConditionModel(device="cpu", stage=stage)
+    condition = CausalCosmos3ConditionModel(device="cpu", stage=stage, cond_noise_prob=1.0)
+    assert_prepared_equal(condition.prepare(samples), baseline.prepare(samples))
+    for key, state in baseline.rng_state_dict().items():
+        assert torch.equal(condition.rng_state_dict()[key], state)
+
+
+@pytest.mark.parametrize("probability", [-0.1, 1.1, float("nan")])
+def test_condition_noise_rejects_invalid_probability(probability):
+    with pytest.raises(ValueError, match="cond_noise_prob"):
+        CausalCosmos3ConditionConfig(cond_noise_prob=probability)
+
+
+@pytest.mark.parametrize("resolution", ["256", "480"])
+@pytest.mark.parametrize(
+    "action_options",
+    [
+        {},
+        {"action_time_sampler": "uniform"},
+        {"action_shift": 7.0},
+        {"action_shift": {"256": 7.0, "480": 2.0}},
+        {"action_time_sampler": "logitnormal", "action_shift": 7.0},
+        {"action_time_sampler": "ltx2", "action_shift": {"256": 7.0, "480": 2.0}},
+    ],
+)
+def test_id_samples_action_time_independently_in_a_mixed_pack(action_options, resolution):
+    samples = [training_sample("fd"), training_sample("id", actions=64), training_sample("policy")]
+    samples[1]["resolution"] = resolution
+    # Condition must honor upstream target selection rather than regenerate it from mode.
+    samples[1]["target_frame_indexes_vision"] = [2]
+    condition = CausalCosmos3ConditionModel(device="cpu", seed=17, dtype=torch.float32, **action_options)
+    reference = CausalCosmos3ConditionModel(device="cpu", seed=17, dtype=torch.float32)
+    video_sigmas = reference.sample_sigmas(samples, sampler=reference.time_sampler, shift=reference.shift)
+    # Use the existing video sampler with the requested settings as an independent
+    # reference for the action configuration dispatch; continue after video draws.
+    action_reference = CausalCosmos3ConditionModel(
+        device="cpu",
+        train_time_distribution=action_options.get("action_time_sampler", reference.config.train_time_distribution),
+        shift=action_options.get("action_shift", reference.config.shift),
+    )
+    (id_action_sigmas,) = action_reference.sample_sigmas(
+        [samples[1]],
+        sampler=action_reference.time_sampler,
+        shift=action_reference.shift,
+        generator=reference.time_generator,
+    )
+    before = condition.rng_state_dict()
+    inputs, targets = condition.prepare(samples)
+    for i, sample in enumerate(samples):
+        expected = id_action_sigmas if i == 1 else video_sigmas[i]
+        action_times = expected[sample["action_frame_ids"]] * 1000
+        torch.testing.assert_close(targets["video_times"][i], video_sigmas[i] * 1000, atol=0, rtol=0)
+        torch.testing.assert_close(targets["action_times"][i], action_times, atol=0, rtol=0)
+        torch.testing.assert_close(
+            inputs["action_timesteps"][targets["spans"][i].action_rows],
+            torch.zeros_like(action_times) if i == 0 else action_times,
+            atol=0,
+            rtol=0,
+        )
+    assert not torch.equal(targets["action_times"][1], video_sigmas[1][samples[1]["action_frame_ids"]] * 1000)
+    assert torch.equal(condition.time_generator.get_state(), reference.time_generator.get_state())
+    assert samples[1]["target_frame_indexes_vision"] == [2]
+    assert inputs["layout"].roles[targets["spans"][1].current_video] == (2, 2, 1, 2, 2)
+    assert targets["loss_masks"]["video_loss_mask"][targets["spans"][1].current_video_rows].tolist() == [
+        False,
+        False,
+        True,
+        False,
+        False,
+    ]
+    condition.load_rng_state_dict(before)
+    assert_prepared_equal(condition.prepare(samples), (inputs, targets))
+    # Explicit times override both sampling configurations and consume no time RNG.
+    condition.load_rng_state_dict(before)
+    action_sigmas = [video_sigmas[0], id_action_sigmas, video_sigmas[2]]
+    assert_prepared_equal(
+        condition.prepare(samples, sigmas=video_sigmas, action_sigmas=action_sigmas), (inputs, targets)
+    )
+    assert torch.equal(condition.time_generator.get_state(), before["time"])
+
+
+@pytest.mark.parametrize("sigmas", [[], [torch.ones(2)], [torch.ones(3, dtype=torch.bfloat16)], [torch.ones(1, 3)]])
+def test_prepare_rejects_invalid_action_sigmas(sigmas):
+    with pytest.raises(ValueError, match="action_sigmas"):
+        CausalCosmos3ConditionModel(device="cpu").prepare([training_sample("id")], action_sigmas=sigmas)
+
+
+@pytest.mark.parametrize("backend", ["dense", "grouped"])
+def test_idm_dual_losses_and_multilayer_information_isolation(backend):
+    sample = training_sample("id", actions=64)
+    sample["target_frame_indexes_vision"] = [1, 2, 3, 4]
+    condition = CausalCosmos3ConditionModel(device="cpu", dtype=torch.float32, cond_noise_prob=1.0)
+    saved_rng = condition.rng_state_dict()
+    inputs, targets = condition.prepare([sample])
+    condition.load_rng_state_dict(saved_rng)
+    assert_prepared_equal(condition.prepare([sample]), (inputs, targets))
+    span = targets["spans"][0]
+    clean_rows = modality_rows(inputs, span.clean_video, 1)
+    current_rows = modality_rows(inputs, span.current_video, 1)
+    assert targets["loss_masks"]["video_loss_mask"][current_rows].tolist() == [False, True, True, True, False]
+    assert targets["loss_masks"]["action_loss_mask"].any()
+    with ops_config_scope(eager_ops_config()):
+        torch.manual_seed(47)
+        model = Cosmos3Model(tiny_config(num_hidden_layers=3))
+        reference = model(**inputs, attention_backend=backend)
+        losses = model.loss(reference, targets)
+        for value in losses.values():
+            assert value.isfinite() and value > 0
+        sum(losses.values()).backward()
+        for name in ("proj_out", "action_proj_out", "state_proj_in"):
+            grad = getattr(model, name).weight.grad
+            assert grad is not None and grad.isfinite().all() and grad.abs().sum() > 0
+
+        # State/action must never leak back into either video stream across layers.
+        for key in ("state_tokens", "action_tokens"):
+            changed = {**inputs, key: inputs[key] + 3}
+            actual = model(**changed, attention_backend=backend)
+            torch.testing.assert_close(actual.video, reference.video, rtol=0, atol=0)
+            assert not torch.equal(actual.action, reference.action)
+
+        # Noisy video targets cannot become action conditions, even through state.
+        changed = {**inputs, "video_tokens": inputs["video_tokens"].clone()}
+        changed["video_tokens"][current_rows] += 3
+        actual = model(**changed, attention_backend=backend)
+        torch.testing.assert_close(actual.action, reference.action, rtol=0, atol=0)
+        torch.testing.assert_close(actual.video[clean_rows], reference.video[clean_rows], rtol=0, atol=0)
+
+        # Only alter the last block's C: earlier history remains a legal V input.
+        for key in ("video_tokens", "video_timesteps"):
+            changed = {**inputs, key: inputs[key].clone()}
+            changed[key][clean_rows[3:]] += 3 if key == "video_tokens" else 100
+            actual = model(**changed, attention_backend=backend)
+            torch.testing.assert_close(actual.video[current_rows], reference.video[current_rows], rtol=0, atol=0)
+            torch.testing.assert_close(actual.action[:32], reference.action[:32], rtol=0, atol=0)
+            assert not torch.equal(actual.action[32:], reference.action[32:])
+
+        # No future state may influence the preceding block's actions.
+        changed = {**inputs, "state_tokens": inputs["state_tokens"].clone()}
+        changed["state_tokens"][1] += 3
+        actual = model(**changed, attention_backend=backend)
+        torch.testing.assert_close(actual.action[:32], reference.action[:32], rtol=0, atol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_idm_clean_video_encoding_matches_video_pretraining():
+    sample = training_sample("id", actions=64)
+    sample["target_frame_indexes_vision"] = [1, 2, 3, 4]
+    video_sample = video_payload_sample(frames=5)
+    video_sample.update(
+        video_latents=sample["video_latents"],
+        text_token_ids=sample["text_token_ids"],
+        conditioning_fps=sample["conditioning_fps"],
+        history_blocks=sample["history_blocks"],
+        block_size=sample["block_size"],
+        resolution="256",
+    )
+    id_inputs, id_targets = CausalCosmos3ConditionModel(device="cpu", dtype=torch.float32).prepare([sample])
+    video_inputs, video_targets = CausalCosmos3ConditionModel(
+        device="cpu", dtype=torch.float32, stage="video"
+    ).prepare([video_sample])
+    with ops_config_scope(eager_ops_config()):
+        torch.manual_seed(71)
+        model = Cosmos3Model(tiny_config(num_hidden_layers=3))
+        id_output = model(**id_inputs)
+        video_output = model(**video_inputs)
+    id_rows = modality_rows(id_inputs, id_targets["spans"][0].clean_video, 1)
+    video_rows = modality_rows(video_inputs, video_targets["spans"][0].clean_video, 1)
+    torch.testing.assert_close(id_output.video[id_rows], video_output.video[video_rows], rtol=1e-6, atol=1e-7)

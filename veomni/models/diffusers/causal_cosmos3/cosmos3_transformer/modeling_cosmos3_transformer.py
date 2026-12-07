@@ -267,8 +267,9 @@ class Cosmos3Model(PreTrainedModel):
     ) -> Cosmos3Output:
         """Forward prepatchified VAE latents and optional action/state payloads.
 
-        Timesteps use the source 0..1000 convention. Clean/condition/state
-        positions receive no time embedding; position_ids [3,N] already include FPS and
+        Timesteps use the source 0..1000 convention. Targets and noised IDM
+        condition video receive time embeddings; clean conditions/state do not.
+        position_ids [3,N] already include FPS and
         modality offsets. Construct clean/target copies outside the network,
         without detaching them inside the trainable backbone.
         """
@@ -310,13 +311,21 @@ class Cosmos3Model(PreTrainedModel):
         ):
             raise ValueError("Domain action projections require one domain ID per action token")
         roles = torch.tensor(layout.roles, device=video_tokens.device)
+        idm_condition = torch.tensor(
+            [
+                role == 0 and layout.modes[sample] == "inverse_dynamics"
+                for sample, role in zip(layout.sample_ids, layout.roles, strict=True)
+            ],
+            device=video_tokens.device,
+        )
 
         def time_embedding(times, indexes):
-            # Match the source: only targets receive time conditioning, even at t=0.
-            is_target = roles[indexes] == 1
-            times = times.masked_fill(~is_target, 0)
+            # Noised IDM conditions carry their actual augmentation times.
+            # Zero-noise conditions keep the original video-prior representation.
+            uses_time = (roles[indexes] == 1) | (idm_condition[indexes] & (times != 0))
+            times = times.masked_fill(~uses_time, 0)
             embeddings = self.time_embedder(times * self.config.timestep_scale)
-            return embeddings.masked_fill(~is_target[:, None], 0)
+            return embeddings.masked_fill(~uses_time[:, None], 0)
 
         # GEN rows retain their original packed order, independently of UND.
         video_rows, action_rows, state_rows = (

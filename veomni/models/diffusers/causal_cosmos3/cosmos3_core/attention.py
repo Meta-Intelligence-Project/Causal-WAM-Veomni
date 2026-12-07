@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
 
-"""Scheme B visibility, independent dense reference, and maskless TND groups.
+"""Task-aware visibility, independent dense reference, and maskless TND groups.
 
 Adapted from Cosmos Ascend main@291e994. Layout metadata lives on the CPU;
 indices and masks are prepared once per forward, outside transformer layers.
@@ -26,6 +26,8 @@ class CausalLayout:
     Roles: text=-1, clean video=0, target=1, condition=2, state=3.
     Blocks: first latent=-1, then (latent_index - 1) // block_size.
     Each modality's payload follows its occurrence order in this layout.
+    IDM isolates its two video streams; action/state read the first video copy
+    and each other. Other tasks retain their original Scheme B visibility.
     """
 
     sample_ids: tuple[int, ...]
@@ -35,6 +37,7 @@ class CausalLayout:
     history_blocks: tuple[int, ...]
     frame_ids: tuple[int, ...]
     block_sizes: tuple[int, ...]
+    modes: tuple[str, ...]
 
     def __post_init__(self):
         n = len(self.sample_ids)
@@ -44,6 +47,10 @@ class CausalLayout:
             raise ValueError("history_blocks must be nonnegative")
         if len(self.block_sizes) != len(self.history_blocks) or any(size < 1 for size in self.block_sizes):
             raise ValueError("Each sample requires a positive latent block size")
+        if len(self.modes) != len(self.history_blocks) or any(
+            mode not in ("video", "forward_dynamics", "inverse_dynamics", "policy") for mode in self.modes
+        ):
+            raise ValueError("Each sample requires an explicit video/FD/ID/Policy mode")
         for s, b, r, m, frame in zip(
             self.sample_ids, self.block_ids, self.roles, self.modalities, self.frame_ids, strict=True
         ):
@@ -71,6 +78,18 @@ def dense_generation_mask(layout, device):
     same = (kb == qb) & torch.where(qr == 0, kr == 0, torch.where(qr == 2, kr == 2, (kr == 1) | (kr == 2)))
     visible = (kr == -1) | past | same | ((qr != 0) & (kr == 3) & (kb == qb))
     visible = torch.where(qr == 3, (kr == -1) | ((kr == 3) & (kb == qb)), visible)
+    if "inverse_dynamics" in layout.modes:
+        modalities = torch.tensor(layout.modalities, device=device)
+        qm, km = modalities[gen, None], modalities[None, :]
+        action_query = (qm == 2) | (qm == 3)
+        action_key = (km == 2) | (km == 3)
+        same_idm = (kb == qb) & (
+            ((qr == 0) & (kr == 0))
+            | ((qm == 1) & (qr != 0) & (km == 1) & ((kr == 1) | (kr == 2)))
+            | (action_query & ((kr == 0) | action_key))
+        )
+        is_idm = torch.tensor([mode == "inverse_dynamics" for mode in layout.modes], device=device)[qs]
+        visible = torch.where(is_idm, (kr == -1) | past | same_idm, visible)
     return (qs == ks) & visible
 
 
@@ -95,7 +114,7 @@ class AttentionPlan:
 
 
 def prepare_attention(layout, device, backend="dense", max_kv_tokens=131072):
-    """Group equal (sample, role, block) queries; never allocate a pair mask for TND."""
+    """Group equal queries, also separating IDM modalities; no pair mask for TND."""
     if backend not in ("dense", "grouped", "npu_tnd"):
         raise ValueError("attention_backend must be dense, grouped, or npu_tnd")
     if backend == "npu_tnd" and (torch.device(device).type != "npu" or not is_torch_npu_available()):
@@ -115,7 +134,8 @@ def prepare_attention(layout, device, backend="dense", max_kv_tokens=131072):
         if r == -1:
             text[s].append(i)
         else:
-            buckets[s, r, b].append(i)
+            modality = layout.modalities[i] if layout.modes[s] == "inverse_dynamics" else -1
+            buckets[s, r, b, modality].append(i)
             if r == 0:
                 clean_frames[s, layout.frame_ids[i]].append(i)
     # Text sample indices are relative to the text-only projections.
@@ -137,18 +157,36 @@ def prepare_attention(layout, device, backend="dense", max_kv_tokens=131072):
 
     def signature(pair):
         i = pair[1]
-        return layout.sample_ids[i], layout.roles[i], layout.block_ids[i]
+        sample = layout.sample_ids[i]
+        modality = layout.modalities[i] if layout.modes[sample] == "inverse_dynamics" else -1
+        return sample, layout.roles[i], layout.block_ids[i], modality
 
-    for (sample, role, block), items in groupby(enumerate(gen), key=signature):
+    for (sample, role, block, modality), items in groupby(enumerate(gen), key=signature):
         queries = [offset for offset, _ in items]
         keys = list(text[sample])
-        if role != 3:
+        is_idm = layout.modes[sample] == "inverse_dynamics"
+        if role != 3 or is_idm:
             start = max(0, 1 + block * layout.block_sizes[sample])
             for frame in range(max(0, start - layout.history_blocks[sample]), start):
                 keys.extend(clean_frames[sample, frame])
-        current_roles = {0: (0,), 1: (1, 2, 3), 2: (2, 3), 3: (3,)}[role]
-        for current in current_roles:
-            keys.extend(buckets[sample, current, block])
+        if is_idm:
+            if modality == 1:
+                # 当前 block 内，第一份条件视频 C（role=0）只读取同一份 C。
+                # 第二份视频 V 则读取同一份 V 中的预测目标（role=1）和已知条件（role=2）。
+                # (1, 2) 是角色编号；下方 modality=1 将读取范围限定为视频，不包含 action。
+                current_roles = (0,) if role == 0 else (1, 2)
+                for current in current_roles:
+                    keys.extend(buckets[sample, current, block, 1])
+            else:
+                # Both action and clean state queries read C + A + S.
+                keys.extend(buckets[sample, 0, block, 1])
+                keys.extend(buckets[sample, 1, block, 2])
+                keys.extend(buckets[sample, 2, block, 2])
+                keys.extend(buckets[sample, 3, block, 3])
+        else:
+            current_roles = {0: (0,), 1: (1, 2, 3), 2: (2, 3), 3: (3,)}[role]
+            for current in current_roles:
+                keys.extend(buckets[sample, current, block, -1])
         keys.sort()
         if len(keys) > 1_000_000 or len(queries) > 1_000_000:
             raise ValueError("One attention group exceeds the NPU TND token limit")

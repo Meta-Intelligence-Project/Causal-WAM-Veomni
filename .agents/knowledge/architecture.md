@@ -108,6 +108,17 @@ per-root selections. Split outputs carry only the resolved roots and their own
 episode lists. The shared Dataset rejects unknown episode IDs even without a
 validation split. See `docs/usage/causal_cosmos3_training.md` for the schema.
 
+The frame-sampling branch's `inverse_dynamics` mode jointly supervises video/action
+using the existing two video copies. Training datasets explicitly mark second-copy
+video targets. Per-sample layout modes isolate IDM video streams from action/state;
+IDM action and state share visibility into the first video copy. Other modes retain
+legacy visibility. IDM action times are independently drawn (distribution/shift
+inherit video unless overridden); optional per-sample condition-video noise keeps
+the first latent clean and supplies actual times to IDM condition tokens. Fixed
+validation disables augmentation and supplies independent action times without
+advancing training RNG. Loss weights remain uniform. See
+`docs/usage/causal_cosmos3_training.md` for the paired IDM recipes and scope.
+
 `datasets/dataset.py::LeRobotDataset` retains the existing window/interval/history
 rules with `ActionDataset` and `VideoDataset` subclasses. The independent
 `datasets/frame_dataset.py::LeRobotFrameDataset` is abstract and owns metadata/cameras, O(episodes)

@@ -117,14 +117,17 @@ def weight_loading_logs(caplog, monkeypatch):
 
 def fixed_inputs(task="policy", device="cpu", dtype=torch.float32):
     # One text prefix, three clean frames, three current frames, two actions,
-    # and one immutable state per prediction block. Duplicate for packing tests.
-    video_roles = (2, 2, 2) if task == "id" else (2, 1, 1)
+    # and one clean state per prediction block. Duplicate for packing tests.
+    video_roles = (2, 1, 1)
     action_roles = (2, 2) if task == "fd" else (1, 1)
     roles = (-1, -1, 0, 0, 0, *video_roles, *action_roles, 3, 3)
     modalities = (0, 0, 1, 1, 1, 1, 1, 1, 2, 2, 3, 3)
     blocks = (-1, -1, -1, 0, 1, -1, 0, 1, 0, 1, 0, 1)
     frames = tuple(b + 1 if m == 1 else -1 for b, m in zip(blocks, modalities, strict=True))
-    layout = CausalLayout((0,) * 12 + (1,) * 12, blocks * 2, roles * 2, modalities * 2, (1, 2), frames * 2, (1, 1))
+    mode = {"fd": "forward_dynamics", "id": "inverse_dynamics", "policy": "policy"}[task]
+    layout = CausalLayout(
+        (0,) * 12 + (1,) * 12, blocks * 2, roles * 2, modalities * 2, (1, 2), frames * 2, (1, 1), (mode,) * 2
+    )
     generator = torch.Generator().manual_seed(20261019)
 
     def rand(*shape):
@@ -192,7 +195,7 @@ def test_grouped_attention_outputs_and_shared_kv_gradients(task):
 
 @pytest.mark.parametrize("variant", ["edge", "nano", "super"])
 @pytest.mark.parametrize("task", ["fd", "id", "policy"])
-def test_only_target_tokens_receive_time_embeddings(variant, task):
+def test_only_targets_receive_time_embeddings_at_zero_noise(variant, task):
     torch.manual_seed(7)
     model = Cosmos3Model(tiny_config(variant))
     inputs = fixed_inputs(task)
@@ -340,6 +343,7 @@ def test_split_streams_allow_an_empty_branch(text_only):
         layout.history_blocks,
         tuple(layout.frame_ids[i] for i in keep),
         layout.block_sizes,
+        layout.modes,
     )
     inputs["position_ids"] = inputs["position_ids"][:, keep]
     if text_only:
@@ -616,7 +620,7 @@ def test_npu_und_packed_causal_forward_backward(samples, monkeypatch):
 
     torch.manual_seed(29)
     n = len(samples)
-    layout = CausalLayout(samples, (-1,) * n, (-1,) * n, (0,) * n, (1, 1), (-1,) * n, (1, 1))
+    layout = CausalLayout(samples, (-1,) * n, (-1,) * n, (0,) * n, (1, 1), (-1,) * n, (1, 1), ("video",) * 2)
     inputs = [(torch.randn(n, heads, 128) * 0.2).to("npu", torch.bfloat16).requires_grad_() for heads in (4, 2, 2)]
     reference_inputs = [x.detach().float().cpu().requires_grad_() for x in inputs]
     # Independent dense mask: same sample and no later text position.
@@ -654,7 +658,7 @@ def test_npu_und_packed_causal_forward_backward(samples, monkeypatch):
 
 
 def test_und_empty_text():
-    layout = CausalLayout((0,), (-1,), (1,), (1,), (1,), (0,), (1,))
+    layout = CausalLayout((0,), (-1,), (1,), (1,), (1,), (0,), (1,), ("video",))
     query = torch.empty(0, 4, 8, requires_grad=True)
     key, value = (torch.empty(0, 2, 8) for _ in range(2))
     output = understanding_attention(query, key, value, prepare_attention(layout, "cpu"))
@@ -665,12 +669,13 @@ def test_und_empty_text():
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Ascend packed model checkpointing")
 @pytest.mark.parametrize("variant", ["edge", "nano", "super"])
-def test_npu_packed_model_checkpointing(variant):
+@pytest.mark.parametrize("task", ["policy", "id"])
+def test_npu_packed_model_checkpointing(variant, task):
     torch.manual_seed(31)
     model = Cosmos3Model(tiny_config(variant, head_dim=128, mrope_section=[24, 20, 20])).to("npu", torch.bfloat16)
     checkpointed = copy.deepcopy(model)
     checkpointed.gradient_checkpointing_enable()
-    inputs = fixed_inputs(device="npu", dtype=torch.bfloat16)
+    inputs = fixed_inputs(task, device="npu", dtype=torch.bfloat16)
     expected = model(**inputs, attention_backend="npu_tnd")
     actual = checkpointed(**inputs, attention_backend="npu_tnd")
     torch.testing.assert_close(actual.video, expected.video, atol=0, rtol=0)
@@ -686,9 +691,10 @@ def test_npu_packed_model_checkpointing(variant):
 
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Ascend TND validation")
-def test_npu_grouped_tnd_forward_backward():
+@pytest.mark.parametrize("task", ["fd", "policy", "id"])
+def test_npu_grouped_tnd_forward_backward(task):
     torch.manual_seed(19)
-    layout = fixed_inputs()["layout"]
+    layout = fixed_inputs(task)["layout"]
     inputs = [
         (torch.randn(n, heads, 128) * 0.2).to("npu", torch.bfloat16).requires_grad_()
         for n, heads in ((20, 4), (24, 2), (24, 2))

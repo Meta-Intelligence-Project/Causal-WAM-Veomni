@@ -536,6 +536,8 @@ class ActionFrameDataset(LeRobotFrameDataset):
             condition_frame_indexes_vision=list(range(latents)) if mode == "inverse_dynamics" else [0],
             condition_frame_indexes_action=list(range(total)) if mode == "forward_dynamics" else [],
         )
+        if mode == "inverse_dynamics":
+            sample["target_frame_indexes_vision"] = list(range(1, latents))
         return sample
 
 

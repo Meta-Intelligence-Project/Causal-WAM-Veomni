@@ -263,6 +263,12 @@ def sample_block(
 
     def predict(current, timestep, text_ids):
         branch = dict(sample)
+        # Training targets must not activate extra denoising streams at inference.
+        # The sampler's condition indexes define the current block's active video.
+        if "target_frame_indexes_vision" in branch:
+            branch["target_frame_indexes_vision"] = [
+                frame for frame in range(start, stop) if frame not in sample["condition_frame_indexes_vision"]
+            ]
         if text_ids is not None:
             branch["text_token_ids"] = text_ids
             branch["token_length"] += len(text_ids) - len(sample["text_token_ids"])

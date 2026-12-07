@@ -297,19 +297,40 @@ def fixed_validation_inputs(condition, samples, seeds):
     """Use independent time/video streams and an optional action stream."""
     time_generator = torch.Generator(device="cpu").manual_seed(seeds["time"])
     video_generator = torch.Generator(device=condition.device).manual_seed(seeds["video"])
-    sigmas = condition.sample_sigmas(samples, generator=time_generator)
+    sigmas = condition.sample_sigmas(
+        samples, sampler=condition.time_sampler, shift=condition.shift, generator=time_generator
+    )
     videos = [
         torch.randn(s["video_latents"].shape, dtype=torch.float32, device=condition.device, generator=video_generator)
         for s in samples
     ]
     actions = None
+    action_sigmas = None
     if condition.config.stage == "action":
+        action_sigmas = list(sigmas)
+        id_indexes = [i for i, sample in enumerate(samples) if sample["mode"] == "inverse_dynamics"]
+        if id_indexes:
+            independent = condition.sample_sigmas(
+                [samples[i] for i in id_indexes],
+                sampler=condition.action_time_sampler,
+                shift=condition.action_shift,
+                generator=time_generator,
+            )
+            for i, sigma in zip(id_indexes, independent, strict=True):
+                action_sigmas[i] = sigma
         action_generator = torch.Generator(device=condition.device).manual_seed(seeds["action"])
         actions = [
             torch.randn(s["action"].shape, dtype=torch.float32, device=condition.device, generator=action_generator)
             for s in samples
         ]
-    inputs, targets = condition.prepare(samples, sigmas=sigmas, epsilon_video=videos, epsilon_action=actions)
+    inputs, targets = condition.prepare(
+        samples,
+        sigmas=sigmas,
+        action_sigmas=action_sigmas,
+        epsilon_video=videos,
+        epsilon_action=actions,
+        augment_video_condition=False,
+    )
     return {**inputs, "targets": targets, "attention_backend": condition.config.attention_backend}
 
 
