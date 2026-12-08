@@ -963,35 +963,27 @@ def test_training_config_uses_overridden_source_path(training_yaml, monkeypatch,
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-@pytest.mark.parametrize("source_fraction", [None, 0.5])
-@pytest.mark.parametrize("cli_fraction", [None, 0.05, 1.0])
-def test_training_episode_fraction_cli_override(training_yaml, monkeypatch, source_fraction, cli_fraction):
+def test_training_episode_fraction_loads_from_source_yaml_only(training_yaml, monkeypatch):
     from tasks.train_causal_cosmos3 import parse_causal_cosmos3_args
 
     monkeypatch.setenv("WORLD_SIZE", "2")
     source_path = Path(yaml.safe_load(training_yaml.read_text())["data"]["train_path"])
     source = yaml.safe_load(source_path.read_text())
-    if source_fraction is not None:
-        source["train_episode_fraction"] = source_fraction
+    source["sources"][0]["train_episode_fraction"] = 0.25
     source_path.write_text(yaml.safe_dump(source))
     original = source_path.read_bytes()
-    argv = [str(training_yaml), "--data.train_path", str(source_path)]
-    if cli_fraction is not None:
-        argv.extend(["--data.train_episode_fraction", str(cli_fraction)])
-    args, assembled = parse_causal_cosmos3_args(argv)
-    expected = source_fraction if cli_fraction is None else cli_fraction
-    assert assembled.get("train_episode_fraction") == expected
+    args, assembled = parse_causal_cosmos3_args([str(training_yaml), "--data.train_path", str(source_path)])
+    assert assembled["sources"][0]["train_episode_fraction"] == 0.25
     assert not hasattr(args.data, "train_episode_fraction")
     assert source_path.read_bytes() == original
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-@pytest.mark.parametrize("fraction", ["0", "-0.1", "1.1", "nan", "inf", "invalid"])
-def test_training_episode_fraction_cli_rejects_invalid_values(training_yaml, fraction):
+def test_training_episode_fraction_cli_argument_is_rejected(training_yaml):
     from tasks.train_causal_cosmos3 import parse_causal_cosmos3_args
 
     with pytest.raises(SystemExit) as error:
-        parse_causal_cosmos3_args([str(training_yaml), "--data.train_episode_fraction", fraction])
+        parse_causal_cosmos3_args([str(training_yaml), "--data.train_episode_fraction", "0.5"])
     assert error.value.code == 2
 
 
@@ -3026,13 +3018,52 @@ def test_training_episode_fraction_rounding(roots, count, fraction, expected):
 def test_training_episode_fraction_rejects_invalid_values(fraction):
     with pytest.raises(ValueError, match="train_episode_fraction"):
         sample_training_episodes(dict(train_episode_fraction=fraction), seed=42)
+    with pytest.raises(ValueError, match="train_episode_fraction"):
+        sample_training_episodes(dict(sources=[dict(name="s0", train_episode_fraction=fraction)]), seed=42)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-@pytest.mark.parametrize("options", [{}, {"train_episode_fraction": 1.0}])
-def test_training_episode_fraction_default_does_not_resolve_or_read(options):
-    cfg = dict(sources=[dict(roots=["/not/a/dataset"])], **options)
+@pytest.mark.parametrize(
+    "options,source_options",
+    [
+        ({}, {}),
+        ({"train_episode_fraction": 1.0}, {}),
+        ({}, {"train_episode_fraction": 1.0}),
+        ({"train_episode_fraction": 0.5}, {"train_episode_fraction": 1.0}),
+    ],
+)
+def test_training_episode_fraction_default_does_not_resolve_or_read(options, source_options):
+    cfg = dict(sources=[dict(name="s0", roots=["/not/a/dataset"], **source_options)], **options)
     assert sample_training_episodes(cfg, seed=42) is cfg
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_training_episode_fraction_per_source_independent_and_fallback(roots):
+    for root in roots:
+        add_split_episodes(root, 10)
+    cfg = config(roots, "sample_uniform", 0)
+    cfg["sources"][0]["train_episode_fraction"] = 0.3
+    cfg["sources"][1]["train_episode_fraction"] = 0.8
+    sampled = sample_training_episodes(cfg, seed=42)
+    assert len(sampled["sources"][0]["episodes"][str(roots[0])]) == 3
+    assert len(sampled["sources"][1]["episodes"][str(roots[1])]) == 8
+
+    # Per-source 1.0 overrides a top-level default without reading or modifying that source.
+    mixed = config(roots, "sample_uniform", 0)
+    mixed["train_episode_fraction"] = 0.5
+    mixed["sources"][0]["train_episode_fraction"] = 0.2
+    mixed["sources"][1]["train_episode_fraction"] = 1.0
+    mixed_sampled = sample_training_episodes(mixed, seed=42)
+    assert len(mixed_sampled["sources"][0]["episodes"][str(roots[0])]) == 2
+    assert "episodes" not in mixed_sampled["sources"][1]
+
+    # Source omitting train_episode_fraction inherits top-level default.
+    inherited = config(roots, "sample_uniform", 0)
+    inherited["train_episode_fraction"] = 0.5
+    inherited["sources"][0]["train_episode_fraction"] = 0.2
+    inherited_sampled = sample_training_episodes(inherited, seed=42)
+    assert len(inherited_sampled["sources"][0]["episodes"][str(roots[0])]) == 2
+    assert len(inherited_sampled["sources"][1]["episodes"][str(roots[1])]) == 5
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -3071,16 +3102,20 @@ def test_training_episode_fraction_uses_stage_frame_bounds(roots, stage, expecte
 def test_trainer_training_episode_fraction_preserves_validation_and_steps(
     tmp_path, roots, monkeypatch, stage, sampling, validation
 ):
-    for root, count in zip(roots, (20, 7), strict=True):
+    for root, count in zip(roots, (20, 10), strict=True):
         add_split_episodes(root, count)
-    args, cfg = action_args(tmp_path, roots[:1], monkeypatch, sampling)
-    cfg["sources"][0]["roots"] = [str(root) for root in roots]
-    cfg.update(stage=stage, train_episode_fraction=0.5)
+    args, cfg = action_args(tmp_path, roots, monkeypatch, sampling)
+    cfg["stage"] = stage
+    cfg["sources"][0]["train_episode_fraction"] = 0.5
+    cfg["sources"][1]["train_episode_fraction"] = 0.25
+    expected_fractions = {str(roots[0]): 0.5, str(roots[1]): 0.25}
     if stage == "video":
         args.model.model_config.update(action_interface="none", state_dim=0)
     if validation:
         cfg["validation"] = dict(split_ratio=0.2, seed=73)
         baseline, evaluation, _ = split_dataset_config(cfg)
+        assert "train_episode_fraction" not in evaluation
+        assert all("train_episode_fraction" not in src for src in evaluation["sources"])
         expected_validation = _split_episode_keys(build_dataset(evaluation, tokenize))
     else:
         baseline = cfg
@@ -3092,7 +3127,8 @@ def test_trainer_training_episode_fraction_preserves_validation_and_steps(
     trainer.base = SimpleNamespace(args=args, data_transform=tokenize)
     trainer._build_dataset()
     for ds in _split_subsets(trainer.base.train_dataset):
-        assert len(ds.selected_episodes) == max(1, len(full[ds.root]) // 2)
+        fraction = expected_fractions[ds.root]
+        assert len(ds.selected_episodes) == max(1, int(len(full[ds.root]) * fraction))
         assert ds.selected_episodes <= full[ds.root]
     actual_validation = (
         _split_episode_keys(trainer.base.validation_dataset) if trainer.base.validation_dataset is not None else set()

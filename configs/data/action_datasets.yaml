@@ -10,6 +10,7 @@ validation:
 sources:
   - name: pick_up_cable
     weight: 1
+    train_episode_fraction: 1.0  # per-source training episode fraction in (0, 1]
     roots:
       - /mnt/sfs_turbo/public/datasets/posttrain/pick_up_cable/pick_up_cable_*_lerobot_v3_55d
     statistics: /mnt/sfs_turbo/public/datasets/posttrain/pick_up_cable/stats.json

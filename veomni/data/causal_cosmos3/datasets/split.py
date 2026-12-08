@@ -62,6 +62,7 @@ def split_dataset_config(config):
         raise ValueError("Automatic episode split requires unique source names")
     training, evaluation = copy.deepcopy(config), copy.deepcopy(config)
     training["sources"], evaluation["sources"] = [], []
+    evaluation.pop("train_episode_fraction", None)
     evaluation["validation"].pop("split_ratio")
     evaluation["validation"].pop("max_episodes_per_source", None)
     records, source_records, seen = [], [], set()
@@ -124,6 +125,8 @@ def split_dataset_config(config):
                 child = copy.deepcopy(source)
                 child["roots"] = list(partitions[name])
                 child["episodes"] = partitions[name]
+                if name == "validation":
+                    child.pop("train_episode_fraction", None)
                 if "read" in child:
                     child["read"].pop("episodes", None)
                 destination["sources"].append(child)
@@ -144,17 +147,35 @@ def split_dataset_config(config):
     return training, evaluation, manifest
 
 
+def _validate_train_episode_fraction(fraction, *, label="train_episode_fraction"):
+    if type(fraction) not in (int, float) or not math.isfinite(fraction) or not 0 < fraction <= 1:
+        raise ValueError(f"{label} must be a finite number in (0, 1]")
+    return fraction
+
+
 def sample_training_episodes(config, *, seed):
     """Select a fixed fraction of eligible training episodes independently per root.
 
     Call after the optional validation split, on the training configuration only.
+    Each source may set ``train_episode_fraction`` independently, overriding an
+    optional top-level ``train_episode_fraction`` default (1.0 when omitted).
     Membership depends on seed/root/episode, never rank, worker or epoch. Keep at
     least one eligible episode per root; metadata reads never load payloads.
     """
-    fraction = config.get("train_episode_fraction", 1.0)
-    if type(fraction) not in (int, float) or not math.isfinite(fraction) or not 0 < fraction <= 1:
-        raise ValueError("train_episode_fraction must be a finite number in (0, 1]")
-    if fraction == 1:
+    default_fraction = (
+        _validate_train_episode_fraction(config["train_episode_fraction"])
+        if "train_episode_fraction" in config
+        else 1.0
+    )
+    sources = config.get("sources", [])
+    fractions = []
+    for source in sources:
+        if "train_episode_fraction" in source:
+            label = f"sources[{source.get('name', '?')}].train_episode_fraction"
+            fractions.append(_validate_train_episode_fraction(source["train_episode_fraction"], label=label))
+        else:
+            fractions.append(default_fraction)
+    if not any(fraction < 1 for fraction in fractions):
         return config
     if type(seed) is not int or not 0 <= seed < 2**63:
         raise ValueError("Training episode seed must be an integer in [0, 2**63)")
@@ -163,7 +184,10 @@ def sample_training_episodes(config, *, seed):
         raise ValueError("stage must be action or video")
     sampled = copy.deepcopy(config)
     sampled["sources"] = []
-    for source in config["sources"]:
+    for source, fraction in zip(sources, fractions, strict=True):
+        if fraction == 1:
+            sampled["sources"].append(copy.deepcopy(source))
+            continue
         source = resolve_source_roots(copy.deepcopy(source))
         columns = ActionColumns(**source.get("columns", {})) if stage == "action" else None
         selections = {}

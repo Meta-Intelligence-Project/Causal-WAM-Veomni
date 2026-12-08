@@ -18,12 +18,6 @@ export MASTER_ADDR="${MASTER_ADDR:-${WORKER_HOSTS%%,*}}"
 export MASTER_PORT="${MASTER_PORT:-50012}"
 DP_SHARD_SIZE="${DP_SHARD_SIZE:-8}"
 
-# Optional source-YAML override; explicit CLI arguments below take precedence.
-EPISODE_ARGS=()
-if [[ -n "${TRAIN_EPISODE_FRACTION:-}" ]]; then
-    EPISODE_ARGS=(--data.train_episode_fraction "$TRAIN_EPISODE_FRACTION")
-fi
-
 # 直接使用指定环境的 Python；可通过 PYTHON_BIN 覆盖，无需激活 conda。
 PYTHON_BIN="${PYTHON_BIN:-/mnt/sfs_turbo/public/apps/miniforge3/envs/infer-wam-veomni/bin/python}"
 export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
@@ -54,4 +48,4 @@ echo "Launching node $NODE_RANK/$NNODES: $NPROC_PER_NODE NPUs, shard size $DP_SH
     --data.train_path "$DATA_CONFIG" \
     --model.accelerator.dp_shard_size "$DP_SHARD_SIZE" \
     --train.checkpoint.output_dir "$OUTPUT_DIR" \
-    "${EPISODE_ARGS[@]}" "$@" 2>&1 | tee -a "$LOG_DIR/train_node_${NODE_RANK}.log"
+    "$@" 2>&1 | tee -a "$LOG_DIR/train_node_${NODE_RANK}.log"
