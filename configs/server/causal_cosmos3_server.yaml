@@ -1,7 +1,8 @@
 # Pass --checkpoint RUN/checkpoints/global_step_N; config.json is resolved from RUN/model_assets.
 device: npu:0
 task: policy
-max_blocks: 4  # Match training candidates.max_blocks; 4 x 32 = 128 executed steps per segment.
+max_blocks: 4  # Match training candidates.max_blocks; (max_blocks - 1) * 32 + 1 = 97 RGB ring-buffer frames.
+receding_horizon: 32  # Executed action steps per call (1..actions_per_block), e.g. 32, 16, or 8; override via --receding-horizon.
 dtype: bfloat16
 attention_backend: npu_tnd
 ops_implementation:
@@ -10,7 +11,7 @@ ops_implementation:
   rms_norm_implementation: torch_npu
 tokenizer: /mnt/sfs_turbo/public/ckpts/Cosmos/Cosmos3-Edge/text_tokenizer
 vae: /mnt/sfs_turbo/public/ckpts/Cosmos/Cosmos3-Edge/vae
-statistics: /mnt/sfs_turbo/public/datasets/robotwin_processed/causal_action_stats.json
+statistics: /path/to/action_stats.json
 # Actual action/control FPS after dataset alignment, before video subsampling.
 fps: 30.0
 base_fps: 24.0
@@ -31,9 +32,9 @@ adapter:
   left_arm_dof: 6
   right_arm_dof: 6
 sampling:
-  observation_mode: streaming
+  observation_mode: window
   kv_cache: false
-  # All measured history within the current segment is visible; no sliding history budget.
+  # Full-window VAE re-encoding over stride-aligned frames from the RGB ring buffer.
   steps: 20
   shift: 1.0
   guidance: 1.0

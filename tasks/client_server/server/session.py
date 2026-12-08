@@ -1,8 +1,9 @@
 # SPDX-License-Identifier: OpenMDW-1.1
-"""Measured-feedback Policy serving with streaming VAE and bounded segments."""
+"""Measured-feedback Policy serving with a sliding-window RGB ring buffer."""
 
 import json
 import math
+from collections import deque
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -51,14 +52,16 @@ def build_adapter(pipe):
 
 
 class CausalInferenceSession:
-    """One full-block feedback session; restart temporal context after max_blocks.
+    """Sliding-window RGB ring-buffer session with full-window VAE re-encoding.
 
-    Global observation steps/revisions survive segment restarts. Each segment
-    retains VAE convolution state and measured latents, but recomputes the
-    Transformer using the existing non-KV sampler.
+    Maintains a ``(max_blocks - 1) * actions_per_block + 1`` frame composed-RGB
+    ring buffer at control FPS (97 frames for ``max_blocks=4``,
+    ``actions_per_block=32``) and re-encodes stride-aligned historical blocks
+    with the stateless VAE on each request for configurable receding-horizon
+    control without 128-step hard context resets.
     """
 
-    def __init__(self, pipe, *, fps, max_blocks=4, adapter=None):
+    def __init__(self, pipe, *, fps, max_blocks=4, receding_horizon=None, adapter=None):
         if type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0:
             raise ValueError("Action/control FPS must be finite and positive")
         if type(max_blocks) is not int or max_blocks < 1:
@@ -68,9 +71,15 @@ class CausalInferenceSession:
         self.pipe, self.fps, self.max_blocks = pipe, float(fps), max_blocks
         self.adapter = adapter or build_adapter(pipe)
         self.size = pipe.geometry.actions_per_block
+        self.video_stride = pipe.geometry.video_stride
+        self.temporal_compression = pipe.geometry.temporal_compression
         self.latent_block = self.size // pipe.geometry.actions_per_latent
         self.history_latents = 1 + (max_blocks - 1) * self.latent_block
-        self.encoder = pipe.vae.stream_encoder()
+        receding_horizon = self.size if receding_horizon is None else receding_horizon
+        if type(receding_horizon) is not int or not 1 <= receding_horizon <= self.size:
+            raise ValueError(f"receding_horizon must be an integer in [1, {self.size}]")
+        self.receding_horizon = receding_horizon
+        self.rgb_buffer_capacity = (max_blocks - 1) * self.size + 1
         self.reset()
 
     @property
@@ -78,60 +87,78 @@ class CausalInferenceSession:
         return dict(
             protocol="cosmos-causal-action-v2",
             implementation="veomni-full-pack",
-            observation_mode="streaming",
+            observation_mode="window",
             kv_cache=False,
             mode="policy",
             action_dim=55,
             actions_per_block=self.size,
-            execute_steps=self.size,
+            execute_steps=self.receding_horizon,
+            receding_horizon=self.receding_horizon,
+            rgb_buffer_capacity=self.rgb_buffer_capacity,
             max_blocks=self.max_blocks,
             segment_steps=self.size * self.max_blocks,
-            context_reset="latest_observation",
+            context_reset="sliding_window",
             history_latents=self.history_latents,
             steps=self.pipe.sampling_options["steps"],
             seed=self.pipe.sampling_options["seed"],
             fps=self.fps,
-            video_stride=self.pipe.geometry.video_stride,
-            video_fps=self.fps / self.pipe.geometry.video_stride,
+            video_stride=self.video_stride,
+            video_fps=self.fps / self.video_stride,
             video_decode_mode="whole_sequence",
-            prediction_video_fps=self.fps / self.pipe.geometry.video_stride,
+            prediction_video_fps=self.fps / self.video_stride,
             camera_keys=list(CAMERA_KEYS),
             **self.adapter.metadata,
         )
 
-    def _reset_context(self, step):
-        self.encoder.reset()
-        self.latents = None
-        self.segment_block = 0
-        self.segment_start_step = step
-
     def reset(self):
-        self._reset_context(0)
+        self.rgb_buffer = deque(maxlen=self.rgb_buffer_capacity)
+        self.latents = None
         self.prompt = self.control_mode = self.camera_shapes = None
         self.revision = self.observation_step = 0
         self.needs_reset = False
         self.record_video = False
-        self.video_segments = []
+        self.video_clips = []
 
     @torch.no_grad()
-    def finish_video(self):
-        """Return an episode MP4, decoding each independently anchored segment."""
-        if not self.record_video or not self.video_segments:
+    def finish_video(self, final_executed_steps=None):
+        """Return an episode MP4 by decoding each step's predicted horizon."""
+        if not self.record_video or not self.video_clips:
             raise ValueError("No prediction video recorded; reset with record_video=True before inference")
+        if self.receding_horizon % self.video_stride != 0:
+            raise ValueError(
+                f"record_video=True requires receding_horizon ({self.receding_horizon}) "
+                f"to be a multiple of video_stride ({self.video_stride})"
+            )
+        if final_executed_steps is not None and (
+            type(final_executed_steps) is not int or not 0 <= final_executed_steps <= self.receding_horizon
+        ):
+            raise ValueError(f"final_executed_steps must be an integer in [0, {self.receding_horizon}]")
         frames = []
-        for index, segment in enumerate(self.video_segments):
-            pixels = self.pipe.vae.decode(torch.cat(segment, dim=1)).cpu()
-            # Every new segment starts at the previous segment's endpoint.
-            # Its measured anchor conditions decoding but must not add a frame.
-            frames.append(pixels[:, 1:] if index else pixels)
+        last_index = len(self.video_clips) - 1
+        for index, (history, predicted) in enumerate(self.video_clips):
+            clip_steps = (
+                final_executed_steps
+                if index == last_index and final_executed_steps is not None
+                else self.receding_horizon
+            )
+            step_frames = clip_steps // self.video_stride
+            if index > 0 and step_frames == 0:
+                continue
+            pixels = self.pipe.vae.decode(torch.cat((history, predicted), dim=1)).cpu()
+            history_frames = 1 + self.temporal_compression * (history.shape[1] - 1)
+            step_frames = min(step_frames, pixels.shape[1] - history_frames)
+            if index == 0:
+                frames.append(pixels[:, : history_frames + step_frames])
+            elif step_frames > 0:
+                frames.append(pixels[:, history_frames : history_frames + step_frames])
         pixels = torch.cat(frames, dim=1)
-        fps = self.fps / self.pipe.geometry.video_stride
+        fps = self.fps / self.video_stride
         with TemporaryDirectory(prefix="veomni-inference-") as directory:
             path = Path(directory) / "prediction.mp4"
             write_video(path, pixels, fps)
             result = dict(video_mp4=path.read_bytes(), video_frames=pixels.shape[1], video_fps=fps)
         # Release recording only after export succeeds; failed export is retryable.
-        self.video_segments.clear()
+        self.video_clips.clear()
         self.record_video = False
         return result
 
@@ -145,13 +172,19 @@ class CausalInferenceSession:
             self.reset()
             self.prompt = request.get("prompt")
             self.control_mode = request.get("control_mode")
-            self.record_video = bool(request.get("record_video", False))
+            record_video = bool(request.get("record_video", False))
+            if record_video and self.receding_horizon % self.video_stride != 0:
+                raise ValueError(
+                    f"record_video=True requires receding_horizon ({self.receding_horizon}) "
+                    f"to be a multiple of video_stride ({self.video_stride})"
+                )
+            self.record_video = record_video
             if "obs" not in request:
                 return dict(reset=True, observation_step=0)
         if self.needs_reset:
             raise ValueError("Previous inference failed; send reset before continuing")
         if request.get("finish_video", False):
-            return self.finish_video()
+            return self.finish_video(final_executed_steps=request.get("final_executed_steps"))
         prompt = request.get("prompt", self.prompt)
         mode = request.get("control_mode", self.control_mode)
         if mode is not None and mode not in self.adapter.available_control_modes:
@@ -160,50 +193,50 @@ class CausalInferenceSession:
             raise ValueError("A nonempty prompt is required")
         if self.revision and (prompt != self.prompt or mode != self.control_mode):
             raise ValueError("Changing prompt/control_mode requires reset")
-        expected = self.observation_step + (self.size if self.revision else 0)
+        expected = self.observation_step + (self.receding_horizon if self.revision else 0)
         step = request.get("observation_step")
         if type(step) is not int or step != expected:
             raise ValueError(f"Expected observation_step={expected}; duplicate/out-of-order feedback")
         if self.revision and (
-            type(request.get("executed_steps")) is not int or request["executed_steps"] != self.size
+            type(request.get("executed_steps")) is not int or request["executed_steps"] != self.receding_horizon
         ):
-            raise ValueError(f"Feedback requires exactly {self.size} executed actions")
-        cameras, shapes = self._cameras(request.get("obs"), self.size if self.revision else 1)
+            raise ValueError(f"Feedback requires exactly {self.receding_horizon} executed actions")
+        expected_frames = self.receding_horizon if self.revision else 1
+        cameras, shapes = self._cameras(request.get("obs"), expected_frames)
         state = torch.from_numpy(self.adapter.assemble_state(request.get("state")))
         state = self.pipe.processor.template.sanitize(state, self.adapter.state_mask)
-        context_reset = self.segment_block == self.max_blocks
-        # At a boundary, discard the old segment's final feedback block before
-        # encoding. Re-anchor image and state at the same current environment step.
-        if context_reset:
-            cameras = {key: value[-1:] for key, value in cameras.items()}
-        elif self.revision:
-            cameras = {
-                key: value[self.pipe.geometry.video_stride - 1 :: self.pipe.geometry.video_stride]
-                for key, value in cameras.items()
-            }
-        pixels = self._compose(cameras)
-        initial = InitialObservation(
-            pixels[:, :1],
-            state,
-            self.adapter.state_mask,
-            self.adapter.action_mask,
-            prompt,
-            self.fps,
-            self.size,
-            step / self.fps,
-            {},
-        )
+        new_pixels = self._compose(cameras)
         try:
-            if context_reset:
-                self._reset_context(step)
-            observed = self.encoder.encode(pixels).to(self.pipe.device)
-            expected_latents = self.latent_block if self.segment_block else 1
-            if observed.shape[1] != expected_latents:
-                raise ValueError(f"Expected {expected_latents} observed latents, got {observed.shape[1]}")
-            self.latents = observed if self.latents is None else torch.cat((self.latents, observed), dim=1)
-            sample, block = observation_sample(self.pipe, initial, self.latents, history_blocks=self.history_latents)
-            if block != self.segment_block:
-                raise ValueError("Observation history and segment position disagree")
+            for index in range(new_pixels.shape[1]):
+                self.rgb_buffer.append(new_pixels[:, index])
+            block = min(self.max_blocks - 1, (len(self.rgb_buffer) - 1) // self.size)
+            span = block * self.size
+            start_idx = len(self.rgb_buffer) - 1 - span
+            window_pixels = torch.stack(
+                [self.rgb_buffer[i] for i in range(start_idx, len(self.rgb_buffer), self.video_stride)],
+                dim=1,
+            )
+            latents = self.pipe.vae(window_pixels).to(self.pipe.device)
+            expected_latents = 1 + block * self.latent_block
+            if latents.shape[1] != expected_latents:
+                raise ValueError(f"Expected {expected_latents} observed latents, got {latents.shape[1]}")
+            self.latents = latents
+            initial = InitialObservation(
+                window_pixels[:, -1:],
+                state,
+                self.adapter.state_mask,
+                self.adapter.action_mask,
+                prompt,
+                self.fps,
+                self.size,
+                step / self.fps,
+                {},
+            )
+            sample, sampled_block = observation_sample(
+                self.pipe, initial, latents, history_blocks=self.history_latents
+            )
+            if sampled_block != block:
+                raise ValueError("Observation history and sliding window position disagree")
             generated = sample_block(
                 self.pipe.model, sample, block, seed_block=self.revision, **self.pipe.sampling_options
             )
@@ -212,10 +245,11 @@ class CausalInferenceSession:
             ).numpy()
             split = self.adapter.split_actions(action)
             if self.record_video:
-                if self.segment_block == 0:
-                    self.video_segments.append([self.latents[:, :1].detach().cpu().clone()])
-                self.video_segments[-1].append(
-                    generated["video_latents"][:, -self.latent_block :].detach().cpu().clone()
+                self.video_clips.append(
+                    (
+                        latents.detach().cpu().clone(),
+                        generated["video_latents"][:, -self.latent_block :].detach().cpu().clone(),
+                    )
                 )
         except Exception:
             self.reset()
@@ -223,17 +257,17 @@ class CausalInferenceSession:
             raise
         self.camera_shapes = shapes
         self.prompt, self.control_mode, self.observation_step = prompt, mode, step
-        self.segment_block += 1
         self.revision += 1
         response = dict(
             action=split,
             available_control_modes=self.adapter.available_control_modes,
-            execute_steps=self.size,
+            execute_steps=self.receding_horizon,
+            receding_horizon=self.receding_horizon,
             observation_step=step,
             revision=self.revision,
-            segment_start_step=self.segment_start_step,
+            segment_start_step=step - span,
             block_index=block,
-            context_reset=context_reset,
+            context_reset=False,
         )
         if self.revision == 1:
             response["structured_prompt"] = json.loads(sample["prompt"])
