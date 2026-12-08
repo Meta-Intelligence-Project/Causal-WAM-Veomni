@@ -60,18 +60,52 @@ def _empty_model(config, dtype, ops_implementation=None):
     )
 
 
+def _resolve_safetensors_config(checkpoint: pathlib.Path, config_path):
+    if config_path is not None:
+        return config_path
+    candidates = (
+        checkpoint / "config.json",
+        checkpoint.parent / checkpoint_layout.ASSETS_DIRNAME / "config.json",
+        checkpoint.parent / "config.json",
+        checkpoint.parent.parent / checkpoint_layout.ASSETS_DIRNAME / "config.json",
+    )
+    for candidate in candidates:
+        if candidate.is_file():
+            return candidate
+    return candidates[0]
+
+
+def _load_safetensors_state_dict(checkpoint: pathlib.Path):
+    from safetensors.torch import load_file
+
+    index_path = checkpoint / "model.safetensors.index.json"
+    if index_path.is_file():
+        weight_map = json.loads(index_path.read_text()).get("weight_map", {})
+        state = {}
+        for shard in sorted(set(weight_map.values())):
+            state.update(load_file(str(checkpoint / shard), device="cpu"))
+        return state
+    return load_file(str(checkpoint / "model.safetensors"), device="cpu")
+
+
 def load_trained_model(checkpoint, *, config_path=None, device="cpu", dtype=torch.bfloat16, ops_implementation=None):
-    """Load VeOmni DCP from RUN/checkpoints/global_step_N; require all trained parameters."""
+    """Load VeOmni DCP or exported safetensors weights; require all trained parameters."""
     from veomni.checkpoint.dcp_checkpointer import dcp_to_torch_state_dict
 
     checkpoint = pathlib.Path(checkpoint)
-    config_path = config_path or checkpoint.parent.parent / checkpoint_layout.ASSETS_DIRNAME / "config.json"
-    checkpoint = pathlib.Path(checkpoint_layout.weights_dir(str(checkpoint)))
+    is_safetensors = (checkpoint / "model.safetensors.index.json").is_file() or (
+        checkpoint / "model.safetensors"
+    ).is_file()
+    if is_safetensors:
+        config_path = _resolve_safetensors_config(checkpoint, config_path)
+    else:
+        config_path = config_path or checkpoint.parent.parent / checkpoint_layout.ASSETS_DIRNAME / "config.json"
+        checkpoint = pathlib.Path(checkpoint_layout.weights_dir(str(checkpoint)))
     config = Cosmos3Config.from_json_file(str(config_path))
     if config.action_interface != "shared" or config.action_dim != 55 or config.state_dim != 55:
         raise ValueError("Causal action inference requires the trained shared 55D action/state configuration")
     model = _empty_model(config, dtype, ops_implementation)
-    state = dcp_to_torch_state_dict(checkpoint)
+    state = _load_safetensors_state_dict(checkpoint) if is_safetensors else dcp_to_torch_state_dict(checkpoint)
     # to_empty also replaces config-derived buffers absent from the checkpoint.
     buffers = {name: buffer.clone() for name, buffer in model.named_buffers()}
     model.to_empty(device=device)
@@ -84,7 +118,7 @@ def load_trained_model(checkpoint, *, config_path=None, device="cpu", dtype=torc
         loaded_count=len(list(model.named_parameters())),
         initialized=[],
         skipped=[],
-        format="dcp",
+        format="safetensors" if is_safetensors else "dcp",
         checkpoint=str(checkpoint),
         model_config=str(config_path),
     )
