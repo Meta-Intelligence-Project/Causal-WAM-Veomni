@@ -191,8 +191,18 @@ class LeRobotFrameDataset(Dataset, ABC):
                 if records_key is not None:
                     raise ValueError("records_key is only supported for JSONL text definitions")
                 with pq.ParquetFile(path) as parquet:
-                    for batch in parquet.iter_batches(columns=columns, use_threads=False):
-                        yield from batch.to_pylist()
+                    schema_names = set(parquet.schema_arrow.names)
+                    resolved_text_column = text_column
+                    if (
+                        kind == "task"
+                        and text_column == "task"
+                        and "task" not in schema_names
+                        and "__index_level_0__" in schema_names
+                    ):
+                        resolved_text_column = "__index_level_0__"
+                    for batch in parquet.iter_batches(columns=[id_column, resolved_text_column], use_threads=False):
+                        for row in batch.to_pylist():
+                            yield {id_column: row[id_column], text_column: row[resolved_text_column]}
 
         texts = {}
         for row in records():

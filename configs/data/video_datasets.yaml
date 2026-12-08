@@ -10,6 +10,7 @@ sources:
   - name: video_source
     roots: [/path/to/lerobot_root]
     weight: 1
+    train_episode_fraction: 1.0  # per-source training episode fraction in (0, 1]
     resolution: "256"
     viewpoint: ego_view
     cameras:

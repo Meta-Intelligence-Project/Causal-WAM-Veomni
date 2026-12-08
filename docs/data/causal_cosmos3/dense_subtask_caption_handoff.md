@@ -90,7 +90,7 @@ Video 子类不读取 action/state；按 `video_stride × temporal_compression �
 
 配置与现有说明：
 
-- [DiT recipe](../../../configs/dit/causal_cosmos3_edge_action_frame.yaml)：`data.stage/geometry/candidates/sample/samples_per_pack` 与训练参数。
+- [DiT recipe](../../../configs/dit/pretraining/causal_cosmos3_edge_action_frame.yaml)：`data.stage/geometry/candidates/sample/samples_per_pack` 与训练参数。
 - [source YAML](../../../configs/data/frame_datasets.yaml)：sampling、可选 validation、sources，以及来源相关的 labels/path/statistics 配置。
 - [frame dataset 当前契约](frame_dataset.md)；[整体设计](../../design/lerobot_frame_dataset.md)。这些文档当前描述 anchor 文本，实施后需同步更新。
 

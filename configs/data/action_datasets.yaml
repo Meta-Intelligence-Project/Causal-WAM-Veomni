@@ -10,6 +10,7 @@ validation:
 sources:
   - name: agibot
     weight: 1
+    train_episode_fraction: 1.0  # per-source training episode fraction in (0, 1]
     roots:
       - /path/to/agibot.json
     statistics: '/path/to/causal_action_stats.json'
