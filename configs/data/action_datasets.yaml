@@ -2,17 +2,37 @@
 # sources[].cameras is optional: omit it to select head/left/right from meta/info.json.
 # roots accepts directories/globs or JSON episode manifests, e.g. [/path/to/selected.json].
 # JSON records contain lerobot_path and episodes; omit source/read.episodes when using JSON.
-sampling: sample_uniform  # or source_weighted; source weights only affect that mode
+sampling: source_weighted  # or sample_uniform; source weights only affect source_weighted
 validation:
   split_ratio: 0.01  # held-out episode fraction per source; train uses the complement
   max_episodes_per_source: 5  # cap each source after pooling all its roots
   seed: 73
 sources:
   - name: pick_up_cable
-    weight: 1
-    train_episode_fraction: 1.0  # per-source training episode fraction in (0, 1]
+    weight: 0.7
+    train_episode_fraction: 0.3  # per-source training episode fraction in (0, 1]
     roots:
       - /mnt/sfs_turbo/public/datasets/posttrain/pick_up_cable/pick_up_cable_*_lerobot_v3_55d
+    statistics: /mnt/sfs_turbo/public/datasets/posttrain/pick_up_cable/stats.json
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: "480"  # default; also supports "480"
+    viewpoint: concat_view
+    read:
+      decode_threads: 0  # default: automatic decoder threads; 1 forces single-thread decoding
+    cameras:
+      head: observation.images.cam_high
+      left: observation.images.cam_left_wrist
+      right: observation.images.cam_right_wrist
+  - name: pick_up_cable_dagger_1210
+    weight: 0.3
+    train_episode_fraction: 1.0  # per-source training episode fraction in (0, 1]
+    roots:
+      - /mnt/sfs_turbo/public/datasets/posttrain/pick_up_cable_dagger_1210/*-dagger-not-retry_v3
     statistics: /mnt/sfs_turbo/public/datasets/posttrain/pick_up_cable/stats.json
     columns:
       state: state_unified
