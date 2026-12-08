@@ -119,17 +119,26 @@ Causal inference listening on ws://0.0.0.0:8000
 
 由于单进程一次只能服务 1 个客户端，需要并发评测或服务多路客户端时，按 **“1 张卡 + 1 个独立端口 = 1 个 server 进程”** 的方式启动多个实例。
 
-示例：在 NPU `0..3` 上启动端口 `8000..8003`：
+示例：在 NPU `0..3` 上启动端口 `8000..8003`（`nohup ... &` 只代表后台进程已投递，脚本会轮询进程存活与 `Causal inference listening` 日志，并在失败时打印日志尾部定位原因）：
 
 ```bash
 CKPT=/path/to/checkpoint_dir
 STATS=/path/to/training_action_stats.json
 BASE_PORT=8000
 LOG_DIR=./server_logs
+STARTUP_TIMEOUT=300
 mkdir -p "$LOG_DIR"
 
-for idx in 0 1 2 3; do
+CARDS=(0 1 2 3)
+PORTS=()
+PIDS=()
+LOGS=()
+STATES=()
+
+for i in "${!CARDS[@]}"; do
+  idx="${CARDS[$i]}"
   port=$((BASE_PORT + idx))
+  log_file="$LOG_DIR/server_npu${idx}_p${port}.log"
   ASCEND_RT_VISIBLE_DEVICES=$idx \
   nohup bash scripts/causal_cosmos3/inference_scripts/serve_action.sh \
     --config configs/server/causal_cosmos3_server.yaml \
@@ -139,9 +148,57 @@ for idx in 0 1 2 3; do
     --host 0.0.0.0 \
     --port "$port" \
     --receding-horizon 16 \
-    > "$LOG_DIR/server_npu${idx}_p${port}.log" 2>&1 &
-  echo "Started NPU $idx on port $port (PID=$!)"
+    > "$log_file" 2>&1 &
+  pid=$!
+  PORTS+=("$port")
+  PIDS+=("$pid")
+  LOGS+=("$log_file")
+  STATES+=("pending")
+  echo "Launching NPU $idx on port $port (PID=$pid, log=$log_file)..."
 done
+
+deadline=$((SECONDS + STARTUP_TIMEOUT))
+while (( SECONDS < deadline )); do
+  pending=0
+  for i in "${!PIDS[@]}"; do
+    [[ "${STATES[$i]}" == "pending" ]] || continue
+    card="${CARDS[$i]}"
+    port="${PORTS[$i]}"
+    pid="${PIDS[$i]}"
+    log="${LOGS[$i]}"
+    if grep -q "Causal inference listening" "$log" 2>/dev/null; then
+      STATES[$i]="ready"
+      echo "READY: NPU $card listening on port $port (PID=$pid)"
+    elif ! kill -0 "$pid" 2>/dev/null; then
+      STATES[$i]="failed"
+      echo "FAILED: NPU $card on port $port (PID=$pid) exited early. Last 20 lines of $log:"
+      tail -n 20 "$log" 2>/dev/null || true
+    else
+      pending=$((pending + 1))
+    fi
+  done
+  (( pending == 0 )) && break
+  sleep 2
+done
+
+ready_count=0
+failed_count=0
+for i in "${!PIDS[@]}"; do
+  if [[ "${STATES[$i]}" == "ready" ]]; then
+    ready_count=$((ready_count + 1))
+  elif [[ "${STATES[$i]}" == "pending" ]]; then
+    STATES[$i]="timeout"
+    failed_count=$((failed_count + 1))
+    echo "TIMEOUT: NPU ${CARDS[$i]} on port ${PORTS[$i]} (PID=${PIDS[$i]}) not ready within ${STARTUP_TIMEOUT}s. Check ${LOGS[$i]}"
+  else
+    failed_count=$((failed_count + 1))
+  fi
+done
+
+echo "Server startup summary: ${ready_count} ready, ${failed_count} failed/timeout."
+if (( failed_count > 0 )); then
+  echo "ERROR: $failed_count server(s) failed or timed out during startup." >&2
+fi
 ```
 
 启动后对外提供 4 个服务地址：
