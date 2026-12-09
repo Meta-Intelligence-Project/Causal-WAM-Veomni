@@ -498,10 +498,14 @@ passes them unchanged to the dataset factory, which validates their fields and
 values. Standard DiT options such as `--data.train_path` and `--train.max_steps`
 still support CLI overrides.
 
+The `256` resolution bucket uses head-view sizes `(256, 256)`, `(320, 256)`
+and `(256, 320)` in `(width, height)` order, selected by the closest aspect ratio.
+For `concat_view`, the wrist row adds half the head-view height to the canvas.
+
 The condition model performs VAE encoding, timestep/noise sampling and packing.
 VAE encoding primes the causal cache with the first frame, then uses temporal
-chunks selected from the composed canvas: 32 frames for the 256 tier, 24 for
-the 480 tier, and 8 for higher tiers. The final partial chunk is encoded without
+chunks selected from the composed canvas: 32 frames for both the 256 and
+480 tiers, and 8 for higher tiers. The final partial chunk is encoded without
 extra temporal padding; caches are cleared between samples and on failure.
 Its `stage` setting defaults to `action`. `prepare()` processes the whole video
 batch first, then the whole action batch inside one `has_action` branch,

@@ -8,9 +8,9 @@ from collections.abc import Mapping
 from ..readers.lerobot import Camera
 
 
-# (width, height), preserving action branch 6066bdc's values and tie order.
+# (width, height); tuple order breaks ties when matching the head camera's aspect ratio.
 RESOLUTION_BUCKETS = {
-    "256": ((256, 256), (320, 256), (256, 320), (320, 256), (256, 320), (448, 256), (256, 448)),
+    "256": ((256, 256), (320, 256), (256, 320)),
     "480": ((512, 512), (640, 480), (480, 640), (640, 352), (352, 640)),
 }
 VIEW_ROLES = {"ego_view": ("head",), "concat_view": ("head", "left", "right")}

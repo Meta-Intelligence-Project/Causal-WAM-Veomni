@@ -111,8 +111,8 @@ def test_vae_rejects_implicit_truncation_or_resize(encoder, shape, dtype):
     "height,width,chunk",
     [
         (256, 320, 32),
-        (384, 320, 24),
-        (720, 640, 24),
+        (384, 320, 32),
+        (720, 640, 32),
         (656, 960, 8),
         (960, 1280, 8),
         (768, 1360, 8),

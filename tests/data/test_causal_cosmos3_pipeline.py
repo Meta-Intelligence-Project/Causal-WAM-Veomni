@@ -1904,11 +1904,11 @@ def test_per_subset_statistics_and_geometry_validation(roots, monkeypatch):
 @pytest.mark.parametrize(
     "resolution,viewpoint,head,expected",
     [
-        ("256", "concat_view", (1080, 1920), (384, 448)),
+        ("256", "concat_view", (1080, 1920), (384, 320)),
         ("480", "concat_view", (1080, 1920), (528, 640)),
         ("256", "ego_view", (480, 640), (256, 320)),
         ("480", "ego_view", (480, 640), (480, 640)),
-        ("256", "concat_view", (1920, 1080), (672, 256)),
+        ("256", "concat_view", (1920, 1080), (480, 256)),
         ("480", "concat_view", (1920, 1080), (960, 352)),
     ],
 )

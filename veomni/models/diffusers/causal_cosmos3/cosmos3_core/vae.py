@@ -8,7 +8,7 @@ from torch import nn
 
 
 # 按最终拼接画布选择时间分块；保留逐层历史 cache。
-ENCODE_CHUNK_FRAMES = {"256": 32, "480": 24, "720": 8, "768": 8}
+ENCODE_CHUNK_FRAMES = {"256": 32, "480": 32, "720": 8, "768": 8}
 
 
 def _encode_chunk_frames(height, width):
