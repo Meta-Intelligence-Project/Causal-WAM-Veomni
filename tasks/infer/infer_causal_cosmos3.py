@@ -13,7 +13,7 @@ def main():
     parser.add_argument(
         "--checkpoint",
         required=True,
-        help="VeOmni DCP RUN/checkpoints/global_step_N directory",
+        help="VeOmni DCP step directory or local HF weights directory",
     )
     parser.add_argument("--mode", choices=("teacher_forcing", "rollout"), required=True)
     parser.add_argument("--task", choices=("policy", "forward_dynamics", "inverse_dynamics", "all"), default="policy")

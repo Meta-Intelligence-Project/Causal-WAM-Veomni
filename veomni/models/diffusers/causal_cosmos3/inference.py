@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """Independent causal Cosmos3 teacher forcing and pixel-feedback policy rollout.
 
-CausalCosmos3Pipeline loads complete VeOmni DCP weights and native data assets.
+CausalCosmos3Pipeline loads complete VeOmni DCP or local HF weights and native data assets.
 The same block sampler serves FD/ID/Policy teacher forcing and Policy rollout.
 Result helpers export physical actions, RGB video and block feedback records.
 """
@@ -20,6 +20,7 @@ from pathlib import Path
 import numpy as np
 import torch
 from tqdm import tqdm
+from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME
 
 from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.checkpoint import layout as checkpoint_layout
@@ -32,7 +33,7 @@ from veomni.data.causal_cosmos3.readers.observation import (
 from veomni.data.causal_cosmos3.transforms.processing import ActionProcessor, Geometry
 from veomni.data.causal_cosmos3.transforms.tokenization import build_prompt_tokenizer, tokenize_prompt
 from veomni.models import build_foundation_model
-from veomni.models.checkpoint.weights import post_process_after_weight_loading
+from veomni.models.checkpoint.weights import load_model_weights, post_process_after_weight_loading
 
 from .cosmos3_core.fixed_step import FixedStepSampler
 from .cosmos3_core.packing import pack_model_inputs
@@ -61,30 +62,54 @@ def _empty_model(config, dtype, ops_implementation=None):
 
 
 def load_trained_model(checkpoint, *, config_path=None, device="cpu", dtype=torch.bfloat16, ops_implementation=None):
-    """Load VeOmni DCP from RUN/checkpoints/global_step_N; require all trained parameters."""
-    from veomni.checkpoint.dcp_checkpointer import dcp_to_torch_state_dict
-
+    """Load a VeOmni DCP step or local HF directory; require all trained parameters."""
     checkpoint = pathlib.Path(checkpoint)
-    config_path = config_path or checkpoint.parent.parent / checkpoint_layout.ASSETS_DIRNAME / "config.json"
-    checkpoint = pathlib.Path(checkpoint_layout.weights_dir(str(checkpoint)))
+    dcp_weights = pathlib.Path(checkpoint_layout.weights_dir(str(checkpoint)))
+    # DCP 按 step 目录下的 model/ckpt/.metadata 识别，仅有目录不代表存在 DCP 权重。
+    is_dcp = (dcp_weights / checkpoint_layout.DCP_MARKER_FILENAME).is_file()
+    # HF 单文件检查 model.safetensors；分片检查 model.safetensors.index.json，
+    # 加载器再按索引读取 model-00001-of-00008.safetensors 等分片，无需单独的 model.safetensors。
+    is_hf = any((checkpoint / name).is_file() for name in (SAFE_WEIGHTS_NAME, SAFE_WEIGHTS_INDEX_NAME))
+    if is_dcp and is_hf:
+        raise ValueError(f"Ambiguous checkpoint format in {checkpoint}: both DCP and HF weights are present")
+    if not is_dcp and not is_hf:
+        raise ValueError(
+            f"No supported checkpoint found in {checkpoint}: expected model/ckpt/.metadata, "
+            f"{SAFE_WEIGHTS_NAME} or {SAFE_WEIGHTS_INDEX_NAME}"
+        )
+    config_path = config_path or (
+        checkpoint.parent.parent / checkpoint_layout.ASSETS_DIRNAME / "config.json"
+        if is_dcp
+        else checkpoint / "config.json"
+    )
     config = Cosmos3Config.from_json_file(str(config_path))
     if config.action_interface != "shared" or config.action_dim != 55 or config.state_dim != 55:
         raise ValueError("Causal action inference requires the trained shared 55D action/state configuration")
     model = _empty_model(config, dtype, ops_implementation)
-    state = dcp_to_torch_state_dict(checkpoint)
-    # to_empty also replaces config-derived buffers absent from the checkpoint.
-    buffers = {name: buffer.clone() for name, buffer in model.named_buffers()}
-    model.to_empty(device=device)
-    post_process_after_weight_loading(model, buffers)
-    model.load_state_dict(state, strict=True)
-    del state
+    if is_dcp:
+        from veomni.checkpoint.dcp_checkpointer import dcp_to_torch_state_dict
+
+        checkpoint = dcp_weights
+        state = dcp_to_torch_state_dict(checkpoint)
+        # to_empty also replaces config-derived buffers absent from the checkpoint.
+        buffers = {name: buffer.clone() for name, buffer in model.named_buffers()}
+        model.to_empty(device=device)
+        post_process_after_weight_loading(model, buffers)
+        model.load_state_dict(state, strict=True)
+        del state
+        model.weight_loading_report = dict(
+            mode="complete",
+            loaded_count=len(list(model.named_parameters())),
+            initialized=[],
+            skipped=[],
+        )
+    else:
+        load_model_weights(model, str(checkpoint), init_device=device)
+        if model.weight_loading_report["mode"] != "complete":
+            raise ValueError("Inference requires complete trained weights")
     model.config.weight_loading = {}
-    model.weight_loading_report = dict(
-        mode="complete",
-        loaded_count=len(list(model.named_parameters())),
-        initialized=[],
-        skipped=[],
-        format="dcp",
+    model.weight_loading_report.update(
+        format="dcp" if is_dcp else "hf",
         checkpoint=str(checkpoint),
         model_config=str(config_path),
     )

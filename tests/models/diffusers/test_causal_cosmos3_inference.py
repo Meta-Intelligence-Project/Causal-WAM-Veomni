@@ -307,6 +307,26 @@ def test_real_model_cannot_read_current_clean_targets_or_future_ground_truth():
     torch.testing.assert_close(first["action"][:32], second["action"][:32], atol=1e-6, rtol=1e-6)
 
 
+@pytest.mark.parametrize(
+    "markers, error",
+    [
+        ([], "No supported checkpoint"),
+        (["adapter_model.safetensors"], "No supported checkpoint"),
+        (["model/ckpt/__0_0.distcp"], "No supported checkpoint"),
+        (["model/ckpt/.metadata", "model.safetensors"], "Ambiguous checkpoint format"),
+        (["model/ckpt/.metadata", "model.safetensors.index.json"], "Ambiguous checkpoint format"),
+    ],
+)
+def test_inference_rejects_missing_or_ambiguous_checkpoint_format(tmp_path, markers, error):
+    for name in markers:
+        marker = tmp_path / name
+        marker.parent.mkdir(parents=True, exist_ok=True)
+        marker.touch()
+    # Format errors should be reported before attempting config or model loading.
+    with pytest.raises(ValueError, match=error):
+        load_trained_model(tmp_path)
+
+
 @pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
 def test_native_dcp_loads_without_export(tmp_path, dtype):
     from torch.distributed.checkpoint import FileSystemWriter, save
@@ -345,8 +365,47 @@ def test_native_dcp_loads_without_export(tmp_path, dtype):
         torch.testing.assert_close(restored.get_buffer(key), value.to(restored.get_buffer(key)), atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("sharded", [False, True])
+@pytest.mark.parametrize("external_config", [False, True])
+def test_hf_loads_complete_weights(tmp_path, dtype, sharded, external_config):
+    from veomni.models.checkpoint.weights import save_model_weights
+
+    config = tiny_config(
+        action_dim=55, state_dim=55, fixed_step_sampler_config=dict(t_list=[0.999, 0.5], sample_type="sde")
+    )
+    with ops_config_scope(eager_ops_config()):
+        model = Cosmos3Model(config)
+    checkpoint = tmp_path / "hf_weights"
+    assets = tmp_path / "run/model_assets" if external_config else checkpoint
+    config.save_pretrained(assets)
+    save_model_weights(
+        str(checkpoint), model.state_dict(), save_dtype=torch.float32, shard_size=1024 if sharded else 10**9
+    )
+    assert (checkpoint / "model.safetensors.index.json").is_file() == sharded
+    assert (checkpoint / "config.json").is_file() != external_config
+    before = sorted(tmp_path.rglob("*"))
+    restored = load_trained_model(
+        checkpoint, config_path=assets / "config.json" if external_config else None, dtype=dtype
+    )
+    assert sorted(tmp_path.rglob("*")) == before
+    assert restored.config.fixed_step_sampler_config == config.fixed_step_sampler_config
+    assert not restored.training and not any(parameter.requires_grad for parameter in restored.parameters())
+    report = restored.weight_loading_report
+    assert report["format"] == "hf" and report["mode"] == "complete"
+    assert report["initialized"] == report["skipped"] == []
+    assert report["checkpoint"] == str(checkpoint)
+    assert report["model_config"] == str(assets / "config.json")
+    for key, value in model.state_dict().items():
+        torch.testing.assert_close(restored.state_dict()[key], value.to(dtype), atol=0, rtol=0)
+    for key, value in model.named_buffers():
+        torch.testing.assert_close(restored.get_buffer(key), value.to(restored.get_buffer(key)), atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("checkpoint_format", ["dcp", "hf"])
 @pytest.mark.parametrize("fault", ["state", "action", "shape", "extra"])
-def test_native_dcp_rejects_incomplete_or_incompatible_weights(tmp_path, fault):
+def test_inference_rejects_incomplete_or_incompatible_weights(tmp_path, fault, checkpoint_format):
+    from safetensors.torch import save_file
     from torch.distributed.checkpoint import save
 
     config = tiny_config(action_dim=55, state_dim=55)
@@ -366,9 +425,22 @@ def test_native_dcp_rejects_incomplete_or_incompatible_weights(tmp_path, fault):
     else:
         state["unexpected.weight"] = torch.ones(1)
         error = "Unexpected key.*unexpected.weight"
-    save({"model": state}, checkpoint_id=step / "model/ckpt", no_dist=True)
-    with pytest.raises(RuntimeError, match=error):
-        load_trained_model(step, dtype=torch.float32)
+    if checkpoint_format == "dcp":
+        save({"model": state}, checkpoint_id=step / "model/ckpt", no_dist=True)
+        with pytest.raises(RuntimeError, match=error):
+            load_trained_model(step, dtype=torch.float32)
+    else:
+        checkpoint = tmp_path / "hf_weights"
+        config.save_pretrained(checkpoint)
+        save_file(state, checkpoint / "model.safetensors")
+        error = {
+            "state": "Missing Cosmos3 weights:.*state_proj_in.weight",
+            "action": "Missing Cosmos3 weights:.*action_proj_in.weight",
+            "shape": "Shape mismatch for action_proj_in.weight",
+            "extra": "Unexpected Cosmos3 weight: unexpected.weight",
+        }[fault]
+        with pytest.raises(ValueError, match=error):
+            load_trained_model(checkpoint, dtype=torch.float32)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec())
