@@ -124,6 +124,7 @@ seed_omni/mixins/offline_encoding.md
 :caption: Design
 
 design/lerobot_frame_dataset.md
+design/causal_cosmos3_weighted_fixed_packing.md
 design/ci_case_scheduling.md
 design/op_selection.md
 design/fused_moe_ops.md

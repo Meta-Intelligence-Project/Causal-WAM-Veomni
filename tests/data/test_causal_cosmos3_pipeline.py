@@ -3552,3 +3552,66 @@ def test_frame_trainer_uses_finite_epochs_after_episode_split(tmp_path, roots, m
     if rank == 0:
         saved = yaml.safe_load((Path(args.train.checkpoint.output_dir) / "dataset_config.yaml").read_text())
         assert saved == cfg
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("stage", ["action", "video"])
+@pytest.mark.parametrize("roots", [(75, 41, 109)], indirect=True)
+def test_weighted_frame_trainer_uses_step_budget(tmp_path, roots, monkeypatch, stage):
+    from itertools import islice
+
+    build_schedule = BaseTrainer._build_lr_scheduler
+    args, cfg = action_args(tmp_path, roots, monkeypatch, "source_weighted")
+    for root, count in zip(roots, (4, 3, 5), strict=True):
+        add_split_episodes(root, count)
+    cfg.update(stage=stage, samples_per_pack=3, candidates=dict(mode="frame_anchor", max_blocks=1, anchor_stride=3))
+    cfg["sample"] = dict(video=False, full_history=True)
+    cfg["validation"] = dict(split_ratio=0.25, seed=73)
+    if stage == "video":
+        args.model.model_config.update(action_interface="none", state_dim=0)
+    else:
+        cfg["sample"]["mode"] = "policy"
+    args.data.max_seq_len = args.data.dyn_bsz_buffer_size = 0
+    args.train.max_steps = 3
+    args.train.num_train_epochs = 1
+    schedule_steps = []
+    monkeypatch.setattr(BaseTrainer, "_build_lr_scheduler", build_schedule)
+    monkeypatch.setattr(
+        DiTTrainer,
+        "_build_model_runtime",
+        lambda self: SimpleNamespace(
+            parallel_state=SimpleNamespace(dp_rank=0, dp_size=2, dp_group=None, sp_size=1, sp_enabled=False),
+            condition_model=SimpleNamespace(config=SimpleNamespace(stage=stage, to_dict=lambda: dict(stage=stage))),
+            model=SimpleNamespace(config=SimpleNamespace(to_dict=lambda: dict(stage=stage))),
+            _build_lr_scheduler=schedule_steps.append,
+        ),
+    )
+    original = copy.deepcopy(cfg)
+    trainer = CausalCosmos3Trainer(args, dataset_config=cfg, tokenize=tokenize)
+    dataset, loader = trainer.base.train_dataset, trainer.base.train_dataloader
+    assert trainer.base.train_steps == args.train_steps == 3
+    assert schedule_steps == [3]
+    assert args.train.dyn_bsz is False and args.train.dataloader_batch_size == 6
+    assert args.train.global_batch_size == 4
+    assert _split_episode_keys(dataset).isdisjoint(_split_episode_keys(trainer.base.validation_dataset))
+    expected_weights = np.array([source.get("weight", 1.0) for source in cfg["sources"]])
+    np.testing.assert_allclose(dataset._weights / dataset._weights.sum(), expected_weights / expected_weights.sum())
+    assert not hasattr(trainer.base.validation_dataset, "_weights")
+    iterator = iter(loader)
+    for step in islice(iterator, args.train_steps):
+        assert len(step) == 2 and all(len(pack["samples"]) == 3 for pack in step)
+    assert next(iterator)  # Caller budget, not exhaustion, ends training.
+    assert loader.state_dict() is None
+    assert cfg == original
+    saved = yaml.safe_load((Path(args.train.checkpoint.output_dir) / "dataset_config.yaml").read_text())
+    assert saved == cfg
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("steps", [None, 0, -1, True, 1.5])
+def test_weighted_fixed_frame_trainer_requires_positive_integer_step_budget(tmp_path, roots, monkeypatch, steps):
+    args, cfg = action_args(tmp_path, roots, monkeypatch, "source_weighted")
+    cfg.update(samples_per_pack=3, candidates=dict(mode="frame_anchor"))
+    args.train.max_steps = steps
+    with pytest.raises(ValueError, match="positive train.max_steps"):
+        CausalCosmos3Trainer(args, dataset_config=cfg, tokenize=tokenize)

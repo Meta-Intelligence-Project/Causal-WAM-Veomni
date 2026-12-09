@@ -9,6 +9,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from torch import distributed as dist
+from torch.utils.data import IterableDataset
 from torchdata.stateful_dataloader.sampler import StatefulDistributedSampler
 from tqdm import tqdm
 
@@ -45,11 +46,11 @@ def get_samples_per_pack(config):
         return None
     if type(count) is not int or count < 1:
         raise ValueError("samples_per_pack must be a positive integer")
-    if config.get("sampling", "sample_uniform") != "sample_uniform" or any(
+    if any(
         (config.get("candidates", {}) | source.get("candidates", {})).get("mode") != "frame_anchor"
         for source in config["sources"]
     ):
-        raise ValueError("samples_per_pack requires frame_anchor with sampling='sample_uniform'")
+        raise ValueError("samples_per_pack requires frame_anchor for every source")
     return count
 
 
@@ -71,27 +72,41 @@ def collate_frame_step(samples, *, samples_per_pack, collate_fn):
     ]
 
 
-def build_frame_epoch_dataloader(
+def build_fixed_sample_dataloader(
     dataset, samples_per_pack, grad_accum_iter, *, collate_fn=None, seed=0, save_steps=0, **kwargs
 ):
-    """Read each frame candidate once, repeating shuffled candidates to fill the tail."""
+    """Pack fixed sample counts from finite candidates or an infinite weighted stream.
+
+    Map-style datasets use padded, shuffled epochs. Iterable datasets own sampling;
+    their caller must limit consumption by optimizer steps rather than loader length.
+    """
     parallel = get_parallel_state()
     batch_size = samples_per_pack * grad_accum_iter
-    sampler = FrameEpochSampler(
-        dataset,
-        samples_per_rank_step=batch_size,
-        num_replicas=parallel.dp_size,
-        rank=parallel.dp_rank,
-        shuffle=kwargs.pop("shuffle", True),
-        seed=seed,
-    )
+    shuffle = kwargs.pop("shuffle", True)
+    if isinstance(dataset, IterableDataset):
+        # 当前加权数据流自行有放回抽样，由训练步数限制消费。
+        sampler = None
+    else:
+        # 可索引 Dataset 按 epoch 遍历，由 sampler 负责打乱、DP 分片和补齐。
+        sampler = FrameEpochSampler(
+            dataset,
+            samples_per_rank_step=batch_size,
+            num_replicas=parallel.dp_size,
+            rank=parallel.dp_rank,
+            shuffle=shuffle,
+            seed=seed,
+        )
     worker_num_threads = kwargs.pop("worker_num_threads", None)
     logger.info_rank0(
-        f"Frame epoch packing: candidates={len(dataset)}, samples_per_pack={samples_per_pack}, "
+        f"Fixed frame packing: samples_per_pack={samples_per_pack}, "
         f"global_packs_per_step={parallel.dp_size * grad_accum_iter}, "
-        f"global_samples_per_step={parallel.dp_size * batch_size}, steps_per_epoch={len(sampler) // batch_size}, "
-        f"repeated_samples={sampler.total_size - len(dataset)}."
+        f"global_samples_per_step={parallel.dp_size * batch_size}."
     )
+    if sampler is not None:
+        logger.info_rank0(
+            f"Finite frame epoch: candidates={len(dataset)}, steps_per_epoch={len(sampler) // batch_size}, "
+            f"repeated_samples={sampler.total_size - len(dataset)}."
+        )
     return DistributedDataloader(
         dataset,
         batch_size=batch_size,
@@ -332,11 +347,12 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
 
 
 def build_action_dataloader(config, tokenize, *, template=None, prompt_formatter=None, collate_fn=None):
-    """Build list[packs] by token budget, or finite epochs with samples_per_pack.
+    """Build list[packs] by token budget or fixed sample counts.
 
     Pass collate_fn=collate_action_pack for DiTTrainer: each pack then becomes
     {"samples": [...]}. Collation runs after greedy selection and does
     not change the number of microbatches per optimizer step.
+    Weighted fixed packs form an infinite stream: the caller must bound consumption.
     """
     samples_per_pack = get_samples_per_pack(config)
     dataset = build_dataset(config, tokenize, template=template, prompt_formatter=prompt_formatter)
@@ -346,7 +362,7 @@ def build_action_dataloader(config, tokenize, *, template=None, prompt_formatter
         if microbatches < 1:
             raise ValueError("grad_accum_iter must be positive")
         workers = config.get("num_workers", 0)
-        return build_frame_epoch_dataloader(
+        return build_fixed_sample_dataloader(
             dataset,
             samples_per_pack,
             microbatches,

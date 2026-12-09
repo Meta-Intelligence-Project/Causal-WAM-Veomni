@@ -51,3 +51,5 @@ read_sample 检查原始 payload，make_sample 继续预处理；两者使用同
 实验参数 stage、geometry、candidates、sample 和 samples_per_pack 位于 `configs/dit/causal_cosmos3_edge_action_frame.yaml` 的 data 段。`configs/data/frame_datasets.yaml` 只描述数据源与混合采样，可按需配置 validation。沿用现有入口的组装流程，不在 source YAML 重复实验参数。frame_anchor 的 candidates 统一配置 mode/anchor_stride/max_blocks，max_blocks 控制两侧合计的块数上限，geometry 决定每块跨度；不再配置 candidates.past_frames/future_frames。旧 frame_window/segmented 不变。
 
 `samples_per_pack` 配合 sample_uniform 启用有限候选 epoch：每 pack 固定 B 条样本，max_seq_len 失效，micro_batch_size 仍为一个 pack。每轮步数为验证划分后 `ceil(N/(B*D*A))`，尾部重复当前 shuffle 前缀补到完整更新，样本正常参与 loss；Dataset 跳过无效起点后返回实际样本，保持请求槽位数，不保证实际窗口唯一。复用原生 DistributedDataloader 和父 sampler 的 shuffle/set_epoch/分片，只扩展 sampler 的补齐长度；未配置时 source_weighted 与 token 预算路径保持原行为。详见[固定样本组包](../data/causal_cosmos3/frame_dataset.md#固定样本数与有限-epoch)。
+
+固定组包也支持 `source_weighted`：共用 `build_fixed_sample_dataloader`，加权 IterableDataset 不传索引 sampler，由正数 `max_steps` 限制每轮更新。详见[加权采样与固定组包](causal_cosmos3_weighted_fixed_packing.md)。

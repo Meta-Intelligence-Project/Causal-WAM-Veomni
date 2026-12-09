@@ -162,12 +162,15 @@ rollout. Decode errors on real cameras retain context via `CameraReadError` and
 follow the existing caller's error policy, never implicit black padding.
 `build_dataset` and `iter_frame_samples` support data inspection. Frame samples
 use token-budget greedy batching by default. Recipe-owned data.samples_per_pack
-opts all-frame_anchor/sample_uniform mixtures into a finite DistributedDataloader:
-FrameEpochSampler only adjusts parent sampler lengths to full optimizer updates,
-collate_frame_step splits B*A raw samples per rank into A packs, and the trainer
-computes ceil(N/(B*D*A)) steps after the validation split. Tail repeats train normally;
-global_batch_size still counts packs and max_seq_len/buffer are ignored. Unconfigured
-source_weighted retains infinite weighted sampling and explicit max_steps;
+opts all-frame_anchor mixtures into build_fixed_sample_dataloader:
+map-style sample_uniform uses FrameEpochSampler, padding to complete updates;
+weighted IterableDatasets have no index sampler. collate_frame_step splits B*A
+samples per rank into A packs. Only sample_uniform computes ceil(N/(B*D*A))
+after the validation split; weighted modes require max_steps and remain infinite.
+Fixed and token-budget weighted paths both reuse WeightedMultiSourceDataset.
+For continuous weighted pretraining, use num_train_epochs=1 and explicit max_steps.
+Tail repeats train normally; global_batch_size still counts packs and
+max_seq_len/buffer are ignored for fixed packs;
 full-history model validation reuses the existing evaluator. Frame validation calls
 make_sample directly for the specified candidate, records
 the returned actual window/caption/history, and

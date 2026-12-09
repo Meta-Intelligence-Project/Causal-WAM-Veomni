@@ -2,7 +2,7 @@
 
 新旧数据类保持独立。`LeRobotFrameDataset` 是抽象公共基类，管理前缀索引、读取计划、按帧标签、公共 history 和 RNG 状态；`ActionFrameDataset` 和 `VideoFrameDataset` 分别增加动作与纯视频的双向完整块采集及训练样本字段。旧 `LeRobotDataset → ActionDataset / VideoDataset` 的索引和区间标注规则保持不变。
 
-训练 dataloader 支持原有 token 预算组包，也支持 `samples_per_pack` 固定样本数的有限 epoch。模型验证在 `full_history=True` 时复用现有 Validator；`build_dataset` 和 `iter_frame_samples` 也可检查样本。完整权重与真实数据下的 VAE、loss 和梯度对照尚待联调。
+训练 dataloader 支持原有 token 预算组包，也支持 `samples_per_pack` 固定样本数组包（均匀采样为有限 epoch，加权采样按步数消费）。模型验证在 `full_history=True` 时复用现有 Validator；`build_dataset` 和 `iter_frame_samples` 也可检查样本。完整权重与真实数据下的 VAE、loss 和梯度对照尚待联调。
 
 ## 缺失相机视角
 
@@ -110,7 +110,7 @@ CausalCosmos3Validator 缓存这份列表，以有效数量计算 window_count �
 2. 复用 Dataset 的读取、窗口 caption、block 编码和完整 history。正式准备阶段只读取已分配的有效候选，保留其原始 index，不随机重采样，不初始化或推进训练 Dataset RNG。
 3. 从返回样本生成 record：identity 包含 source/root、episode、candidate_index、caption、anchor、实际 past/future、max_blocks、video_stride 和实际长度。window 保存 Reader 返回的 FrameWindow；history_blocks 直接来自样本。固定完整 history 不生成 history_seed。
 4. 按 identity 和 mode 派生独立的 time/video/action seeds，返回现有 batch/record/weight 协议。每个 pack 包含一个样本；各 DP rank 轮数相同，末轮重复样本的 weight=0。
-5. 交给现有 [CausalCosmos3Validator.evaluate()](../../../veomni/trainer/causal_cosmos3.py#L418) 完成 VAE 编码、固定噪声准备、causal forward 和 loss 汇总。筛选后的 frame 读取或处理异常仍交由现有跨 rank 错误同步，不转换成空样本。预先过滤的 anchor 不进入 loss/count；原有 skipped_count 继续表示运行时整轮跳过的真实候选。
+5. 交给现有 [CausalCosmos3Validator.evaluate()](../../../veomni/trainer/causal_cosmos3.py#L430) 完成 VAE 编码、固定噪声准备、causal forward 和 loss 汇总。筛选后的 frame 读取或处理异常仍交由现有跨 rank 错误同步，不转换成空样本。预先过滤的 anchor 不进入 loss/count；原有 skipped_count 继续表示运行时整轮跳过的真实候选。
 
 例如完整 128 步动作窗口按默认 geometry 产生 33 帧视频、9 个 latent，验证 history_blocks=9。较短窗口的 history 取实际完整块对应的 latent 数。模型输入与训练使用同一 make_sample 路径，旧 Dataset 的验证 identity、history_seed 和噪声 seeds 保持原有规则。
 
@@ -249,9 +249,11 @@ train:
   num_train_epochs: 3
 ```
 
-数据源 YAML 仍只配置来源与采样，使用 `sampling: sample_uniform`，所有 source 的有效候选模式必须为 `frame_anchor`。action/video 均可使用；不配置该字段时保留原有动态组包和 `source_weighted` 路径。
+数据源 YAML 仍只配置来源与采样，所有 source 的有效候选模式必须为 `frame_anchor`。action/video 均可使用。`sampling: sample_uniform` 使用下述有限 epoch；`source_weighted` 则使用无限加权数据流，必须配置正数 `train.max_steps`，由训练循环限制每轮更新次数，不使用索引 sampler 或 `len(dataset)`。不配置 `samples_per_pack` 时保留原有动态组包路径。
 
-设 B 为每 pack 样本数，D 为 DP rank 数，A 为梯度累积次数。框架的 `global_batch_size=D*A` 仍以 pack 计数；实际每次更新为 `B*D*A` 条样本。按 episode 划分验证集后，N 个训练候选对应 `ceil(N/(B*D*A))` 步。sampler 用 seed+epoch 打乱，先覆盖全部请求候选槽位，再重复当前排列的前缀补齐完整更新；Dataset 跳过无效起点后返回实际样本，不减少 sampler 的槽位数。重复样本正常参与 loss，训练末尾没有额外零权重或 dummy 数据。即使 N 小于一次更新，也会补齐一次更新。
+固定组包共用入口与步数约定见[加权采样与固定组包](../../design/causal_cosmos3_weighted_fixed_packing.md)。
+
+设 B 为每 pack 样本数，D 为 DP rank 数，A 为梯度累积次数。框架的 `global_batch_size=D*A` 仍以 pack 计数；实际每次更新为 `B*D*A` 条样本。`sample_uniform` 按 episode 划分验证集后，N 个训练候选对应 `ceil(N/(B*D*A))` 步。sampler 用 seed+epoch 打乱，先覆盖全部请求候选槽位，再重复当前排列的前缀补齐完整更新；Dataset 跳过无效起点后返回实际样本，不减少 sampler 的槽位数。重复样本正常参与 loss，训练末尾没有额外零权重或 dummy 数据。即使 N 小于一次更新，也会补齐一次更新。
 
 `max_seq_len` 和 `dyn_bsz_buffer_size` 不参与此路径，不会因为 token 数拆包或截断。`max_steps: null` 完整遍历；显式正数只限制每个 epoch 的步数，LR scheduler 沿用有效步数乘 epoch 数。validation 保持原有单样本 pack 及零权重补齐规则，不使用训练的 B。
 
@@ -259,10 +261,10 @@ train:
 
 | 接口 | 调用方与作用 |
 | --- | --- |
-| [`get_samples_per_pack(config)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L41) | Trainer 的 [`_setup`](../../../veomni/trainer/causal_cosmos3.py#L124) 和 [`build_action_dataloader`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L334) 调用，校验正整数及有效采样模式；未配置返回 None。 |
-| [`FrameEpochSampler`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L56) | `build_frame_epoch_dataloader` 构造，只调整父 sampler 的 num_samples/total_size，使每 rank 样本数整除 B*A；shuffle、分片、set_epoch 和状态接口继承 StatefulDistributedSampler。 |
-| [`collate_frame_step(samples, ...)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L67) | 原生 loader 调用，将一次更新的 B*A 条样本切成 A 个 pack，再逐 pack 调用传入的 collator。默认返回 list[packs]；训练返回 list[dict(samples=...)]。 |
-| [`build_frame_epoch_dataloader(...)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L74) | Trainer 的 [`_build_dataloader`](../../../veomni/trainer/causal_cosmos3.py#L227) 和 `build_action_dataloader` 共用，返回有限的 DistributedDataloader；每次迭代返回一次更新所需的全部 pack。 |
+| [`get_samples_per_pack(config)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L42) | Trainer 的 [`_setup`](../../../veomni/trainer/causal_cosmos3.py#L124) 和 [`build_action_dataloader`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L349) 调用，校验正整数及 frame_anchor 候选模式；未配置返回 None。 |
+| [`FrameEpochSampler`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L57) | `build_fixed_sample_dataloader` 构造，只调整父 sampler 的 num_samples/total_size，使每 rank 样本数整除 B*A；shuffle、分片、set_epoch 和状态接口继承 StatefulDistributedSampler。 |
+| [`collate_frame_step(samples, ...)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L68) | 原生 loader 调用，将一次更新的 B*A 条样本切成 A 个 pack，再逐 pack 调用传入的 collator。默认返回 list[packs]；训练返回 list[dict(samples=...)]。 |
+| [`build_fixed_sample_dataloader(...)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L75) | Trainer 的 [`_build_dataloader`](../../../veomni/trainer/causal_cosmos3.py#L232) 和 `build_action_dataloader` 共用；可索引 Dataset 返回有限 epoch，IterableDataset 返回无限流；每次迭代返回一次更新所需的全部 pack。 |
 
 一次更新沿用 `Dataset → collate_frame_step → collate_action_pack → Condition / geometry packing → causal forward / loss → gradient accumulation → optimizer`。`set_epoch` 由现有 DiT 训练循环调用；checkpoint 沿用 Cosmos3 的恢复进度与 RNG、重新开始数据流策略。CPU 测试覆盖多 rank 全候选遍历、短数据集补齐、epoch shuffle、action/video、多 worker、配置覆盖及真实 Trainer 的验证划分和步数。
 

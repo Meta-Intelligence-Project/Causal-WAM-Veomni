@@ -273,11 +273,14 @@ Core files:
   Never append predicted pixels/actions to the real observation history.
   Explicit reset/disconnect/inference failure also release VAE session state.
 - `data.samples_per_pack` is a Cosmos3 recipe-local opt-in for all-frame_anchor,
-  sample_uniform finite epochs, overriding max_seq_len/buffer. micro_batch_size=1
-  and global_batch_size still count packs; pad sampler indices to B*D*A samples
-  per complete update by repeating the epoch shuffle prefix with ordinary loss.
-  Compute steps from training candidates after episode validation splits. Keep
-  unconfigured token-budget/source_weighted behavior and shared loaders unchanged.
+  overriding max_seq_len/buffer. micro_batch_size=1 and global_batch_size still
+  count packs. Only sample_uniform uses finite epochs: pad sampler indices to
+  B*D*A samples per update by repeating the shuffle prefix with ordinary loss,
+  computing steps after validation splits. source_weighted uses
+  infinite IterableDatasets, no index sampler and a positive max_steps per epoch;
+  the trainer bounds consumption. Reuse WeightedMultiSourceDataset with its existing
+  random-state behavior; preserve the restart-data checkpoint policy.
+  Keep unconfigured token-budget/source_weighted behavior and shared loaders unchanged.
 - `frame_anchor` candidates configure mode/anchor_stride/max_blocks with shared
   defaults and validation. Action/Video training uses positive integer
   candidates.max_blocks (default 4), capping complete

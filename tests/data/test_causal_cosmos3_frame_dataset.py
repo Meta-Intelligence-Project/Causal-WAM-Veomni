@@ -30,7 +30,12 @@ from veomni.data.causal_cosmos3 import (
     build_dataset,
     iter_frame_samples,
 )
-from veomni.data.causal_cosmos3.datasets.pipeline import FrameEpochSampler, collate_action_pack, get_samples_per_pack
+from veomni.data.causal_cosmos3.datasets.pipeline import (
+    FrameEpochSampler,
+    build_fixed_sample_dataloader,
+    collate_action_pack,
+    get_samples_per_pack,
+)
 from veomni.data.causal_cosmos3.datasets.split import split_dataset_config
 from veomni.data.causal_cosmos3.datasets.validation import (
     build_validation_indices,
@@ -1587,17 +1592,16 @@ def test_fixed_frame_packing_requires_positive_sample_count(root, count):
         get_samples_per_pack(cfg)
 
 
-@pytest.mark.parametrize("update", [dict(sampling="source_weighted"), dict(candidates=dict(mode="frame_window"))])
-def test_fixed_frame_packing_rejects_non_epoch_sampling(root, update):
-    cfg = {**config(root), "samples_per_pack": 2, **update}
-    with pytest.raises(ValueError, match="frame_anchor.*sample_uniform"):
+def test_fixed_frame_packing_rejects_non_frame_candidates(root):
+    cfg = {**config(root), "samples_per_pack": 2, "candidates": dict(mode="frame_window")}
+    with pytest.raises(ValueError, match="requires frame_anchor"):
         build_action_dataloader(cfg, tokenize)
 
 
 def test_fixed_frame_packing_resolves_source_candidate_override(root):
     cfg = {**config(root), "samples_per_pack": 2}
     cfg["sources"][0]["candidates"] = dict(mode="frame_window")
-    with pytest.raises(ValueError, match="frame_anchor.*sample_uniform"):
+    with pytest.raises(ValueError, match="requires frame_anchor"):
         get_samples_per_pack(cfg)
     cfg["sources"][0]["candidates"] = cfg.pop("candidates")
     assert get_samples_per_pack(cfg) == 2
@@ -2494,3 +2498,96 @@ def test_subtask_single_crosses_subtasks_in_training_and_validation(long_root, s
     assert sample["anchor_labels"]["subtask_index"] == -1
     assert sample["caption"] == "second" and sample["subtask_index"] == 1
     assert [i for _, i in build_validation_indices(ds)] == [i for _, i in build_validation_indices(task_ds)]
+
+
+class SamplingCandidates(torch.utils.data.Dataset):
+    """Small identifiable candidates for checking actual worker sampling streams."""
+
+    def __init__(self, size):
+        self.size = size
+
+    def __len__(self):
+        return self.size
+
+    def __getitem__(self, index):
+        worker = torch.utils.data.get_worker_info()
+        return dict(candidate_index=index, token_length=1, worker_id=worker.id if worker else -1)
+
+    def state_dict(self):
+        return {}
+
+    def load_state_dict(self, state):
+        pass
+
+
+@pytest.mark.parametrize("workers", [0, 2])
+def test_weighted_fixed_packs_preserve_rank_and_worker_streams(monkeypatch, workers):
+    import veomni.data.causal_cosmos3.datasets.pipeline as pipeline
+    from veomni.data.causal_cosmos3.datasets.dataset import StatefulConcatDataset, UniformSource
+    from veomni.data.dataset import WeightedMultiSourceDataset
+
+    rank_sequences = []
+    for rank in range(2):
+        state = SimpleNamespace(dp_rank=rank, dp_size=2, sp_size=1)
+        monkeypatch.setattr(pipeline, "get_parallel_state", lambda state=state: state)
+        monkeypatch.setattr("veomni.data.dataset.get_parallel_state", lambda state=state: state)
+        dataset = WeightedMultiSourceDataset(
+            [
+                UniformSource(StatefulConcatDataset([SamplingCandidates(size)]), i + 5, rank)
+                for i, size in enumerate((10, 100))
+            ],
+            weights=[1, 1],
+            seed=13,
+            upstream_sharded=True,
+            source_names=["ego", "robot"],
+            stopping_strategy="never_exhausted",
+            sample_token_len_fn=pipeline.token_length,
+        )
+        loader = build_fixed_sample_dataloader(
+            dataset,
+            4,
+            2,
+            collate_fn=collate_action_pack,
+            num_workers=workers,
+            pin_memory=False,
+            prefetch_factor=2 if workers else None,
+            persistent_workers=workers > 0,
+        )
+        with pytest.raises(TypeError):
+            len(loader)
+        iterator = iter(loader)
+        steps = list(islice(iterator, 20))
+        assert all(len(step) == 2 and all(len(pack["samples"]) == 4 for pack in step) for step in steps)
+        sequence = [
+            (s["ds_idx"], s["candidate_index"], s["worker_id"])
+            for step in steps
+            for pack in step
+            for s in pack["samples"]
+        ]
+        assert {s[2] for s in sequence} == (set(range(workers)) if workers else {-1})
+        assert next(iterator)  # The weighted stream continues beyond the caller's step budget.
+        rank_sequences.append(sequence)
+        del iterator
+        del loader
+    assert rank_sequences[0] != rank_sequences[1]
+
+
+@pytest.mark.parametrize("stage", ["action", "video"])
+def test_weighted_fixed_pack_factory_reads_real_frame_candidates(long_root, monkeypatch, stage):
+    import veomni.data.causal_cosmos3.datasets.pipeline as pipeline
+
+    state = SimpleNamespace(dp_rank=0, dp_size=1, sp_size=1)
+    monkeypatch.setattr(pipeline, "get_parallel_state", lambda state=state: state)
+    monkeypatch.setattr("veomni.data.dataset.get_parallel_state", lambda state=state: state)
+    cfg = config(long_root)
+    cfg.update(sampling="source_weighted", stage=stage, samples_per_pack=3, grad_accum_iter=2)
+    cfg["sample"]["full_history"] = True
+    if stage == "action":
+        cfg["sources"][0]["statistics"] = block_statistics()
+        cfg["sample"]["mode"] = "policy"
+    # No token budget or train_steps is needed for this infinite, caller-bounded helper.
+    loader = build_action_dataloader(cfg, tokenize, collate_fn=collate_action_pack)
+    for step in islice(loader, 3):
+        assert len(step) == 2
+        assert all(len(pack["samples"]) == 3 for pack in step)
+        assert all(("action" in s) == (stage == "action") for pack in step for s in pack["samples"])

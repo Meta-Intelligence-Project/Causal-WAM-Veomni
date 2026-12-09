@@ -482,8 +482,10 @@ LR scheduler receives the effective updates per epoch times the epoch count.
 Set `data.samples_per_pack` in the YAML. This option is extracted
 locally by the Cosmos3 entry point and saved in `dataset_config.yaml`.
 Without it, existing `source_weighted` sampling and token-budget packing retain
-their behavior. Configuring it with `source_weighted` or a source whose effective
-candidate mode is not `frame_anchor` raises a configuration error.
+their behavior. Fixed packs also support `source_weighted`:
+set a positive `train.max_steps` for optimizer updates per epoch. These weighted
+loaders remain infinite; the trainer bounds consumption, without an index sampler
+or a `len(dataset)` calculation. Every source must still use `frame_anchor`.
 
 Cosmos3 source YAML has its own schema; the causal trainer disables the
 generic text multisource tracker that expects a `names` field.
@@ -621,7 +623,7 @@ duplicates across manifests or between a manifest and a directory entry.
 A source containing JSON manifests must omit both `episodes` and `read.episodes`
 to avoid competing selections. Directory-only sources retain both existing
 episode-selection forms. When automatic validation is enabled, the shared
-[`resolve_source_roots`](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L119)
+[`resolve_source_roots`](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L134)
 expands the manifests before splitting. Train and validation configurations
 then contain concrete directories and their respective episode lists, so dataset
 construction does not reread the original manifest. Across training restarts,
