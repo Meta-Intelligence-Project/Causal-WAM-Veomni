@@ -340,7 +340,8 @@ def test_server_rejects_invalid_fps_before_loading(tmp_path, monkeypatch, fps):
         module.main()
 
 
-def test_server_cli_preserves_checkpoint_loader_and_overrides(monkeypatch):
+@pytest.mark.parametrize("checkpoint", ["RUN/checkpoints/global_step_1", "exports/hf_weights"])
+def test_server_cli_preserves_checkpoint_loader_and_overrides(monkeypatch, checkpoint):
     from tasks.client_server.server import server as module
 
     config = Path(__file__).resolve().parents[3] / "configs/server/causal_cosmos3_server.yaml"
@@ -352,7 +353,7 @@ def test_server_cli_preserves_checkpoint_loader_and_overrides(monkeypatch):
             "--config",
             str(config),
             "--checkpoint",
-            "RUN/checkpoints/global_step_1",
+            checkpoint,
             "--device",
             "cpu",
             "--max-blocks",
@@ -380,7 +381,7 @@ def test_server_cli_preserves_checkpoint_loader_and_overrides(monkeypatch):
     monkeypatch.setattr(CausalCosmos3Pipeline, "from_pretrained", load)
     monkeypatch.setattr(module, "create_server", server)
     module.main()
-    assert loaded[0][0] == "RUN/checkpoints/global_step_1"
+    assert loaded[0][0] == checkpoint
     assert loaded[0][1]["model_config"] == "trained.json"
     assert served[0].max_blocks == 2 and served[0].fps == 60
 

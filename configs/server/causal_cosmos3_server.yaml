@@ -1,4 +1,5 @@
 # Pass --checkpoint RUN/checkpoints/global_step_N; config.json is resolved from RUN/model_assets.
+# For HF, pass --checkpoint /path/to/hf_weights; --model-config can reuse RUN/model_assets/config.json.
 device: npu:0
 task: policy
 max_blocks: 4  # Match training candidates.max_blocks; 4 x 32 = 128 executed steps per segment.

@@ -40,9 +40,28 @@ No optimizer state or training process group is needed. This reuses
 `load_state_dict(strict=True)` to the inference model. Allow host memory for
 the full state dict and temporary copies, and device memory for the full model.
 
-This inference entry accepts VeOmni DCP step directories only.
-The existing `model_config` inference YAML setting can explicitly override the
-model config path. There is no search across alternative config locations.
+Local HF safetensors checkpoint directories are also supported, including
+single-file and sharded weights. The loader identifies DCP by
+`model/ckpt/.metadata`, and HF by `model.safetensors` or
+`model.safetensors.index.json` in the supplied directory. Missing or ambiguous
+format markers raise an error. HF uses the existing weight loader and defaults
+to `config.json` inside the supplied directory. A failed DCP load does not fall
+back to HF. Both paths require complete trained weights, including action/state
+parameters, with matching names and shapes.
+
+For either format, `--model-config` (or `model_config` in the inference YAML)
+overrides the model config path. HF weights can therefore reuse the trained
+run's config without copying it into the HF directory:
+
+```bash
+bash scripts/causal_cosmos3/inference_scripts/serve_action.sh \
+  --checkpoint /path/to/hf_weights \
+  --model-config /path/to/RUN/model_assets/config.json \
+  --config /path/to/matched_server.yaml
+```
+
+The config must match the exported weights. There is no search across alternative
+config locations and no automatic lookup of the training run from an HF path.
 
 Set `vae` to the matching Diffusers VAE directory containing `config.json` and
 its model weights, using the existing `AutoencoderKLWan.from_pretrained` loader.
@@ -218,8 +237,9 @@ bash scripts/causal_cosmos3/inference_scripts/serve_action.sh \
 
 The [example configuration](../../configs/server/causal_cosmos3_server.yaml)
 must use the checkpoint's tokenizer, VAE, training statistics, geometry and
-action/control FPS. DCP resolves `config.json` from `RUN/model_assets`; pass
-`--model-config` for an explicit override. `max_blocks` (or `--max-blocks`) must
+action/control FPS. DCP resolves `config.json` from `RUN/model_assets`; HF defaults
+to its own directory. Pass `--model-config` for an explicit override in either
+case. `max_blocks` (or `--max-blocks`) must
 match the training recipe's `candidates.max_blocks`. The default is four blocks
 of 32 actions. This is a serving segment policy, not an inferred model limit.
 The server derives full within-segment attention history from `max_blocks`;

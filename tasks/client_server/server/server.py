@@ -117,7 +117,7 @@ def create_server(policy, *, host="0.0.0.0", port=8000):
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", default="configs/server/causal_cosmos3_server.yaml")
-    p.add_argument("--checkpoint", required=True, help="VeOmni DCP RUN/checkpoints/global_step_N directory")
+    p.add_argument("--checkpoint", required=True, help="VeOmni DCP step directory or local HF weights directory")
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--model-config", help="Explicit trained config.json override")
