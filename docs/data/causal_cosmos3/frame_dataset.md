@@ -124,6 +124,8 @@ ActionFrameDataset / VideoFrameDataset 的 read_sample 已使用双向完整块�
 
 ## block 训练字段
 
+读取动作窗口时，`state_mask` 对窗口内所有观测行（含末端观测）的 `mask_state` 逐通道取交集。`action_mask` 对应用 `target_offset` 后的所有动作目标行独立取交集，使用配置的目标 mask 列（默认 `mask_action`）。每个通道只有在对应的每一行都为 1 时才有效。训练读取和验证候选筛选均接受随帧变化的二值 mask。
+
 每个 block 使用自己的起始 state。动作编码、归一化、有效 latent 数及 action/state latent 索引复用现有 `ActionProcessor`，不再使用单一 state[t] 编码整个窗口。
 
 | 字段 | 含义 |

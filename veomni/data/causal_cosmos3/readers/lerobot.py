@@ -470,20 +470,20 @@ def _validate_timestamps(values, fps, tolerance_s):
 
 
 class InvalidFeatureMaskError(ValueError):
-    """A feature mask has non-binary values or changes within a window."""
+    """A feature mask contains non-binary values."""
 
     def __init__(self, column):
         super().__init__(column)
         self.column = column
 
     def __str__(self):
-        return f"{self.column}: expected a constant binary feature mask within the window"
+        return f"{self.column}: expected a binary feature mask within the window"
 
 
 def _validate_feature_mask(selected, column):
     if selected.ndim != 2:
         raise ValueError(f"{column}: expected a [frames, features] mask")
-    if not np.isin(selected, (0, 1)).all() or not (selected == selected[0]).all():
+    if not np.isin(selected, (0, 1)).all():
         raise InvalidFeatureMaskError(column)
 
 
@@ -602,7 +602,7 @@ def read_frame_window(
                 else values[column][w.anchor - read_start : w.anchor - read_start + 1]
             )
             _validate_feature_mask(selected, column)
-            masks[name] = torch.from_numpy(selected[0].copy()).bool()
+            masks[name] = torch.from_numpy(selected.all(axis=0))
     timestamps = times[state_read_indices - read_start].copy()
     if block_size is not None:
         timestamps[real + 1 :] = timestamps[real] + np.arange(1, total - real + 1) / w.fps

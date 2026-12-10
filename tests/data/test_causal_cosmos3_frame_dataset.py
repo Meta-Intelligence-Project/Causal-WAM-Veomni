@@ -719,15 +719,25 @@ def test_two_roots_have_independent_label_namespaces(root, tmp_path):
     assert dataset(second)[0]["caption"] == "other zero"
 
 
-def test_feature_masks_that_change_with_time_are_rejected(root):
-    path = root / "data/chunk-000/file-000.parquet"
+def test_feature_masks_are_intersected_over_their_own_window_rows(long_root):
+    path = long_root / "data/chunk-000/file-000.parquet"
     table = pq.read_table(path)
-    masks = table["mask_action"].to_pylist()
-    masks[1][1] = 1
-    table = table.set_column(table.schema.get_field_index("mask_action"), "mask_action", pa.array(masks))
+    # Anchor 0 uses observation rows [0, 32] and target rows [0, 31].
+    state = np.asarray(table["mask_state"].to_pylist())
+    state[:33, 1] = 1
+    state[:32, 2] = 1
+    action = np.asarray(table["mask_action"].to_pylist())
+    action[:32, [1, 28]] = 1
+    action[5, 1] = 0
+    for name, masks in (("mask_state", state), ("mask_action", action)):
+        table = table.set_column(table.schema.get_field_index(name), name, pa.array(masks.tolist()))
     pq.write_table(table, path)
-    with pytest.raises(ValueError, match="constant binary feature mask"):
-        dataset(root).make_sample(0)
+    ds = action_dataset(long_root, episodes=[7], candidates=FrameCandidateConfig(max_blocks=1))
+    ds.validate_candidate(0, ds.read_validation_episode(0))
+    sample = ds[0]
+    assert sample["window"].anchor == 0
+    assert sample["state_mask"].nonzero().flatten().tolist() == [0, 1]
+    assert sample["action_mask"].nonzero().flatten().tolist() == [0, 28]
 
 
 @pytest.mark.parametrize(
@@ -2291,8 +2301,8 @@ def test_validation_screening_matches_reads_without_sample_construction(long_roo
     "column,bad,match",
     [
         ("timestamp", 0.0, "Non-contiguous"),
-        ("mask_state", [2.0] + [0.0] * 54, "constant binary"),
-        ("mask_action", [0.0] * 55, "constant binary"),
+        ("mask_state", [2.0] + [0.0] * 54, "binary feature mask"),
+        ("mask_action", [-1.0] + [0.0] * 54, "binary feature mask"),
         ("subtask_index", 999, "Unknown subtask"),
         ("state_unified", None, "Null values"),
         ("action_unified", [1.0], "Ragged"),
