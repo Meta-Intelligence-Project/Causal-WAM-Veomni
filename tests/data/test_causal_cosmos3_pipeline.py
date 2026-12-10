@@ -3558,16 +3558,19 @@ def test_frame_trainer_uses_finite_epochs_after_episode_split(tmp_path, roots, m
 @pytest.mark.parametrize("stage", ["action", "video"])
 @pytest.mark.parametrize("roots", [(75, 41, 109)], indirect=True)
 @pytest.mark.parametrize("max_steps", [None, 8])
-def test_weighted_frame_trainer_uses_step_budget(tmp_path, roots, monkeypatch, stage, max_steps):
+@pytest.mark.parametrize("second_weight", [0, 1])
+def test_weighted_frame_trainer_uses_step_budget(tmp_path, roots, monkeypatch, stage, max_steps, second_weight):
+    from fractions import Fraction
     from itertools import islice
+    from math import ceil
 
     build_schedule = BaseTrainer._build_lr_scheduler
     args, cfg = action_args(tmp_path, roots, monkeypatch, "source_weighted")
     for root, count in zip(roots, (4, 3, 5), strict=True):
         add_split_episodes(root, count)
     cfg.update(stage=stage, samples_per_pack=3, candidates=dict(mode="frame_anchor", max_blocks=1, anchor_stride=32))
-    cfg["sources"][0]["weight"] = 1.0
-    cfg["sources"][1]["weight"] = 0
+    cfg["sources"][0].pop("weight")  # Defaults to one.
+    cfg["sources"][1]["weight"] = second_weight
     cfg["sources"][2]["weight"] = 0.2
     cfg["sample"] = dict(video=False, full_history=True)
     cfg["validation"] = dict(split_ratio=0.25, seed=73)
@@ -3595,11 +3598,14 @@ def test_weighted_frame_trainer_uses_step_budget(tmp_path, roots, monkeypatch, s
     dataset, loader = trainer.base.train_dataset, trainer.base.train_dataloader
     subsets = dataset_subsets(dataset)
     full_count = sum(len(s) for s in subsets if s.source == cfg["sources"][0]["name"])
-    fifth_count = sum(len(s) for s in subsets if s.source == cfg["sources"][2]["name"])
-    # Calculate in fifths: 12 samples per update correspond to 60 fifths.
-    candidate_fifths = 5 * full_count + fifth_count
-    assert 5 * dataset.weighted_candidate_count == candidate_fifths
-    inferred_steps = (candidate_fifths + 59) // 60
+    if second_weight == 1:
+        second_count = sum(len(s) for s in subsets if s.source == cfg["sources"][1]["name"])
+        assert full_count != second_count
+        expected_candidates = (full_count + second_count) * Fraction(11, 10)
+    else:
+        expected_candidates = full_count * Fraction(6, 5)
+    assert dataset.weighted_candidate_count == expected_candidates
+    inferred_steps = ceil(expected_candidates / 12)
     if max_steps is not None:
         assert max_steps > inferred_steps
     expected_steps = inferred_steps if max_steps is None else max_steps
@@ -3619,6 +3625,22 @@ def test_weighted_frame_trainer_uses_step_budget(tmp_path, roots, monkeypatch, s
     assert cfg == original
     saved = yaml.safe_load((Path(args.train.checkpoint.output_dir) / "dataset_config.yaml").read_text())
     assert saved == cfg
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("max_steps", [None, 3])
+def test_weighted_frame_trainer_without_unit_weight(tmp_path, roots, monkeypatch, max_steps):
+    args, cfg = action_args(tmp_path, roots, monkeypatch, "source_weighted")
+    cfg.update(samples_per_pack=3, candidates=dict(mode="frame_anchor"))
+    for source in cfg["sources"]:
+        source["weight"] = 0.5
+    args.train.max_steps = max_steps
+    if max_steps is None:
+        with pytest.raises(ValueError, match="weight=1 or explicit train.max_steps"):
+            CausalCosmos3Trainer(args, dataset_config=cfg, tokenize=tokenize)
+    else:
+        trainer = CausalCosmos3Trainer(args, dataset_config=cfg, tokenize=tokenize)
+        assert trainer.base.train_steps == max_steps
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))

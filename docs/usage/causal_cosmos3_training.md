@@ -482,12 +482,12 @@ LR scheduler receives the effective updates per epoch times the epoch count.
 Set `data.samples_per_pack` in the YAML. This option is extracted
 locally by the Cosmos3 entry point and saved in `dataset_config.yaml`.
 With fixed packs and `source_weighted`, `train.max_steps: null` gives
-`ceil(sum(N_i * weight_i) / (B * D * A))` updates per epoch. Each N_i counts
-that source's training candidates after the validation split. The formula uses
-the configured weights directly. For example, weights of 1.0 for RoboTwin and
-0.2 for Agibot give `ceil((N_robotwin + 0.2 * N_agibot) / 64)` at 64 samples
-per update. Scaling all weights also scales the sample budget while preserving
-the relative source probabilities. Sampling with replacement can repeat or skip
+`ceil(N / (B * D * A))` updates per epoch. Sum the post-split anchor counts of
+the sources with weight 1 (the default) to get S. If there are n such sources,
+the sample budget is `N = S * sum(weights) / n`. For example, weights of 1.0
+for RoboTwin and 0.2 for Agibot give `ceil(1.2 * N_robotwin / 64)` at 64 samples
+per update. With no weight-1 source, set a positive `train.max_steps`.
+Sampling with replacement can repeat or skip
 candidates during the epoch. An explicit positive
 `train.max_steps` sets the exact updates per epoch, even above the inferred count.
 Token-budget packing requires an explicit positive `train.max_steps`.

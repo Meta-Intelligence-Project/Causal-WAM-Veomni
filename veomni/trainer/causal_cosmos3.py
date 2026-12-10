@@ -218,6 +218,10 @@ class CausalCosmos3Trainer(DiTTrainer):
         if self.samples_per_pack is not None and (not weighted or args.train.max_steps is None):
             dataset = self.base.train_dataset
             candidates = dataset.weighted_candidate_count if weighted else len(dataset)
+            if candidates is None:
+                raise ValueError(
+                    "source_weighted epoch inference requires a source with weight=1 or explicit train.max_steps"
+                )
             samples_per_update = self.samples_per_pack * args.train.global_batch_size
             args._train_steps = math.ceil(candidates / samples_per_update)
         else:

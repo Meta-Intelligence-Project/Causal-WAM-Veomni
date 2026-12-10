@@ -166,8 +166,8 @@ opts all-frame_anchor mixtures into build_fixed_sample_dataloader:
 map-style sample_uniform uses FrameEpochSampler, padding to complete updates;
 weighted IterableDatasets have no index sampler. collate_frame_step splits B*A
 samples per rank into A packs. Fixed packs with max_steps=null use ceil(N/(B*D*A))
-updates after the validation split. For weighted sampling, N is the sum of each training
-source's candidate count times its configured weight. An explicit positive
+updates after the validation split. For weighted sampling, N is the mean anchor count
+among weight-1 training sources times the sum of all source weights. An explicit positive
 max_steps sets the exact per-epoch step budget.
 Token-budget packing requires explicit max_steps.
 Fixed and token-budget weighted paths both reuse WeightedMultiSourceDataset.

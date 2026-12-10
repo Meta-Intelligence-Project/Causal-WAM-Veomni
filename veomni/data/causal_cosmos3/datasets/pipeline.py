@@ -342,11 +342,12 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
             stopping_strategy="never_exhausted",
             sample_token_len_fn=token_length,
         )
-        # Preserve decimal weights so floating-point error cannot add an optimizer step at ceil().
-        dataset.weighted_candidate_count = sum(
-            len(group) * Fraction(str(weight) if isinstance(weight, float) else weight)
-            for group, weight in zip(groups, weights, strict=True)
-        )
+        reference_counts = [len(group) for group, weight in zip(groups, weights, strict=True) if weight == 1]
+        dataset.weighted_candidate_count = None
+        if reference_counts:
+            # Keep the epoch budget exact until the trainer rounds up to whole updates.
+            total_weight = sum(Fraction(str(w) if isinstance(w, float) else w) for w in weights)
+            dataset.weighted_candidate_count = sum(reference_counts) * total_weight / len(reference_counts)
     else:
         raise ValueError("sampling must be sample_uniform or source_weighted")
     return dataset

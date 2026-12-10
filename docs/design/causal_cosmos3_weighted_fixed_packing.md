@@ -20,12 +20,12 @@ Trainer 和独立辅助入口共用 [build_fixed_sample_dataloader](../../veomni
 | [build_dataset](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L211) | 构建来源，沿用现有来源权重与来源内均匀抽样。 |
 | sampler | 可索引 Dataset 的打乱与 DP 分片；加权 IterableDataset 自己取样。 |
 | collator | 每 B 个样本组成一个 pack。 |
-| [Trainer._build_dataloader](../../veomni/trainer/causal_cosmos3.py#L227) | 仍只区分固定组包和 token 组包，固定路径调用共用函数。 |
-| [build_action_dataloader](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L355) | 构建 Dataset 后调用同一组包入口。 |
+| [Trainer._build_dataloader](../../veomni/trainer/causal_cosmos3.py#L231) | 仍只区分固定组包和 token 组包，固定路径调用共用函数。 |
+| [build_action_dataloader](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L356) | 构建 Dataset 后调用同一组包入口。 |
 
 ## epoch 与组包分开判断
 
-固定组包设置 `train.max_steps: null` 时，每轮更新 `ceil(N / (D × B × A))` 次。D 为 DP rank 数。划分验证集后，`sample_uniform` 将各来源的训练候选数相加，`source_weighted` 则取 `N = sum(N_i * weight_i)`，其中 `weight_i` 为各来源配置的原始权重。加权流按原权重有放回地抽取相应数量的样本，同一候选可能重复出现或整轮未被抽到。
+固定组包设置 `train.max_steps: null` 时，每轮更新 `ceil(N / (D × B × A))` 次。D 为 DP rank 数。划分验证集后，`sample_uniform` 将各来源的训练候选数相加。`source_weighted` 取所有权重为 1 的来源（共 n 个），将它们的训练 anchor 数相加得到 S，再计算 `N = S × sum(weights) / n`。同一来源下的多个 root 合并计数，该来源在 n 中只计一次。省略 weight 时按 1 处理；没有权重为 1 的来源时需显式设置步数。加权流按原权重有放回地抽样，同一候选可能重复出现或整轮未被抽到。
 
 加权固定组包显式配置正整数 `train.max_steps` 时，每轮使用该值，允许超过推导值。token 组包始终需要显式步数。Trainer 在训练集建好后确定步数，训练循环按此步数读取加权流。[训练集构建](../../veomni/trainer/causal_cosmos3.py#L179) · [训练循环](../../veomni/trainer/dit_trainer.py#L688)
 

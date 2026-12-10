@@ -277,8 +277,8 @@ Core files:
   count packs. Only sample_uniform uses finite epochs: pad sampler indices to
   B*D*A samples per update by repeating the shuffle prefix with ordinary loss,
   computing steps after validation splits. For source_weighted fixed packs,
-  max_steps=null gives ceil(sum(N_i*weight_i)/(B*D*A)) updates using post-split
-  candidate counts and the configured, unnormalized weights. An explicit positive
+  max_steps=null requires at least one weight-1 source. Use the mean post-split
+  anchor count of those sources times the sum of all weights as N. An explicit positive
   max_steps sets the exact updates per epoch. The trainer bounds consumption of
   the infinite stream. Reuse WeightedMultiSourceDataset with its existing
   random-state behavior and preserve the restart-data checkpoint policy.
