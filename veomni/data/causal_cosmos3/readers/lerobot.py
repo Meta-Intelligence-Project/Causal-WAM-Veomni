@@ -469,11 +469,22 @@ def _validate_timestamps(values, fps, tolerance_s):
     return times
 
 
+class InvalidFeatureMaskError(ValueError):
+    """A feature mask has non-binary values or changes within a window."""
+
+    def __init__(self, column):
+        super().__init__(column)
+        self.column = column
+
+    def __str__(self):
+        return f"{self.column}: expected a constant binary feature mask within the window"
+
+
 def _validate_feature_mask(selected, column):
     if selected.ndim != 2:
         raise ValueError(f"{column}: expected a [frames, features] mask")
     if not np.isin(selected, (0, 1)).all() or not (selected == selected[0]).all():
-        raise ValueError(f"{column}: expected a constant binary feature mask within the window")
+        raise InvalidFeatureMaskError(column)
 
 
 def validate_frame_window(window, episode_data, *, label_columns, subtask_column=None, tolerance_s=None):

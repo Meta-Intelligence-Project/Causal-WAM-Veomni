@@ -17,6 +17,7 @@ from torch.utils.data import Dataset, get_worker_info
 from ..readers.lerobot import (
     ActionColumns,
     EmptyTemporalSampleError,
+    InvalidFeatureMaskError,
     decode_window_video,
     plan_frame_window,
     read_frame_window,
@@ -406,8 +407,10 @@ class LeRobotFrameDataset(Dataset, ABC):
 
     def __getitem__(self, index):
         length = len(self)
-        for _ in range(length):
-            index %= length
+        start = index % length
+        index = start
+        remaining = length
+        while remaining > 0:
             row, anchor = self.locate(index)
             episode = int(self.episodes["episode_index"][row])
             try:
@@ -420,9 +423,20 @@ class LeRobotFrameDataset(Dataset, ABC):
                 pass
             except Exception as error:
                 error.add_note(f"source={self.source} root={self.root} episode={episode} t={anchor} index={index}")
+                if isinstance(error, InvalidFeatureMaskError):
+                    logger.warning("%s 校验失败，本次读取跳过该 episode", error.column, exc_info=True)
+                    slot = self.cumulative.searchsorted(index, side="right") - 1
+                    begin, end = map(int, self.cumulative[slot : slot + 2])
+                    remaining -= end - index
+                    if begin <= start < end:
+                        # 起点可能在 episode 中间，回绕后也应跳过它前面的 anchor。
+                        remaining -= start - begin
+                    index = end % length
+                    continue
                 logger.warning("读取样本失败，尝试下一条", exc_info=True)
-            index += 1
-        raise RuntimeError(f"No valid sample after trying {length} candidates: source={self.source} root={self.root}")
+            remaining -= 1
+            index = (index + 1) % length
+        raise RuntimeError(f"No valid sample among {length} candidates: source={self.source} root={self.root}")
 
     def _get_rng(self):
         if self.rng is None:
