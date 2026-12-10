@@ -481,11 +481,16 @@ an explicit `max_steps` caps updates **per epoch** for debugging. The existing
 LR scheduler receives the effective updates per epoch times the epoch count.
 Set `data.samples_per_pack` in the YAML. This option is extracted
 locally by the Cosmos3 entry point and saved in `dataset_config.yaml`.
-Without it, existing `source_weighted` sampling and token-budget packing retain
-their behavior. Fixed packs also support `source_weighted`:
-set a positive `train.max_steps` for optimizer updates per epoch. These weighted
-loaders remain infinite; the trainer bounds consumption, without an index sampler
-or a `len(dataset)` calculation. Every source must still use `frame_anchor`.
+With fixed packs and `source_weighted`, `train.max_steps: null` gives
+`ceil(sum(N_i * weight_i) / (B * D * A))` updates per epoch. Each N_i counts
+that source's training candidates after the validation split. The formula uses
+the configured weights directly. For example, weights of 1.0 for RoboTwin and
+0.2 for Agibot give `ceil((N_robotwin + 0.2 * N_agibot) / 64)` at 64 samples
+per update. Scaling all weights also scales the sample budget while preserving
+the relative source probabilities. Sampling with replacement can repeat or skip
+candidates during the epoch. An explicit positive
+`train.max_steps` sets the exact updates per epoch, even above the inferred count.
+Token-budget packing requires an explicit positive `train.max_steps`.
 
 Cosmos3 source YAML has its own schema; the causal trainer disables the
 generic text multisource tracker that expects a `names` field.
@@ -627,7 +632,7 @@ duplicates across manifests or between a manifest and a directory entry.
 A source containing JSON manifests must omit both `episodes` and `read.episodes`
 to avoid competing selections. Directory-only sources retain both existing
 episode-selection forms. When automatic validation is enabled, the shared
-[`resolve_source_roots`](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L134)
+[`resolve_source_roots`](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L135)
 expands the manifests before splitting. Train and validation configurations
 then contain concrete directories and their respective episode lists, so dataset
 construction does not reread the original manifest. Across training restarts,

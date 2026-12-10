@@ -4,36 +4,36 @@
 
 ## 一个共用固定组包入口
 
-Trainer 和独立辅助入口共用 [build_fixed_sample_dataloader](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L75)，由原来的 build_frame_epoch_dataloader 重命名而来。它接收已经构建好的 Dataset，每个 rank 一次读取 B × A 个样本，其中 B 为 samples_per_pack，A 为梯度累积次数。
+Trainer 和独立辅助入口共用 [build_fixed_sample_dataloader](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L76)，由原来的 build_frame_epoch_dataloader 重命名而来。它接收已经构建好的 Dataset，每个 rank 一次读取 B × A 个样本，其中 B 为 samples_per_pack，A 为梯度累积次数。
 
 唯一的 sampler 分支是：
 
-- 可索引 Dataset：使用 [FrameEpochSampler](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L57)，保留打乱、DP 分片和尾部补齐。
+- 可索引 Dataset：使用 [FrameEpochSampler](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L58)，保留打乱、DP 分片和尾部补齐。
 - IterableDataset：不传索引 sampler，由已有加权数据流决定来源与样本。
 
-两条路径共用 DistributedDataloader 和 [collate_frame_step](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L68)，将 B × A 个样本切成 A 个 pack，再逐 pack 调用原有 collator。仅有限 Dataset 打印候选总数、尾部重复数等日志。
+两条路径共用 DistributedDataloader 和 [collate_frame_step](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L69)，将 B × A 个样本切成 A 个 pack，再逐 pack 调用原有 collator。仅有限 Dataset 打印候选总数、尾部重复数等日志。
 
 职责分工：
 
 | 层 | 职责 |
 | --- | --- |
-| [build_dataset](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L210) | 构建来源，沿用现有来源权重与来源内均匀抽样。 |
+| [build_dataset](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L211) | 构建来源，沿用现有来源权重与来源内均匀抽样。 |
 | sampler | 可索引 Dataset 的打乱与 DP 分片；加权 IterableDataset 自己取样。 |
 | collator | 每 B 个样本组成一个 pack。 |
-| [Trainer._build_dataloader](../../veomni/trainer/causal_cosmos3.py#L232) | 仍只区分固定组包和 token 组包，固定路径调用共用函数。 |
-| [build_action_dataloader](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L349) | 构建 Dataset 后调用同一组包入口。 |
+| [Trainer._build_dataloader](../../veomni/trainer/causal_cosmos3.py#L227) | 仍只区分固定组包和 token 组包，固定路径调用共用函数。 |
+| [build_action_dataloader](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L355) | 构建 Dataset 后调用同一组包入口。 |
 
 ## epoch 与组包分开判断
 
-只有 `sample_uniform + samples_per_pack` 使用有限 epoch，训练/验证划分后按 `ceil(N / (D × B × A))` 计算步数；D 为 DP rank 数，N 为训练候选数。
+固定组包设置 `train.max_steps: null` 时，每轮更新 `ceil(N / (D × B × A))` 次。D 为 DP rank 数。划分验证集后，`sample_uniform` 将各来源的训练候选数相加，`source_weighted` 则取 `N = sum(N_i * weight_i)`，其中 `weight_i` 为各来源配置的原始权重。加权流按原权重有放回地抽取相应数量的样本，同一候选可能重复出现或整轮未被抽到。
 
-其他现有组合，包括加权固定组包，都使用显式正整数 `train.max_steps` 作为每轮更新次数。[Trainer._build_dataset](../../veomni/trainer/causal_cosmos3.py#L183) 不对加权流调用 len(dataset)。[训练循环](../../veomni/trainer/dit_trainer.py#L688) 已按步数消费，无须将 DataLoader 包装成有限迭代器。
+加权固定组包显式配置正整数 `train.max_steps` 时，每轮使用该值，允许超过推导值。token 组包始终需要显式步数。Trainer 在训练集建好后确定步数，训练循环按此步数读取加权流。[训练集构建](../../veomni/trainer/causal_cosmos3.py#L179) · [训练循环](../../veomni/trainer/dit_trainer.py#L688)
 
 独立辅助入口返回的加权固定组包流同样无限。调用方必须限制消费步数，不能直接 list(loader) 或依赖 len(loader)。
 
 逻辑 global batch size 按样本计数为 `D × B × A`。例如 8 ranks × 8 samples/pack × 2 accumulate = 128 samples/update。配置中的 train.global_batch_size 仍按 pack 计数，为 D × A。加权采样控制概率，每步不强制来源配额。
 
-[get_samples_per_pack](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L42) 允许现有两种采样模式；固定组包仍要求所有来源使用 frame_anchor，且 samples_per_pack 为正整数。
+[get_samples_per_pack](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L43) 允许现有两种采样模式；固定组包仍要求所有来源使用 frame_anchor，且 samples_per_pack 为正整数。
 
 ## 加权预训练的使用方式
 

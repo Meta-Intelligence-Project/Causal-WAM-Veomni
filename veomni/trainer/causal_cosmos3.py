@@ -125,10 +125,6 @@ class CausalCosmos3Trainer(DiTTrainer):
         """在模型构建前确定阶段，校验 packing 配置并复用父类初始化。"""
         args = self.base.args
         self.samples_per_pack = get_samples_per_pack(self.dataset_config)
-        self.infer_train_steps_from_epoch = (
-            self.samples_per_pack is not None
-            and self.dataset_config.get("sampling", "sample_uniform") == "sample_uniform"
-        )
         # Cosmos3 sources use their own YAML schema and sampling metadata. The
         # generic text multisource tracker expects a different `names` schema.
         args.data.enable_multisource = False
@@ -138,7 +134,7 @@ class CausalCosmos3Trainer(DiTTrainer):
             raise ValueError("The Cosmos3 pipeline currently requires online_training")
         if args.train.micro_batch_size != 1:
             raise ValueError("Cosmos3 packing requires micro_batch_size=1: one microbatch is one pack")
-        if (not self.infer_train_steps_from_epoch and args.train.max_steps is None) or (
+        if (self.samples_per_pack is None and args.train.max_steps is None) or (
             args.train.max_steps is not None and (type(args.train.max_steps) is not int or args.train.max_steps < 1)
         ):
             raise ValueError("Cosmos3 packing requires positive train.max_steps (optimizer steps per epoch)")
@@ -218,14 +214,13 @@ class CausalCosmos3Trainer(DiTTrainer):
         )
         if split_manifest is not None:
             self.base.episode_split_manifest = split_manifest
-        if self.infer_train_steps_from_epoch:
-            # 计算一个epoch对应的iter数量
-            # sampler 重复当前 epoch 的候选前缀，补齐最后一次完整更新。
-            args._train_steps = math.ceil(
-                len(self.base.train_dataset) / (self.samples_per_pack * args.train.global_batch_size)
-            )
+        weighted = self.dataset_config.get("sampling") == "source_weighted"
+        if self.samples_per_pack is not None and (not weighted or args.train.max_steps is None):
+            dataset = self.base.train_dataset
+            candidates = dataset.weighted_candidate_count if weighted else len(dataset)
+            samples_per_update = self.samples_per_pack * args.train.global_batch_size
+            args._train_steps = math.ceil(candidates / samples_per_update)
         else:
-            # 如果不按epoch，则直接读取max_steps; token packing 或加权固定组包的步数由显式预算决定。
             args._train_steps = args.train.max_steps
         self.base.train_steps = args.train_steps
 

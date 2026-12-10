@@ -165,8 +165,11 @@ use token-budget greedy batching by default. Recipe-owned data.samples_per_pack
 opts all-frame_anchor mixtures into build_fixed_sample_dataloader:
 map-style sample_uniform uses FrameEpochSampler, padding to complete updates;
 weighted IterableDatasets have no index sampler. collate_frame_step splits B*A
-samples per rank into A packs. Only sample_uniform computes ceil(N/(B*D*A))
-after the validation split; weighted modes require max_steps and remain infinite.
+samples per rank into A packs. Fixed packs with max_steps=null use ceil(N/(B*D*A))
+updates after the validation split. For weighted sampling, N is the sum of each training
+source's candidate count times its configured weight. An explicit positive
+max_steps sets the exact per-epoch step budget.
+Token-budget packing requires explicit max_steps.
 Fixed and token-budget weighted paths both reuse WeightedMultiSourceDataset.
 For continuous weighted pretraining, use num_train_epochs=1 and explicit max_steps.
 Tail repeats train normally; global_batch_size still counts packs and

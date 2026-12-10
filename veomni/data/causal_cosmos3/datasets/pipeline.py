@@ -3,6 +3,7 @@
 import glob
 import json
 import math
+from fractions import Fraction
 from functools import partial
 from multiprocessing import get_context
 from pathlib import Path
@@ -340,6 +341,11 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
             upstream_sharded=True,
             stopping_strategy="never_exhausted",
             sample_token_len_fn=token_length,
+        )
+        # Preserve decimal weights so floating-point error cannot add an optimizer step at ceil().
+        dataset.weighted_candidate_count = sum(
+            len(group) * Fraction(str(weight) if isinstance(weight, float) else weight)
+            for group, weight in zip(groups, weights, strict=True)
         )
     else:
         raise ValueError("sampling must be sample_uniform or source_weighted")

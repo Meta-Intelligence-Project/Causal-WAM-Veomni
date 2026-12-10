@@ -276,10 +276,12 @@ Core files:
   overriding max_seq_len/buffer. micro_batch_size=1 and global_batch_size still
   count packs. Only sample_uniform uses finite epochs: pad sampler indices to
   B*D*A samples per update by repeating the shuffle prefix with ordinary loss,
-  computing steps after validation splits. source_weighted uses
-  infinite IterableDatasets, no index sampler and a positive max_steps per epoch;
-  the trainer bounds consumption. Reuse WeightedMultiSourceDataset with its existing
-  random-state behavior; preserve the restart-data checkpoint policy.
+  computing steps after validation splits. For source_weighted fixed packs,
+  max_steps=null gives ceil(sum(N_i*weight_i)/(B*D*A)) updates using post-split
+  candidate counts and the configured, unnormalized weights. An explicit positive
+  max_steps sets the exact updates per epoch. The trainer bounds consumption of
+  the infinite stream. Reuse WeightedMultiSourceDataset with its existing
+  random-state behavior and preserve the restart-data checkpoint policy.
   Keep unconfigured token-budget/source_weighted behavior and shared loaders unchanged.
 - `frame_anchor` candidates configure mode/anchor_stride/max_blocks with shared
   defaults and validation. Action/Video training uses positive integer

@@ -52,4 +52,4 @@ read_sample 检查原始 payload，make_sample 继续预处理；两者使用同
 
 `samples_per_pack` 配合 sample_uniform 启用有限候选 epoch：每 pack 固定 B 条样本，max_seq_len 失效，micro_batch_size 仍为一个 pack。每轮步数为验证划分后 `ceil(N/(B*D*A))`，尾部重复当前 shuffle 前缀补到完整更新，样本正常参与 loss；Dataset 跳过无效起点后返回实际样本，保持请求槽位数，不保证实际窗口唯一。复用原生 DistributedDataloader 和父 sampler 的 shuffle/set_epoch/分片，只扩展 sampler 的补齐长度；未配置时 source_weighted 与 token 预算路径保持原行为。详见[固定样本组包](../data/causal_cosmos3/frame_dataset.md#固定样本数与有限-epoch)。
 
-固定组包也支持 `source_weighted`：共用 `build_fixed_sample_dataloader`，加权 IterableDataset 不传索引 sampler，由正数 `max_steps` 限制每轮更新。详见[加权采样与固定组包](causal_cosmos3_weighted_fixed_packing.md)。
+固定组包也支持 `source_weighted`。加权流有放回抽样，`max_steps: null` 按各来源训练候选数与原始权重的乘积之和推导每轮步数，显式正整数指定每轮更新次数。详见[加权采样与固定组包](causal_cosmos3_weighted_fixed_packing.md)。

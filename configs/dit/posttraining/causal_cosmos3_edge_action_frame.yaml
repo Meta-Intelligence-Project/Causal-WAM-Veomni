@@ -80,7 +80,7 @@ train:
   training_task: online_training
   micro_batch_size: 1  # 固定为 1 个 pack；每个 pack 的样本数通过 data.samples_per_pack 调整。
   grad_accum_iter: 1  # 每张卡每次更新累积的 pack 数；global bath size = N nodes * samples_per_pack * grad_accum
-  max_steps: null
+  max_steps: null  # 固定组包自动推导每轮步数，source_weighted 按各来源的训练候选数 × 配置权重求和。
   num_train_epochs: 5
   dyn_bsz_runtime: main
   bsz_warmup_ratio: 0
