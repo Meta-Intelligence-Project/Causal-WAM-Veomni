@@ -5,6 +5,7 @@ from dataclasses import asdict, replace
 import pytest
 import torch
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import eager_ops_config, ops_config_scope
 from tests.models.diffusers.test_causal_cosmos3 import tiny_config
 from veomni.data.causal_cosmos3.transforms.processing import Geometry
@@ -858,6 +859,55 @@ def test_mixed_pack_matches_independent_sample_outputs_and_parameter_gradients()
     torch.testing.assert_close(packed.video, torch.cat([out.video for out, _ in separate]), atol=1e-6, rtol=1e-5)
     torch.testing.assert_close(packed.action, torch.cat([out.action for out, _ in separate]), atol=1e-6, rtol=1e-5)
     sum(supervised_probe(out, masks) for out, masks in separate).backward()
+    for name, p in model.named_parameters():
+        if name in expected_gradients:
+            torch.testing.assert_close(p.grad, expected_gradients[name], atol=2e-5, rtol=1e-4, msg=name)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_mixed_action_and_video_only_pack_matches_independent_outputs_and_gradients():
+    samples = [
+        payload_sample("policy"),
+        video_payload_sample(frames=5, text=4, height=3, width=5, history=2),
+        payload_sample("id", actions=64, text=3),
+    ]
+    videos = [sample["video_latents"] + 0.25 for sample in samples]
+    actions = [sample["action"] + 0.5 if "action" in sample else None for sample in samples]
+    inputs, spans, masks = pack_model_inputs(
+        samples, videos, actions, timesteps=[latent_timesteps(sample) for sample in samples], has_action=True
+    )
+    assert spans[0].action_rows == slice(0, 32)
+    assert spans[1].action_rows is None
+    assert spans[1].action.start == spans[1].action.stop
+    assert spans[1].state.start == spans[1].state.stop
+    assert spans[2].action_rows == slice(32, 96)
+    with ops_config_scope(eager_ops_config()):
+        model = Cosmos3Model(tiny_config())
+    packed = model(**inputs, attention_backend="grouped")
+    probe = (packed.video.square() * masks["video_loss_mask"][:, None]).sum() + (
+        packed.action.square() * masks["action_loss_mask"]
+    ).sum()
+    probe.backward()
+    expected_gradients = {name: p.grad.clone() for name, p in model.named_parameters() if p.grad is not None}
+    model.zero_grad(set_to_none=True)
+
+    separate_videos, separate_actions, separate_losses = [], [], []
+    for sample, video, action in zip(samples, videos, actions, strict=True):
+        single_inputs, _, single_masks = pack_model_inputs(
+            [sample], [video], [action], timesteps=[latent_timesteps(sample)], has_action=True
+        )
+        out = model(**single_inputs, attention_backend="grouped")
+        separate_videos.append(out.video)
+        loss_term = (out.video.square() * single_masks["video_loss_mask"][:, None]).sum()
+        if action is not None:
+            separate_actions.append(out.action)
+            loss_term = loss_term + (out.action.square() * single_masks["action_loss_mask"]).sum()
+        else:
+            assert out.action is None and "action_loss_mask" not in single_masks
+        separate_losses.append(loss_term)
+    torch.testing.assert_close(packed.video, torch.cat(separate_videos), atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(packed.action, torch.cat(separate_actions), atol=1e-6, rtol=1e-5)
+    sum(separate_losses).backward()
     for name, p in model.named_parameters():
         if name in expected_gradients:
             torch.testing.assert_close(p.grad, expected_gradients[name], atol=2e-5, rtol=1e-4, msg=name)

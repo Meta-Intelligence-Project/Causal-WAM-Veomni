@@ -96,7 +96,7 @@ Action/Video frame 数据类都支持 `color_jitter`，训练配置放在 `data.
 
 ## 模型验证
 
-[`iter_validation_batches()`](../../../veomni/data/causal_cosmos3/datasets/validation.py#L159) 接受 ActionFrameDataset 和 VideoFrameDataset，要求 sample.full_history=True。自动划分仍以 episode 为单位，验证先筛选 held-out episode 的有效候选，再进行 DP 分片，不受训练 source 权重影响。
+[`iter_validation_batches()`](../../../veomni/data/causal_cosmos3/datasets/validation.py#L163) 接受 ActionFrameDataset 和 VideoFrameDataset，要求 sample.full_history=True。自动划分仍以 episode 为单位，验证先筛选 held-out episode 的有效候选，再进行 DP 分片，不受训练 source 权重影响。
 
 验证器初始化时各 rank 调用 build_validation_indices，按相同顺序扫描 frame 候选，以 episode 为任务分配给最多 8 个 CPU worker。worker 调用独立的 validate_candidate，复用训练的读取范围、task 边界、末端回退、target_offset、时间戳、mask 和标签 ID 检查；不调用 read_sample，不构造 state/action 张量、caption 或样本字典，也不解码视频、不消费 Dataset RNG。无法成块的 anchor 直接排除；其他候选校验错误打印 source、root、Parquet 路径、episode、candidate、anchor、异常类型和原因后跳过。episode 整段读取失败或全部候选被过滤时，沿用现有跨 rank 同步报错。旧窗口数据集不进行这次读取筛选。
 
@@ -110,7 +110,7 @@ CausalCosmos3Validator 缓存这份列表，以有效数量计算 window_count �
 2. 复用 Dataset 的读取、窗口 caption、block 编码和完整 history。正式准备阶段只读取已分配的有效候选，保留其原始 index，不随机重采样，不初始化或推进训练 Dataset RNG。
 3. 从返回样本生成 record：identity 包含 source/root、episode、candidate_index、caption、anchor、实际 past/future、max_blocks、video_stride 和实际长度。window 保存 Reader 返回的 FrameWindow；history_blocks 直接来自样本。固定完整 history 不生成 history_seed。
 4. 按 identity 和 mode 派生独立的 time/video/action seeds，返回现有 batch/record/weight 协议。每个 pack 包含一个样本；各 DP rank 轮数相同，末轮重复样本的 weight=0。
-5. 交给现有 [CausalCosmos3Validator.evaluate()](../../../veomni/trainer/causal_cosmos3.py#L418) 完成 VAE 编码、固定噪声准备、causal forward 和 loss 汇总。筛选后的 frame 读取或处理异常仍交由现有跨 rank 错误同步，不转换成空样本。预先过滤的 anchor 不进入 loss/count；原有 skipped_count 继续表示运行时整轮跳过的真实候选。
+5. 交给现有 [CausalCosmos3Validator.evaluate()](../../../veomni/trainer/causal_cosmos3.py#L467) 完成 VAE 编码、固定噪声准备、causal forward 和 loss 汇总。筛选后的 frame 读取或处理异常仍交由现有跨 rank 错误同步，不转换成空样本。预先过滤的 anchor 不进入 loss/count；原有 skipped_count 继续表示运行时整轮跳过的真实候选。
 
 例如完整 128 步动作窗口按默认 geometry 产生 33 帧视频、9 个 latent，验证 history_blocks=9。较短窗口的 history 取实际完整块对应的 latent 数。模型输入与训练使用同一 make_sample 路径，旧 Dataset 的验证 identity、history_seed 和噪声 seeds 保持原有规则。
 
@@ -259,10 +259,10 @@ train:
 
 | 接口 | 调用方与作用 |
 | --- | --- |
-| [`get_samples_per_pack(config)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L41) | Trainer 的 [`_setup`](../../../veomni/trainer/causal_cosmos3.py#L124) 和 [`build_action_dataloader`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L334) 调用，校验正整数及有效采样模式；未配置返回 None。 |
+| [`get_samples_per_pack(config)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L41) | Trainer 的 [`_setup`](../../../veomni/trainer/causal_cosmos3.py#L126) 和 [`build_action_dataloader`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L401) 调用，校验正整数及有效采样模式；未配置返回 None。 |
 | [`FrameEpochSampler`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L56) | `build_frame_epoch_dataloader` 构造，只调整父 sampler 的 num_samples/total_size，使每 rank 样本数整除 B*A；shuffle、分片、set_epoch 和状态接口继承 StatefulDistributedSampler。 |
 | [`collate_frame_step(samples, ...)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L67) | 原生 loader 调用，将一次更新的 B*A 条样本切成 A 个 pack，再逐 pack 调用传入的 collator。默认返回 list[packs]；训练返回 list[dict(samples=...)]。 |
-| [`build_frame_epoch_dataloader(...)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L74) | Trainer 的 [`_build_dataloader`](../../../veomni/trainer/causal_cosmos3.py#L227) 和 `build_action_dataloader` 共用，返回有限的 DistributedDataloader；每次迭代返回一次更新所需的全部 pack。 |
+| [`build_frame_epoch_dataloader(...)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L74) | Trainer 的 [`_build_dataloader`](../../../veomni/trainer/causal_cosmos3.py#L235) 和 `build_action_dataloader` 共用，返回有限的 DistributedDataloader；每次迭代返回一次更新所需的全部 pack。 |
 
 一次更新沿用 `Dataset → collate_frame_step → collate_action_pack → Condition / geometry packing → causal forward / loss → gradient accumulation → optimizer`。`set_epoch` 由现有 DiT 训练循环调用；checkpoint 沿用 Cosmos3 的恢复进度与 RNG、重新开始数据流策略。CPU 测试覆盖多 rank 全候选遍历、短数据集补齐、epoch shuffle、action/video、多 worker、配置覆盖及真实 Trainer 的验证划分和步数。
 

@@ -10,7 +10,7 @@ import numpy as np
 
 from ..readers.lerobot import ActionColumns, episode_frame_bounds, read_metadata, read_source_fps
 from ..transforms.processing import Geometry
-from .pipeline import resolve_source_roots, source_read_options
+from .pipeline import resolve_source_roots, resolve_source_stages, source_read_options
 
 
 SPLIT_VERSION = "causal-cosmos3-episode-split-v3"
@@ -47,8 +47,7 @@ def split_dataset_config(config):
     Action applies target offsets; video uses the full episode frame range.
     """
     stage = config.get("stage", "action")
-    if stage not in ("action", "video"):
-        raise ValueError("stage must be action or video")
+    source_stages = resolve_source_stages(config)
     options = config.get("validation", {})
     ratio, seed = options.get("split_ratio"), options.get("seed", 42)
     if type(ratio) not in (int, float) or not 0 < ratio < 1 or not math.isfinite(ratio):
@@ -58,37 +57,53 @@ def split_dataset_config(config):
     max_episodes = options.get("max_episodes_per_source")
     if max_episodes is not None and (type(max_episodes) is not int or max_episodes < 1):
         raise ValueError("validation.max_episodes_per_source must be a positive integer or null")
-    names = [source["name"] for source in config["sources"]]
-    if len(set(names)) != len(names):
-        raise ValueError("Automatic episode split requires unique source names")
     training, evaluation = copy.deepcopy(config), copy.deepcopy(config)
     evaluation["color_jitter"] = {**(evaluation.get("color_jitter") or {}), "enabled": False}
     training["sources"], evaluation["sources"] = [], []
     evaluation["validation"].pop("split_ratio")
     evaluation["validation"].pop("max_episodes_per_source", None)
+    action_geometry = Geometry(**config.get("geometry", {})) if stage == "action" else None
     records, source_records, seen = [], [], set()
     for source in config["sources"]:
+        if "validation" in source and not isinstance(source["validation"], bool):
+            raise ValueError(f"Source {source['name']} validation flag must be a boolean")
+        include_validation = source.get("validation", True)
+        source_stage = source_stages[source["name"]]
         source = resolve_source_roots(source)
         roots = source["roots"]
         partitions = {"train": {}, "validation": {}}
         root_records = []
-        columns = ActionColumns(**source.get("columns", {})) if stage == "action" else None
+        columns = ActionColumns(**source.get("columns", {})) if source_stage == "action" else None
         frame_anchor = (config.get("candidates", {}) | source.get("candidates", {})).get("mode") == "frame_anchor"
         for root in roots:
             if root in seen:
                 raise ValueError(f"Automatic episode split requires unique roots across sources: {root}")
             seen.add(root)
-            selection = source_read_options(source, root).get("episodes")
+            read_options = source_read_options(source, root)
+            selection = read_options.get("episodes")
             info, metadata = read_metadata(root)
             spans = np.ones(len(metadata["episode_index"]), dtype=np.int64)
             if frame_anchor:
                 geometry = config.get("geometry", {})
-                if stage == "action":
-                    spans[:] = Geometry(**geometry).actions_per_block
+                if source_stage == "action":
+                    spans[:] = action_geometry.actions_per_block
                 else:
-                    stride = source_read_options(source, root).get("video_stride", geometry.get("video_stride"))
+                    default_stride = (
+                        action_geometry.video_stride if stage == "action" else geometry.get("video_stride")
+                    )
+                    stride = read_options["video_stride"] if "video_stride" in read_options else default_stride
                     strides = np.where(read_source_fps(root, info, metadata) > 16, 2, 1) if stride is None else stride
-                    spans = strides * geometry.get("temporal_compression", 4) * geometry.get("latent_block_size", 2)
+                    temporal_compression = (
+                        action_geometry.temporal_compression
+                        if stage == "action"
+                        else geometry.get("temporal_compression", 4)
+                    )
+                    latent_block_size = (
+                        action_geometry.actions_per_block // action_geometry.actions_per_latent
+                        if stage == "action"
+                        else geometry.get("latent_block_size", 2)
+                    )
+                    spans = strides * temporal_compression * latent_block_size
                     spans = np.broadcast_to(spans, len(metadata["episode_index"]))
             known = set(map(int, metadata["episode_index"]))
             if selection is not None and (unknown := set(selection) - known):
@@ -118,7 +133,7 @@ def split_dataset_config(config):
                 )
             )
         identities = [(record["root"], ep) for record in root_records for ep in record["eligible_episodes"]]
-        selected = _select_validation(identities, ratio, seed, max_episodes)
+        selected = _select_validation(identities, ratio, seed, max_episodes) if include_validation else set()
         for record in root_records:
             root = record["root"]
             record["validation_episodes"] = [ep for ep in record["eligible_episodes"] if (root, ep) in selected]
@@ -144,6 +159,10 @@ def split_dataset_config(config):
                 if "read" in child:
                     child["read"].pop("episodes", None)
                 destination["sources"].append(child)
+    for destination in (training, evaluation):
+        if "video_only_sources" in destination:
+            present = {source["name"] for source in destination["sources"]}
+            destination["video_only_sources"] = [name for name in destination["video_only_sources"] if name in present]
     if not evaluation["sources"]:
         raise ValueError("Automatic validation requires at least one source with two eligible episodes")
     manifest = dict(

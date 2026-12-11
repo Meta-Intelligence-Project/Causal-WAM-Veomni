@@ -3006,12 +3006,17 @@ def test_video_validation_covers_windows_and_preserves_rng(video_root, roots, mo
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_validation_rejects_mixed_stages(roots):
+def test_validation_supports_mixed_action_and_video_subsets(roots):
     from veomni.data.causal_cosmos3.datasets.dataset import StatefulConcatDataset
 
-    mixed = StatefulConcatDataset([dataset(roots[0]), video_dataset(roots[1])])
-    with pytest.raises(ValueError, match="single dataset stage"):
-        next(iter_validation_batches(mixed))
+    mixed = StatefulConcatDataset([dataset(roots[0], mode="policy"), video_dataset(roots[1], video=False)])
+    items = list(iter_validation_batches(mixed))
+    action_items = [item for item in items if item["record"]["mode"] == "policy"]
+    video_items = [item for item in items if item["record"]["mode"] == "video"]
+    assert len(action_items) > 0 and len(video_items) > 0
+    assert len(items) == len(action_items) + len(video_items)
+    assert set(action_items[0]["record"]["seeds"]) == {"time", "video", "action"}
+    assert set(video_items[0]["record"]["seeds"]) == {"time", "video"}
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -3552,3 +3557,196 @@ def test_frame_trainer_uses_finite_epochs_after_episode_split(tmp_path, roots, m
     if rank == 0:
         saved = yaml.safe_load((Path(args.train.checkpoint.output_dir) / "dataset_config.yaml").read_text())
         assert saved == cfg
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_action_stage_video_only_sources_routing_stride_split_and_validation(tmp_path, roots, monkeypatch):
+    from tasks.train_causal_cosmos3 import parse_causal_cosmos3_args
+    from veomni.data.causal_cosmos3.datasets.pipeline import resolve_source_stages
+    from veomni.trainer.causal_cosmos3 import CausalCosmos3Validator
+
+    monkeypatch.setenv("WORLD_SIZE", "2")
+    patch_rank(monkeypatch, 0)
+    add_split_episodes(roots[0], 3)
+    add_split_episodes(roots[1], 3)
+
+    # Strip action/state columns from roots[1] so loading it as Action would fail immediately.
+    info_path = roots[1] / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    info["features"] = {"cam": info["features"]["cam"]}
+    info_path.write_text(json.dumps(info))
+    data_path = roots[1] / "data/chunk-000/file-000.parquet"
+    pq.write_table(pq.read_table(data_path, columns=["timestamp", "task_index"]), data_path, row_group_size=11)
+
+    source_yaml = tmp_path / "mixed_sources.yaml"
+    source_yaml.write_text(
+        yaml.safe_dump(
+            dict(
+                sampling="sample_uniform",
+                validation=dict(split_ratio=0.34, seed=73),
+                sources=[
+                    dict(
+                        name="agibot",
+                        roots=[str(roots[0])],
+                        statistics=statistics(),
+                        cameras={"head": "cam"},
+                        viewpoint="ego_view",
+                        read=dict(video=False),
+                    ),
+                    dict(
+                        name="human_video",
+                        roots=[str(roots[1])],
+                        cameras={"head": "cam"},
+                        viewpoint="ego_view",
+                        read=dict(video=False),
+                    ),
+                ],
+            )
+        )
+    )
+    recipe_yaml = tmp_path / "recipe.yaml"
+    base_recipe = yaml.safe_load(Path("configs/dit/pretraining/causal_cosmos3_edge_action_frame.yaml").read_text())
+    base_recipe["data"].update(
+        train_path=str(source_yaml),
+        video_only_sources=["human_video"],
+        samples_per_pack=4,
+    )
+    base_recipe["data"]["candidates"].update(max_blocks=1, anchor_stride=8)
+    base_recipe["model"]["accelerator"]["dp_shard_size"] = 2
+    base_recipe["model"]["ops_implementation"].update(
+        rotary_pos_emb_implementation="eager",
+        rms_norm_implementation="eager",
+    )
+    recipe_yaml.write_text(yaml.safe_dump(base_recipe))
+
+    _, assembled = parse_causal_cosmos3_args([str(recipe_yaml)])
+    assert assembled["video_only_sources"] == ["human_video"]
+    assert resolve_source_stages(assembled) == {"agibot": "action", "human_video": "video"}
+
+    # Video-only source in frame_anchor inherits geometry.video_stride=4 unless read.video_stride overrides it.
+    train_cfg, eval_cfg, manifest = split_dataset_config(assembled)
+    assert manifest["train_count"] > 0 and manifest["validation_count"] > 0
+    built_train = build_dataset(train_cfg, tokenize)
+    subsets = {ds.source: ds for ds in dataset_subsets(built_train)}
+    assert type(subsets["agibot"]) is ActionFrameDataset
+    assert type(subsets["human_video"]) is VideoFrameDataset
+    assert subsets["human_video"].video_stride == 4 and not subsets["human_video"].auto_video_stride
+    assert subsets["human_video"].latent_block_size == 2
+    assert subsets["human_video"].full_history is True
+    action_sample = subsets["agibot"][0]
+    video_sample = subsets["human_video"][0]
+    assert action_sample["mode"] == "policy" and "action" in action_sample
+    assert video_sample["mode"] == "video" and "action" not in video_sample and "states" not in video_sample
+
+    # Check read.video_stride override on the video-only source.
+    overridden = copy.deepcopy(train_cfg)
+    overridden["sources"][1]["read"]["video_stride"] = 2
+    overridden_subsets = {ds.source: ds for ds in dataset_subsets(build_dataset(overridden, tokenize))}
+    assert overridden_subsets["human_video"].video_stride == 2
+
+    # Check validator evaluates both eval/policy/* and eval/video/* on mixed held-out subsets.
+    built_eval = build_dataset(eval_cfg, tokenize)
+    parallel = SimpleNamespace(dp_rank=0, dp_size=1, dp_group=None, sp_size=1, sp_enabled=False)
+    monkeypatch.setattr("veomni.trainer.causal_cosmos3.use_parallel_state", lambda _: nullcontext())
+    monkeypatch.setattr("veomni.trainer.causal_cosmos3.get_device_rng_state", torch.get_rng_state)
+    monkeypatch.setattr("veomni.trainer.causal_cosmos3.set_device_rng_state", torch.set_rng_state)
+    monkeypatch.setattr(
+        "veomni.trainer.causal_cosmos3.fixed_validation_inputs",
+        lambda condition, samples, seeds: dict(
+            sample=samples[0], targets={"loss_masks": {"video_loss_mask": torch.tensor([True])}}
+        ),
+    )
+
+    class MockCondition(torch.nn.Module):
+        config = SimpleNamespace(stage="action", to_dict=lambda: {"stage": "action"})
+
+        def rng_state_dict(self):
+            return {}
+
+        def load_rng_state_dict(self, state):
+            pass
+
+        def get_condition(self, samples):
+            return {"samples": samples}
+
+    class MockRuntime:
+        parallel_state = parallel
+        condition_model = MockCondition()
+
+        def __init__(self):
+            self.model = torch.nn.Linear(1, 1)
+            self.model.config = SimpleNamespace(to_dict=lambda: {})
+
+        def __call__(self, sample, targets):
+            has_act = "action" in sample
+            return SimpleNamespace(
+                loss={
+                    "video_loss": torch.tensor(10.0 if has_act else 4.0),
+                    "action_loss": torch.tensor(5.0 if has_act else 0.0),
+                }
+            )
+
+    mock_trainer = SimpleNamespace(
+        model=MockRuntime(),
+        device="cpu",
+        model_fwd_context=nullcontext(),
+        validation_config=eval_cfg,
+        args=SimpleNamespace(
+            model=SimpleNamespace(tokenizer_path=None),
+            train=SimpleNamespace(
+                global_rank=0,
+                wandb=SimpleNamespace(enable=False),
+                checkpoint=SimpleNamespace(output_dir=str(tmp_path / "eval_out")),
+            ),
+        ),
+    )
+    validator = CausalCosmos3Validator(mock_trainer, built_eval)
+    assert validator.modes == ("policy", "video")
+    metrics = validator.evaluate(SimpleNamespace(global_step=1, epoch=0))
+    assert metrics["eval/policy/loss"] == pytest.approx(15.0)
+    assert metrics["eval/video/loss"] == pytest.approx(4.0)
+
+    # Check per-source validation=False opt-out and non-boolean flag rejection.
+    video_no_val = copy.deepcopy(assembled)
+    video_no_val["sources"][1]["validation"] = False
+    _, eval_action_only, _ = split_dataset_config(video_no_val)
+    assert [s["name"] for s in eval_action_only["sources"]] == ["agibot"]
+
+    action_no_val = copy.deepcopy(assembled)
+    action_no_val["sources"][0]["validation"] = False
+    _, eval_video_only, _ = split_dataset_config(action_no_val)
+    assert [s["name"] for s in eval_video_only["sources"]] == ["human_video"]
+    built_video_eval = build_dataset(eval_video_only, tokenize, require_action_source=False)
+    assert [type(ds) for ds in dataset_subsets(built_video_eval)] == [VideoFrameDataset]
+
+    bad_val_flag = copy.deepcopy(assembled)
+    bad_val_flag["sources"][1]["validation"] = "no"
+    with pytest.raises(ValueError, match="validation flag must be a boolean"):
+        split_dataset_config(bad_val_flag)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize(
+    "bad_cfg,match",
+    [
+        (dict(stage="action", video_only_sources=["missing"], sources=[dict(name="a")]), "Unknown video_only_sources"),
+        (dict(stage="action", video_only_sources=["a"], sources=[dict(name="a")]), "at least one action source"),
+        (dict(stage="action", sources=[dict(name="a", stage="video")]), "at least one action source"),
+        (
+            dict(stage="video", video_only_sources=["a"], sources=[dict(name="a")]),
+            "only supported when stage='action'",
+        ),
+        (dict(stage="action", video_only_sources="a", sources=[dict(name="a"), dict(name="b")]), "list of nonempty"),
+        (
+            dict(stage="action", video_only_sources=["a"], sources=[dict(name="a", stage="action"), dict(name="b")]),
+            "declares stage='action'",
+        ),
+        (dict(stage="video", sources=[dict(name="a", stage="action")]), "cannot request stage='action'"),
+        (dict(stage="action", sources=[dict(name="a"), dict(name="a")]), "unique source names"),
+    ],
+)
+def test_resolve_source_stages_rejects_invalid_configurations(bad_cfg, match):
+    from veomni.data.causal_cosmos3.datasets.pipeline import resolve_source_stages
+
+    with pytest.raises(ValueError, match=match):
+        resolve_source_stages(bad_cfg)

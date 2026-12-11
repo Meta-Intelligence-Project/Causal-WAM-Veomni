@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import torch
 from torch import nn
+from torch.distributed._tensor import DTensor
 from torch.utils.checkpoint import checkpoint
 from transformers import PreTrainedModel
 from transformers.utils import ModelOutput
@@ -368,20 +369,45 @@ class Cosmos3Model(PreTrainedModel):
             outputs["loss"] = self.loss(outputs, targets)
         return outputs
 
+    def _zero_action_loss(self, device: torch.device, video_prediction: torch.Tensor) -> torch.Tensor:
+        """Keep a zero-valued graph connection to trainable action/state parameters on video-only packs."""
+        terms = [video_prediction.reshape(-1)[:1].float().sum() * 0.0]
+        for name in (
+            "action_modality_embed",
+            "state_modality_embed",
+            "action_proj_in",
+            "action_proj_out",
+            "state_proj_in",
+        ):
+            obj = getattr(self, name, None)
+            params = (
+                (obj,) if isinstance(obj, nn.Parameter) else (obj.parameters() if isinstance(obj, nn.Module) else ())
+            )
+            for param in params:
+                if param.requires_grad and param.device == device and not isinstance(param, DTensor):
+                    terms.append(param.float().sum() * 0.0)
+        return sum(terms)
+
     def loss(self, outputs, targets):
         """用 packing 登记的模态输出切片计算 FP32 video/action loss。
 
         视频预测和 patch 监督 mask 一起还原到原始空间尺寸，排除 patch padding；
         动作直接保留 [A,D]。只转换已有 mask 的表示，不重算条件、有效帧或有效维度规则。
-        仅存在 action target 时处理动作监督；纯视频只返回 video_loss。
+        仅存在 action target 时处理动作监督；纯视频阶段只返回 video_loss。
+        Action 阶段混入纯视频样本时，video_loss 与 action_loss 统一按 pack 内总样本数平均；
+        纯视频样本对 action_loss 贡献零，全纯视频包保留动作/状态参数零梯度连接。
         每个样本按有效元素数归一化，再对 pack 内样本平均；全条件样本贡献零但仍计数。
         本层不做 microbatch/DP 缩放，也不修改预测或切断其梯度。
         """
         has_action = "action" in targets
+        pack_size = len(targets["spans"])
         predictions = {"video": [], "action": []}
         condition_masks = {"video": [], "action": []}
-        for span, target_video in zip(targets["spans"], targets["video"], strict=True):
-            if span.current_video_rows is None or (has_action and span.action_rows is None):
+        action_targets, action_times = [], []
+        if has_action and (len(targets["action"]) != pack_size or len(targets["action_times"]) != pack_size):
+            raise ValueError("Action targets and timesteps must align with packed sample spans")
+        for i, (span, target_video) in enumerate(zip(targets["spans"], targets["video"], strict=True)):
+            if span.current_video_rows is None:
                 raise ValueError("Loss requires modality output rows registered by pack_model_inputs")
             shape = tuple(target_video.shape)
             predictions["video"].append(
@@ -398,25 +424,48 @@ class Cosmos3Model(PreTrainedModel):
             # 原 loss 接口使用 1=排除；当前 packing 使用 True=监督，仅在这里反转一次。
             condition_masks["video"].append((~video_mask).float())
             if has_action:
-                if outputs.action is None:
-                    raise ValueError("Action targets require action predictions")
-                predictions["action"].append(outputs.action[span.action_rows].float())
-                action_mask = targets["loss_masks"]["action_loss_mask"][span.action_rows]
-                condition_masks["action"].append((~action_mask).float())
+                target_action = targets["action"][i]
+                target_action_time = targets["action_times"][i]
+                if (target_action is None) != (span.action_rows is None) or (target_action is None) != (
+                    target_action_time is None
+                ):
+                    raise ValueError("Loss requires modality output rows registered by pack_model_inputs")
+                if target_action is not None:
+                    if outputs.action is None:
+                        raise ValueError("Action targets require action predictions")
+                    predictions["action"].append(outputs.action[span.action_rows].float())
+                    action_mask = targets["loss_masks"]["action_loss_mask"][span.action_rows]
+                    condition_masks["action"].append((~action_mask).float())
+                    action_targets.append(target_action)
+                    action_times.append(target_action_time)
 
         losses = {}
-        for name, weight in (("video", self.config.video_loss_weight), ("action", self.config.action_loss_weight)):
-            if name not in targets:
-                continue
-            value, _ = compute_flow_matching_loss(
-                predictions[name],
-                targets[name],
-                condition_masks[name],
-                torch.nn.utils.rnn.pad_sequence(targets[name + "_times"], batch_first=True),
-                has_valid_tokens=True,
-                rectified_flow=SimpleNamespace(train_time_weight=TrainTimeWeight(None, "uniform")),
-                tensor_kwargs_fp32={"device": outputs.video.device, "dtype": torch.float32},
-                normalize_by_active=True,
-            )
-            losses[name + "_loss"] = value * weight
+        video_value, _ = compute_flow_matching_loss(
+            predictions["video"],
+            targets["video"],
+            condition_masks["video"],
+            torch.nn.utils.rnn.pad_sequence(targets["video_times"], batch_first=True),
+            has_valid_tokens=True,
+            rectified_flow=SimpleNamespace(train_time_weight=TrainTimeWeight(None, "uniform")),
+            tensor_kwargs_fp32={"device": outputs.video.device, "dtype": torch.float32},
+            normalize_by_active=True,
+        )
+        losses["video_loss"] = video_value * self.config.video_loss_weight
+        if has_action:
+            if action_targets:
+                action_value, _ = compute_flow_matching_loss(
+                    predictions["action"],
+                    action_targets,
+                    condition_masks["action"],
+                    torch.nn.utils.rnn.pad_sequence(action_times, batch_first=True),
+                    has_valid_tokens=True,
+                    rectified_flow=SimpleNamespace(train_time_weight=TrainTimeWeight(None, "uniform")),
+                    tensor_kwargs_fp32={"device": outputs.video.device, "dtype": torch.float32},
+                    normalize_by_active=True,
+                )
+                if len(action_targets) != pack_size:
+                    action_value = action_value * (len(action_targets) / pack_size)
+                losses["action_loss"] = action_value * self.config.action_loss_weight
+            else:
+                losses["action_loss"] = self._zero_action_loss(outputs.video.device, outputs.video)
         return losses

@@ -50,6 +50,8 @@ def parse_causal_cosmos3_args(argv=None):
         dataset_config[section] = values
     if "samples_per_pack" in data_config:
         dataset_config["samples_per_pack"] = data_config.pop("samples_per_pack")
+    if "video_only_sources" in data_config:
+        dataset_config["video_only_sources"] = data_config.pop("video_only_sources")
 
     train_config = config.setdefault("train", {})
     steps = train_config.pop("grad_accum_iter", None)

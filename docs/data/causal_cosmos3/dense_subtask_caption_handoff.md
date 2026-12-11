@@ -76,7 +76,7 @@ Video 子类不读取 action/state；按 `video_stride × temporal_compression �
 | 顺序 | 代码位置 | 关注内容 |
 | --- | --- | --- |
 | 1 | [`tasks/train_causal_cosmos3.py::parse_causal_cosmos3_args`](../../../tasks/train_causal_cosmos3.py#L25) | 组装 recipe 和 source YAML；实验字段进入 `dataset_config`。 |
-| 2 | [`datasets/pipeline.py::build_dataset`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L195) | 根据 stage 和候选模式构造 Action/Video Frame Dataset。 |
+| 2 | [`datasets/pipeline.py::build_dataset`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L253) | 根据 stage 和候选模式构造 Action/Video Frame Dataset。 |
 | 3 | [`frame_dataset.py::FrameCandidateConfig / FrameLabelConfig`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L36) | 窗口参数、逐帧标签列与文本表契约。 |
 | 4 | [`LeRobotFrameDataset::_candidate_ranges / locate`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L165) | 候选计数、前缀索引；Action/Video 分别在 `_candidate_ranges` 中提供可用长度。 |
 | 5 | [`LeRobotFrameDataset::plan_read_window / read_sample / _caption`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L218) | 生成读取计划、一次读取 payload、当前 anchor caption。下一步主要修改位置。 |
@@ -85,8 +85,8 @@ Video 子类不读取 action/state；按 `video_stride × temporal_compression �
 | 8 | [`VideoFrameDataset::plan_read_window / make_sample`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L592) | 自动 stride、视频 block 对齐、有效 latent 数与 token layout。 |
 | 9 | [`transforms/processing.py::Geometry / ActionProcessor`](../../../veomni/data/causal_cosmos3/transforms/processing.py#L35) | action/video 时序比例、block state、编码与归一化。 |
 | 10 | [`LeRobotFrameDataset::prepare_sample`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L353) 与 [`format_prompt`](../../../veomni/data/causal_cosmos3/transforms/layout.py#L183) | 使用最终 caption 格式化并 tokenize；文本长度进入真实 token 计数。 |
-| 11 | [`datasets/validation.py::iter_validation_batches`](../../../veomni/data/causal_cosmos3/datasets/validation.py#L76) | frame 验证直接复用 `make_sample`，强制 full history；identity 包含最终 caption。 |
-| 12 | [`datasets/pipeline.py::FrameEpochSampler / build_frame_epoch_dataloader`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L56) 与 [`trainer/causal_cosmos3.py::_build_dataset / _build_dataloader`](../../../veomni/trainer/causal_cosmos3.py#L179) | 固定 B 组包、尾部重复、划分验证集后计算 epoch 步数。caption 改造应复用此链路。 |
+| 11 | [`datasets/validation.py::iter_validation_batches`](../../../veomni/data/causal_cosmos3/datasets/validation.py#L163) | frame 验证直接复用 `make_sample`，强制 full history；identity 包含最终 caption。 |
+| 12 | [`datasets/pipeline.py::FrameEpochSampler / build_frame_epoch_dataloader`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L56) 与 [`trainer/causal_cosmos3.py::_build_dataset / _build_dataloader`](../../../veomni/trainer/causal_cosmos3.py#L185) | 固定 B 组包、尾部重复、划分验证集后计算 epoch 步数。caption 改造应复用此链路。 |
 
 配置与现有说明：
 

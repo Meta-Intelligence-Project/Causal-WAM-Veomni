@@ -147,24 +147,44 @@ class CausalCosmos3ConditionModel(PreTrainedModel):
         if not samples:
             raise ValueError("A nonempty pack is required")
         has_action = self.config.stage == "action"
+        sample_actions = []
         for sample in samples:
             mode = sample.get("mode")
             if has_action:
-                if mode == "video" or "action" not in sample:
-                    raise ValueError("Action stage requires action samples")
-            elif mode not in (None, "video") or "action" in sample or "states" in sample:
-                raise ValueError("Video stage requires video-only samples")
+                if mode == "video":
+                    if "action" in sample or "states" in sample:
+                        raise ValueError("Action stage video-only samples cannot include action or states")
+                    sample_actions.append(False)
+                else:
+                    if "action" not in sample or "states" not in sample:
+                        raise ValueError("Action stage requires action samples")
+                    sample_actions.append(True)
+            else:
+                if mode not in (None, "video") or "action" in sample or "states" in sample:
+                    raise ValueError("Video stage requires video-only samples")
+                sample_actions.append(False)
         if not has_action and epsilon_action is not None:
             raise ValueError("Video stage does not accept epsilon_action")
         for name, values in (("sigmas", sigmas), ("epsilon_video", epsilon_video), ("epsilon_action", epsilon_action)):
             if values is not None and len(values) != len(samples):
                 raise ValueError(f"One {name} tensor per sample is required")
+        if epsilon_action is not None:
+            for sample_has_action, sample, noise in zip(sample_actions, samples, epsilon_action, strict=True):
+                if sample_has_action:
+                    if (
+                        not isinstance(noise, torch.Tensor)
+                        or noise.dtype != torch.float32
+                        or noise.shape != sample["action"].shape
+                    ):
+                        raise ValueError("epsilon_action must be float32 and match the clean payload shape")
+                elif noise is not None:
+                    raise ValueError("Action stage video-only samples require epsilon_action[i]=None")
         sigmas = self.sample_sigmas(samples) if sigmas is None else sigmas
         prepared_samples = [
             {**s, "video_latents": s["video_latents"].to(device=self.device, dtype=torch.float32)} for s in samples
         ]
         videos = [s["video_latents"] for s in prepared_samples]
-        # 整包视频处理；视频噪声先生成，随后才处理整包动作。
+        # 整包视频处理；视频噪声先生成，随后才处理包内含动作的样本。
         if epsilon_video is None:
             epsilon_video = [
                 torch.randn(v.shape, dtype=torch.float32, device=self.device, generator=self.generator) for v in videos
@@ -185,23 +205,36 @@ class CausalCosmos3ConditionModel(PreTrainedModel):
         targets = dict(video=targets_video, video_times=video_times)
 
         current_actions = None
-        # 整包动作处理；Video 不读取动作字段、不消耗动作噪声 RNG。
+        # 动作处理：Video 阶段与纯视频样本不读取动作字段、不消耗动作噪声 RNG。
         if has_action:
-            actions = [s["action"].to(device=self.device, dtype=torch.float32) for s in samples]
-            all_actions_conditioned = all(
-                len(s["condition_frame_indexes_action"]) == len(s["action"]) for s in samples
+            action_indices = [i for i, flag in enumerate(sample_actions) if flag]
+            all_actions_conditioned = bool(action_indices) and all(
+                len(samples[i]["condition_frame_indexes_action"]) == len(samples[i]["action"]) for i in action_indices
             )
+            actions = [
+                s["action"].to(device=self.device, dtype=torch.float32) if flag else None
+                for s, flag in zip(samples, sample_actions, strict=True)
+            ]
             if epsilon_action is None:
                 epsilon_action = [
-                    torch.zeros_like(a)
-                    if all_actions_conditioned
-                    else torch.randn(a.shape, dtype=torch.float32, device=self.device, generator=self.generator)
+                    None
+                    if a is None
+                    else (
+                        torch.zeros_like(a)
+                        if all_actions_conditioned
+                        else torch.randn(a.shape, dtype=torch.float32, device=self.device, generator=self.generator)
+                    )
                     for a in actions
                 ]
             current_actions, targets_action, action_times = [], [], []
             for sample, action, noise, sigma in zip(
                 prepared_samples, actions, epsilon_action, frame_sigmas, strict=True
             ):
+                if action is None:
+                    current_actions.append(None)
+                    targets_action.append(None)
+                    action_times.append(None)
+                    continue
                 if noise.dtype != torch.float32 or noise.shape != action.shape:
                     raise ValueError("epsilon_action must be float32 and match the clean payload shape")
                 action_frames = torch.as_tensor(sample["action_frame_ids"], device=self.device, dtype=torch.long)

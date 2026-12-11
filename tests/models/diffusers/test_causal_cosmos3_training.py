@@ -390,7 +390,8 @@ def test_action_loss_requires_predictions_when_targets_exist():
 @pytest.mark.parametrize(
     "stage,kind",
     [
-        ("action", "video"),
+        ("action", "video_with_action"),
+        ("action", "video_action_noise"),
         ("action", "missing_action"),
         ("video", "action"),
         ("video", "action_noise"),
@@ -405,7 +406,9 @@ def test_prepare_rejects_stage_mismatch_before_rng_or_packing(monkeypatch, stage
     samples = [action] if kind in ("action", "missing_action") else [video]
     if kind == "missing_action":
         action.pop("action")
-    if kind == "mixed":
+    elif kind == "video_with_action":
+        video["action"] = action["action"]
+    elif kind == "mixed":
         samples.append(action)
     condition = CausalCosmos3ConditionModel(device="cpu", stage=stage)
     before = condition.rng_state_dict()
@@ -414,7 +417,7 @@ def test_prepare_rejects_stage_mismatch_before_rng_or_packing(monkeypatch, stage
         raise AssertionError("Invalid samples must fail before Packing")
 
     monkeypatch.setattr(module, "pack_model_inputs", fail)
-    options = dict(epsilon_action=[torch.zeros(1)]) if kind == "action_noise" else {}
+    options = dict(epsilon_action=[torch.zeros(1)]) if kind in ("action_noise", "video_action_noise") else {}
     with pytest.raises(ValueError, match="stage"):
         condition.prepare(samples, **options)
     for key, state in before.items():
@@ -1815,3 +1818,63 @@ def test_validation_restores_state_after_persistence_failure(validation_loss_har
     assert validator.runtime.model.training
     assert torch.equal(before_cpu, torch.get_rng_state())
     assert all(torch.equal(value, condition.rng_state_dict()[key]) for key, value in before_condition.items())
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("dtype", [torch.float32, torch.bfloat16])
+def test_action_stage_mixed_and_all_video_packs_normalize_by_pack_size_and_keep_grads(dtype):
+    action_a = training_sample("policy", actions=32)
+    video_b = {**video_payload_sample(frames=5, height=3, width=5, history=2), "resolution": "256"}
+    action_c = training_sample("policy", actions=64, height=3, width=5)
+    mixed = [action_a, video_b, action_c]
+    for sample in mixed:
+        sample["video_latents"] = sample["video_latents"].to(dtype)
+
+    condition = CausalCosmos3ConditionModel(device="cpu", dtype=dtype, stage="action", seed=31)
+    sigmas = [torch.full((s["video_latents"].shape[1],), 0.25, dtype=torch.float32) for s in mixed]
+    ev = [torch.full_like(s["video_latents"], 0.5, dtype=torch.float32) for s in mixed]
+    ea = [torch.full_like(s["action"], -0.25, dtype=torch.float32) if "action" in s else None for s in mixed]
+    inputs, targets = condition.prepare(mixed, sigmas=sigmas, epsilon_video=ev, epsilon_action=ea)
+    assert targets["action"][1] is None and targets["action_times"][1] is None
+    assert targets["spans"][1].action_rows is None
+    model = training_model(video_loss_weight=3.0, action_loss_weight=6.0).to(dtype=dtype)
+    output = model(**inputs, targets=targets, attention_backend="grouped")
+    assert set(output.loss) == {"video_loss", "action_loss"}
+
+    # Compare against independent per-sample forwards scaled by total pack size (N=3).
+    single_video_losses, single_action_losses = [], []
+    for sample, sigma, noise_v, noise_a in zip(mixed, sigmas, ev, ea, strict=True):
+        s_in, s_tgt = condition.prepare([sample], sigmas=[sigma], epsilon_video=[noise_v], epsilon_action=[noise_a])
+        s_out = model(**s_in, targets=s_tgt, attention_backend="grouped")
+        single_video_losses.append(s_out.loss["video_loss"])
+        single_action_losses.append(s_out.loss["action_loss"])
+    assert single_action_losses[1].item() == 0.0
+    tol = 0.03 if dtype == torch.bfloat16 else 1e-5
+    torch.testing.assert_close(output.loss["video_loss"], sum(single_video_losses) / len(mixed), atol=tol, rtol=tol)
+    torch.testing.assert_close(output.loss["action_loss"], sum(single_action_losses) / len(mixed), atol=tol, rtol=tol)
+
+    # All-video pack in stage="action" must consume zero action RNG and connect zero grads to action/state heads.
+    video_only_pack = [video_b, {**video_payload_sample(frames=3), "resolution": "256"}]
+    rng_condition = CausalCosmos3ConditionModel(device="cpu", dtype=dtype, stage="action", seed=41)
+    expected_gen = torch.Generator(device="cpu").manual_seed(41 + 32768)
+    for sample in video_only_pack:
+        torch.randn(sample["video_latents"].shape, dtype=torch.float32, generator=expected_gen)
+    v_inputs, v_targets = rng_condition.prepare(video_only_pack)
+    assert torch.equal(rng_condition.generator.get_state(), expected_gen.get_state())
+    assert "action_tokens" not in v_inputs and "state_tokens" not in v_inputs
+
+    model.zero_grad(set_to_none=True)
+    v_out = model(**v_inputs, targets=v_targets, attention_backend="grouped")
+    assert v_out.action is None
+    assert set(v_out.loss) == {"video_loss", "action_loss"}
+    assert v_out.loss["action_loss"].item() == 0.0 and v_out.loss["action_loss"].requires_grad
+    sum(v_out.loss.values()).backward()
+    assert model.proj_in.weight.grad is not None and model.proj_in.weight.grad.abs().sum() > 0
+    for head_param in (
+        model.action_proj_in.weight,
+        model.action_proj_out.weight,
+        model.state_proj_in.weight,
+        model.action_modality_embed,
+        model.state_modality_embed,
+    ):
+        assert head_param.grad is not None and torch.count_nonzero(head_param.grad) == 0

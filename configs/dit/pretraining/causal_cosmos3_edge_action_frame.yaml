@@ -44,6 +44,7 @@ model:
 data:
   train_path: configs/data/pretraining/action_datasets.yaml
   stage: action
+  # video_only_sources: []  # 可选：按 sources[].name 指定在 action 阶段仅参与视频训练、不参与动作训练的数据集。
   geometry:
     actions_per_block: 32
     video_stride: 4

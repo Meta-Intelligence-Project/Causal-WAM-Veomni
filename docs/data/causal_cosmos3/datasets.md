@@ -76,7 +76,7 @@ by candidate construction or Reader planning before this method is called.
 Training calls it from
 [Action `make_sample`](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L444)
 and [Video `make_sample`](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L528).
-[Validation](../../../veomni/data/causal_cosmos3/datasets/validation.py#L208)
+[Validation](../../../veomni/data/causal_cosmos3/datasets/validation.py#L232)
 uses the same count for full history. A subclass changing its temporal geometry
 must update this method with its read rules; using the wrong count changes
 history and thus the conditioning seen by the model. Metadata-only subclasses
@@ -110,10 +110,10 @@ identity, then passes the selected history explicitly to sample construction.
 
 The validation call flow is:
 
-1. [Plan the window](../../../veomni/data/causal_cosmos3/datasets/validation.py#L177).
-2. [Derive the history seed and select history](../../../veomni/data/causal_cosmos3/datasets/validation.py#L207)
+1. [Plan the window](../../../veomni/data/causal_cosmos3/datasets/validation.py#L200).
+2. [Derive the history seed and select history](../../../veomni/data/causal_cosmos3/datasets/validation.py#L231)
    through the Dataset's latent count and shared selector.
-3. [Call `__getitem__` with explicit options](../../../veomni/data/causal_cosmos3/datasets/validation.py#L210):
+3. [Call `__getitem__` with explicit options](../../../veomni/data/causal_cosmos3/datasets/validation.py#L234):
    mode/history for Action, history alone for Video. Color jitter is disabled
    in the validation Dataset's initialization config. Existing error handling
    converts ordinary sample failures to empty packs; memory exhaustion propagates.

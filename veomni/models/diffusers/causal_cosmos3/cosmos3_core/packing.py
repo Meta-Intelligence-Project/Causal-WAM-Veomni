@@ -76,16 +76,33 @@ def _cpu_indexes(indexes: list[int] | torch.Tensor, name: str) -> list[int]:
     return indexes.tolist()
 
 
+def _sample_has_action(sample, *, has_action: bool) -> bool:
+    """Validate sample modality fields under the pack stage and report action presence."""
+    mode = sample.get("mode")
+    if not has_action:
+        if mode not in (None, "video") or "action" in sample or "states" in sample:
+            raise ValueError("Video packing requires video-only samples")
+        return False
+    if mode == "video":
+        if "action" in sample or "states" in sample:
+            raise ValueError("Action packing requires video-only samples to omit action and states")
+        return False
+    if "action" not in sample or "states" not in sample:
+        raise ValueError("Action packing requires action and states")
+    return True
+
+
 def build_packed_layout(samples, *, has_action=True, patch_size=2):
     """Return ``(CausalLayout, tuple[SampleSpans, ...], packed_length)`` in final sample order.
 
     Each sample supplies ``text_token_ids`` [L], ``video_latents`` [C,T,H,W],
     video condition indexes, block/history sizes and ``token_length``.
-    With has_action=True (the default), it also supplies ``action`` [A,D],
-    ``states`` [S,D], ``action_frame_ids`` [A] (a Python integer list or CPU
-    tensor), and action condition indexes. With has_action=False, action/state
-    fields are absent and their spans have zero length. Block sizes count
-    latents after the independent first one.
+    With has_action=True (the default), non-video samples also supply
+    ``action`` [A,D], ``states`` [S,D], ``action_frame_ids`` [A] (a Python
+    integer list or CPU tensor), and action condition indexes, while
+    ``mode='video'`` samples omit action/state fields and get zero-length
+    action/state spans. With has_action=False, all samples must be video-only.
+    Block sizes count latents after the independent first one.
 
     Positions are registered directly as text, clean video, current video,
     action, state. Only shapes and CPU metadata are read; payloads are neither
@@ -120,11 +137,7 @@ def build_packed_layout(samples, *, has_action=True, patch_size=2):
         return slice(start, cursor)
 
     for sample_id, sample in enumerate(samples):
-        if has_action:
-            if sample.get("mode") == "video" or "action" not in sample or "states" not in sample:
-                raise ValueError("Action packing requires action and states")
-        elif sample.get("mode") not in (None, "video") or "action" in sample or "states" in sample:
-            raise ValueError("Video packing requires video-only samples")
+        sample_has_action = _sample_has_action(sample, has_action=has_action)
         text, video = sample["text_token_ids"], sample["video_latents"]
         if text.ndim != 1 or not text.numel():
             raise ValueError("text_token_ids must be a nonempty one-dimensional tensor")
@@ -149,7 +162,7 @@ def build_packed_layout(samples, *, has_action=True, patch_size=2):
         clean_span = register_span(1, video_blocks, [0] * video_length, sample_id, video_frames)
         current_span = register_span(1, video_blocks, current_roles, sample_id, video_frames)
         action_span = state_span = slice(cursor, cursor)
-        if has_action:
+        if sample_has_action:
             action, states = sample["action"], sample["states"]
             if action.ndim != 2 or not len(action) or states.ndim != 2:
                 raise ValueError("action and states must be [steps, features] tensors with nonempty action")
@@ -262,7 +275,7 @@ def build_position_ids(
             positions[:, span.clean_video] = video_positions
             positions[:, span.current_video] = video_positions
 
-            if has_action:
+            if _sample_has_action(sample, has_action=has_action):
                 action_fps = sample["conditioning_fps_action"]
                 if not math.isfinite(action_fps) or action_fps <= 0:
                     raise ValueError("Action conditioning FPS must be finite and positive")
@@ -325,9 +338,19 @@ def pack_model_inputs(
     current_video_rows/action_rows，定位对应模态预测和监督 mask，不通过全局起点查表。
     时间 padding 元数据保持在原样本中；本函数不随机采样、不加噪、不构造目标或计算 loss。
     """
+    sample_actions = [_sample_has_action(sample, has_action=has_action) for sample in samples]
     if has_action:
-        if current_actions is None or len(current_actions) != len(samples):
+        if current_actions is None:
+            if any(sample_actions):
+                raise ValueError("One current video and action tensor per sample are required")
+            current_actions = [None] * len(samples)
+        elif len(current_actions) != len(samples):
             raise ValueError("One current video and action tensor per sample are required")
+        for sample_has_action, current_action in zip(sample_actions, current_actions, strict=True):
+            if sample_has_action and current_action is None:
+                raise ValueError("One current video and action tensor per sample are required")
+            if not sample_has_action and current_action is not None:
+                raise ValueError("Action packing requires current_actions[i]=None for video-only samples")
     elif current_actions is not None:
         raise ValueError("Video packing requires current_actions=None")
     layout, spans, packed_length = build_packed_layout(samples, has_action=has_action, patch_size=patch_size)
@@ -385,7 +408,7 @@ def pack_model_inputs(
                 video_loss_mask=video_loss,
             ),
         )
-        if has_action:
+        if sample_actions[i]:
             action, states, current_action = sample["action"], sample["states"], current_actions[i]
             if current_action.shape != action.shape:
                 raise ValueError("Current video/action shapes must match the corresponding clean payloads")

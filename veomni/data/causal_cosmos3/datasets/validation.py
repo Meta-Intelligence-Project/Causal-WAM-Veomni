@@ -156,11 +156,16 @@ def build_validation_indices(dataset):
     return indices
 
 
+def _is_action_dataset(ds):
+    return isinstance(ds, (ActionDataset, ActionFrameDataset))
+
+
 def iter_validation_batches(dataset, rank=0, world_size=1, *, seed=42, indices=None):
     """Yield singleton packs with fixed task/history/seeds and equal DP rounds.
 
     Screen frame anchors before sharding, or reuse the supplied screened indices.
     Only assigned valid candidates are prepared; dataset RNG and loader state are unused.
+    Action and video-only subsets are evaluated in separate mode passes when mixed.
     Old datasets retain empty packs for failed reads. Frame datasets require full
     history and propagate read errors to the evaluator's cross-rank synchronization.
     """
@@ -170,20 +175,22 @@ def iter_validation_batches(dataset, rank=0, world_size=1, *, seed=42, indices=N
     indices = build_validation_indices(dataset) if indices is None else indices
     if not indices:
         raise ValueError("Validation requires at least one legal window")
-    window_count = len(indices)
-    is_action = isinstance(subsets[0], (ActionDataset, ActionFrameDataset))
-    if any(isinstance(ds, (ActionDataset, ActionFrameDataset)) != is_action for ds in subsets):
-        raise ValueError("Validation requires a single dataset stage")
-    if is_action:
-        modes = MODES if subsets[0].mode == "joint" else (subsets[0].mode,)
-    else:
-        modes = ("video",)
-    streams = ("time", "video", "action") if is_action else ("time", "video")
-    for mode in modes:
+    action_indices = [(ds, idx) for ds, idx in indices if _is_action_dataset(ds)]
+    video_indices = [(ds, idx) for ds, idx in indices if not _is_action_dataset(ds)]
+    mode_groups = []
+    if action_indices:
+        action_subsets = [ds for ds in subsets if _is_action_dataset(ds)]
+        configured_mode = action_subsets[0].mode
+        for mode in MODES if configured_mode == "joint" else (configured_mode,):
+            mode_groups.append((mode, True, ("time", "video", "action"), action_indices))
+    if video_indices:
+        mode_groups.append(("video", False, ("time", "video"), video_indices))
+    for mode, is_action, streams, group_indices in mode_groups:
+        window_count = len(group_indices)
         for turn in range(math.ceil(window_count / world_size)):
             offset = turn * world_size + rank
             candidate = offset % window_count
-            ds, index = indices[candidate]
+            ds, index = group_indices[candidate]
             # 判断是frame的训练还是episode训练
             is_frame_dataset = isinstance(ds, LeRobotFrameDataset)
             if is_frame_dataset:

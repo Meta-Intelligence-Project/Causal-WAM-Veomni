@@ -196,14 +196,22 @@ The shared `build_dataset(config, tokenize, ...)` factory selects the Dataset
 using the assembled configuration's `stage`: `action` or `video`. The training
 entry requires an explicit `data.stage` in the DiT recipe; standalone factory
 callers retain the existing Action default.
-It replaces the former `build_action_dataset` entry point. Each invocation uses
-one stage for all sources. Source/root resolution, episode selections, candidate
-overrides, seed assignment and both sampling modes use the same implementation.
-Only the Action branch constructs `Geometry`, `ActionColumns` and the cached
-`ActionProcessor`; the Video branch never accesses source statistics or action
-column settings. Video `geometry` supplies the `VideoDataset` arguments shown
-above, and `sample` configures history. Action-only task/geometry settings should
-remain in the Action configuration.
+It replaces the former `build_action_dataset` entry point. Under `stage: video`,
+every source uses the Video branch. Under `stage: action`, individual sources
+may opt into video-only training either via `data.video_only_sources: [name, ...]`
+in the DiT recipe or `stage: video` on the source entry in the source YAML
+(requiring unique `sources[].name` and at least one remaining action source).
+Source/root resolution, episode selections, candidate overrides, seed assignment
+and both sampling modes use the same implementation.
+Only Action sources construct `Geometry`, `ActionColumns` and the cached
+`ActionProcessor`; Video and video-only sources never access source statistics
+or action column settings. In `stage: action`, video-only sources derive
+`latent_block_size` from the Action block geometry; `frame_anchor` video-only
+sources inherit `data.geometry.video_stride` by default (overridable per source
+via `sources[].read.video_stride`), while legacy `frame_window`/`segmented`
+video-only sources retain `VideoDataset`'s FPS-based downsampling. In
+`stage: video`, `geometry` supplies the `VideoDataset` arguments shown above,
+and `sample` configures history.
 
 See `configs/data/video_datasets.yaml` for video source configuration. After
 initializing the usual VeOmni parallel state, build it with:
@@ -516,10 +524,23 @@ token spans, `build_position_ids()` constructs CPU FP32 mRoPE coordinates, and
 All three accept keyword-only `has_action=True` for compatibility with Action
 callers. Video uses the same text, clean-video and current-video path with
 `has_action=False`; action/state spans have zero length, `action_rows` is `None`,
-and no action/state payload or action supervision mask is returned. Only populated
+and no action/state payload or action supervision mask is returned. Under
+`stage: action` (`has_action=True`), packs may mix action samples with
+`mode="video"` video-only samples (including packs that happen to contain only
+video-only samples on a rank): video-only samples omit action/state spans and
+action noise draws, `video_loss` and `action_loss` both average over the full
+pack sample count (treating video-only samples as zero action loss), and
+all-video packs in `stage: action` keep a zero-valued graph connection to
+trainable action/state heads for distributed reduction. Only populated
 modality buffers are concatenated. Temporal padding remains in the input sequence
 and is excluded from video supervision; history visibility retains its latent-frame
-budget. Packs contain one stage, and action tensors are rejected in Video mode.
+budget. Action tensors are rejected in Video mode. When automatic validation
+splits include both action and video-only sources, action windows report their
+configured `eval/{policy,fd,id}/*` metrics and video-only windows report
+`eval/video/*`; individual sources may also set `validation: false` to stay
+entirely in training (when constructing a standalone validation Dataset whose
+held-out sources are all video-only under `stage: action`, pass
+`require_action_source=False` to `build_dataset`).
 
 Pure-video `prepare()` → Packing → `Cosmos3Model.forward(targets=...)` → backward
 is covered with real CPU FP32/BF16 tests using `action_interface="none"` and

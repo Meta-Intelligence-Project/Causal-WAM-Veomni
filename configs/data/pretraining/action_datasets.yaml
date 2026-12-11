@@ -1,6 +1,8 @@
 # AgiBot-only pretraining; keep RoboTwin out of this stage for downstream C2R evaluation.
 # The JSON manifest selects LeRobot roots and episodes; no validation split is reserved.
 # Geometry, window construction, text selection and packing live in the DiT recipe.
+# Multiple sources may be listed with unique `name`s; mark pure-video datasets with `stage: video`
+# here or select them per recipe via `data.video_only_sources: [name, ...]`.
 sampling: sample_uniform
 sources:
   - name: agibot

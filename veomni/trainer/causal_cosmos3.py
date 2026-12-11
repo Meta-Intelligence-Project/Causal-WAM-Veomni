@@ -17,13 +17,15 @@ import yaml
 from torch.distributed.fsdp import FSDPModule
 
 from ..checkpoint import layout
-from ..data.causal_cosmos3.datasets.dataset import MODES
+from ..data.causal_cosmos3.datasets.dataset import MODES, ActionDataset, VideoDataset
+from ..data.causal_cosmos3.datasets.frame_dataset import ActionFrameDataset, VideoFrameDataset
 from ..data.causal_cosmos3.datasets.pipeline import (
     ActionBatchingStrategy,
     build_dataset,
     build_frame_epoch_dataloader,
     collate_action_pack,
     get_samples_per_pack,
+    resolve_source_stages,
 )
 from ..data.causal_cosmos3.datasets.split import split_dataset_config
 from ..data.causal_cosmos3.datasets.validation import (
@@ -146,6 +148,10 @@ class CausalCosmos3Trainer(DiTTrainer):
         stage = self.dataset_config.get("stage")
         if stage not in ("action", "video"):
             raise ValueError("Cosmos3 data stage must be action or video")
+        if "sources" in self.dataset_config or "video_only_sources" in self.dataset_config:
+            if "sources" not in self.dataset_config:
+                raise ValueError("video_only_sources requires configured sources")
+            resolve_source_stages(self.dataset_config)
         condition_options = args.model.condition_model_cfg
         if "stage" in condition_options and condition_options["stage"] != stage:
             raise ValueError("Condition stage must match the data stage")
@@ -195,7 +201,9 @@ class CausalCosmos3Trainer(DiTTrainer):
             if validation_config is not None:
                 # Enumerate all held-out sources regardless of training weights.
                 self.base.validation_dataset = build_dataset(
-                    {**validation_config, "sampling": "sample_uniform"}, tokenize=self.base.data_transform
+                    {**validation_config, "sampling": "sample_uniform"},
+                    tokenize=self.base.data_transform,
+                    require_action_source=False,
                 )
             if args.train.global_rank == 0:
                 # asdict(args) omits the experiment options extracted by the entry point.
@@ -304,11 +312,18 @@ def fixed_validation_inputs(condition, samples, seeds):
     ]
     actions = None
     if condition.config.stage == "action":
-        action_generator = torch.Generator(device=condition.device).manual_seed(seeds["action"])
-        actions = [
-            torch.randn(s["action"].shape, dtype=torch.float32, device=condition.device, generator=action_generator)
-            for s in samples
-        ]
+        if any("action" in s for s in samples):
+            action_generator = torch.Generator(device=condition.device).manual_seed(seeds["action"])
+            actions = [
+                torch.randn(
+                    s["action"].shape, dtype=torch.float32, device=condition.device, generator=action_generator
+                )
+                if "action" in s
+                else None
+                for s in samples
+            ]
+        else:
+            actions = [None] * len(samples)
     inputs, targets = condition.prepare(samples, sigmas=sigmas, epsilon_video=videos, epsilon_action=actions)
     return {**inputs, "targets": targets, "attention_backend": condition.config.attention_backend}
 
@@ -337,15 +352,10 @@ class CausalCosmos3Validator:
             raise ValueError("Validation stage must be action or video")
         if self.runtime.condition_model.config.stage != stage:
             raise ValueError("Validation and Condition stages must match")
-        if stage == "action":
-            mode = config.get("sample", {}).get("mode")
-            if mode is None:
-                mode = min(dataset_subsets(dataset), key=lambda ds: (ds.source, ds.root)).mode
-            self.modes = MODES if mode == "joint" else (mode,)
-            self.loss_names = ("video_loss", "action_loss")
-        else:
-            self.modes = ("video",)
-            self.loss_names = ("video_loss",)
+        subsets = dataset_subsets(dataset)
+        action_subsets = [ds for ds in subsets if isinstance(ds, (ActionDataset, ActionFrameDataset))]
+        if stage == "video" and action_subsets:
+            raise ValueError("Video validation stage does not accept action datasets")
         self.seed = config.get("validation", {}).get("seed", 42)
         error = None
         try:
@@ -360,8 +370,33 @@ class CausalCosmos3Validator:
             logger.info(
                 f"Validation candidate screening: DP synchronization took {time.monotonic() - sync_started:.2f}s."
             )
+        video_indices = [
+            (ds, idx) for ds, idx in self.validation_indices if isinstance(ds, (VideoDataset, VideoFrameDataset))
+        ]
+        action_indices = [
+            (ds, idx) for ds, idx in self.validation_indices if not isinstance(ds, (VideoDataset, VideoFrameDataset))
+        ]
+        self._video_window_count = len(video_indices)
+        self._action_window_count = len(action_indices)
+        if stage == "action":
+            modes = []
+            if action_indices:
+                mode = config.get("sample", {}).get("mode")
+                if mode is None:
+                    if not action_subsets:
+                        raise ValueError("Validation action mode is required when no ActionDataset subset is present")
+                    mode = min(action_subsets, key=lambda ds: (ds.source, ds.root)).mode
+                modes.extend(MODES if mode == "joint" else (mode,))
+            if video_indices:
+                modes.append("video")
+            self.modes = tuple(modes)
+            self.loss_names = ("video_loss", "action_loss")
+        else:
+            self.modes = ("video",)
+            self.loss_names = ("video_loss",)
         self.window_count = len(self.validation_indices)
-        self.rounds_per_mode = math.ceil(self.window_count / self.parallel.dp_size)
+        round_counts = {self._mode_spec(item_mode)[1] for item_mode in self.modes}
+        self.rounds_per_mode = next(iter(round_counts)) if len(round_counts) == 1 else None
         condition_config = self.runtime.condition_model.config.to_dict()
         for name in ("_name_or_path", "transformers_version", "seed"):
             condition_config.pop(name, None)
@@ -384,6 +419,13 @@ class CausalCosmos3Validator:
         )
         self.last_metrics = None
         self._wandb_metrics_defined = False
+
+    def _mode_spec(self, mode):
+        if mode == "video":
+            count = self._video_window_count if self._video_window_count else self.window_count
+            return count, math.ceil(count / self.parallel.dp_size), ("video_loss",)
+        count = self._action_window_count if self._action_window_count else self.window_count
+        return count, math.ceil(count / self.parallel.dp_size), self.loss_names
 
     def _synchronize(self, error, what):
         raise_if_any_rank_failed(error, what, group=self.parallel.dp_group)
@@ -432,55 +474,56 @@ class CausalCosmos3Validator:
                 seed=self.seed,
                 indices=self.validation_indices,
             )
-            sums = torch.zeros(len(self.modes), dtype=torch.float32, device=self.trainer.device)
+            schedule = [(item_mode, *self._mode_spec(item_mode)) for item_mode in self.modes]
+            sums = torch.zeros(len(schedule), dtype=torch.float32, device=self.trainer.device)
             # Supervised, unsupervised, padding, and globally skipped real windows.
-            counts = torch.zeros((len(self.modes), 4), dtype=torch.int64, device=self.trainer.device)
-            for turn in range(len(self.modes) * self.rounds_per_mode):
-                mode_id, mode_turn = divmod(turn, self.rounds_per_mode)
-                error, item = None, None
-                try:
-                    item = next(iterator)
-                    if item["record"]["mode"] != self.modes[mode_id]:
-                        raise ValueError("Validation iterator mode does not match the evaluator mode")
-                except Exception as caught:
-                    error = caught
-                self._synchronize(error, "Validation data iteration")
-                padded = mode_turn * self.parallel.dp_size + self.parallel.dp_rank >= self.window_count
-                # Every rank makes this decision before condition/model forwards.
-                if any_rank_failed(not item["batch"]["samples"], group=self.parallel.dp_group):
-                    counts[mode_id, 2] += int(padded)
-                    counts[mode_id, 3] += int(not padded)
-                    continue
-                error, inputs = None, None
-                try:
-                    batch = _to_device(item["batch"], self.trainer.device)
-                    encoded = self.runtime.condition_model.get_condition(**batch)
-                    inputs = fixed_validation_inputs(
-                        self.runtime.condition_model, encoded["samples"], item["record"]["seeds"]
-                    )
-                    supervised = any(mask.any().item() for mask in inputs["targets"]["loss_masks"].values())
-                except Exception as caught:
-                    error = caught
-                self._synchronize(error, "Validation input preparation")
-                with self.trainer.model_fwd_context:
-                    outputs = self.runtime(**inputs)
-                error = None
-                try:
-                    loss = sum(outputs.loss[name].float() for name in self.loss_names)
-                    if not torch.isfinite(loss).item():
-                        raise ValueError("Validation requires finite losses for the selected stage")
-                    if not item["weight"]:
-                        counts[mode_id, 2] += 1
-                    else:
-                        if supervised:
-                            sums[mode_id] += loss.detach().reshape(())
-                            counts[mode_id, 0] += 1
+            counts = torch.zeros((len(schedule), 4), dtype=torch.int64, device=self.trainer.device)
+            for mode_id, (expected_mode, mode_window_count, mode_rounds, mode_loss_names) in enumerate(schedule):
+                for mode_turn in range(mode_rounds):
+                    error, item = None, None
+                    try:
+                        item = next(iterator)
+                        if item["record"]["mode"] != expected_mode:
+                            raise ValueError("Validation iterator mode does not match the evaluator mode")
+                    except Exception as caught:
+                        error = caught
+                    self._synchronize(error, "Validation data iteration")
+                    padded = mode_turn * self.parallel.dp_size + self.parallel.dp_rank >= mode_window_count
+                    # Every rank makes this decision before condition/model forwards.
+                    if any_rank_failed(not item["batch"]["samples"], group=self.parallel.dp_group):
+                        counts[mode_id, 2] += int(padded)
+                        counts[mode_id, 3] += int(not padded)
+                        continue
+                    error, inputs = None, None
+                    try:
+                        batch = _to_device(item["batch"], self.trainer.device)
+                        encoded = self.runtime.condition_model.get_condition(**batch)
+                        inputs = fixed_validation_inputs(
+                            self.runtime.condition_model, encoded["samples"], item["record"]["seeds"]
+                        )
+                        supervised = any(mask.any().item() for mask in inputs["targets"]["loss_masks"].values())
+                    except Exception as caught:
+                        error = caught
+                    self._synchronize(error, "Validation input preparation")
+                    with self.trainer.model_fwd_context:
+                        outputs = self.runtime(**inputs)
+                    error = None
+                    try:
+                        loss = sum(outputs.loss[name].float() for name in mode_loss_names)
+                        if not torch.isfinite(loss).item():
+                            raise ValueError("Validation requires finite losses for the selected stage")
+                        if not item["weight"]:
+                            counts[mode_id, 2] += 1
                         else:
-                            counts[mode_id, 1] += 1
-                except Exception as caught:
-                    error = caught
-                self._synchronize(error, "Validation loss collection")
-                del inputs, outputs, batch, encoded, item
+                            if supervised:
+                                sums[mode_id] += loss.detach().reshape(())
+                                counts[mode_id, 0] += 1
+                            else:
+                                counts[mode_id, 1] += 1
+                    except Exception as caught:
+                        error = caught
+                    self._synchronize(error, "Validation loss collection")
+                    del inputs, outputs, batch, encoded, item
             if dist.is_initialized():
                 all_reduce(sums, op="sum", group=self.parallel.dp_group)
                 all_reduce(counts, op="sum", group=self.parallel.dp_group)

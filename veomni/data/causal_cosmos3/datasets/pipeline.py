@@ -187,22 +187,79 @@ class ActionBatchingStrategy(TextBatchingStrategy):
         self.buffer.append(item)
 
 
+def resolve_source_stages(config, *, require_action_source=True):
+    """Resolve each source's effective stage ('action' or 'video') and validate names."""
+    stage = config.get("stage", "action")
+    if stage not in ("action", "video"):
+        raise ValueError("stage must be action or video")
+    video_only = config.get("video_only_sources")
+    if video_only is not None:
+        if stage != "action":
+            raise ValueError("video_only_sources is only supported when stage='action'")
+        if not isinstance(video_only, (list, tuple)) or any(
+            not isinstance(name, str) or not name.strip() for name in video_only
+        ):
+            raise ValueError("video_only_sources must be a list of nonempty source names")
+        if len(set(video_only)) != len(video_only):
+            raise ValueError("video_only_sources must not contain duplicate source names")
+    video_only_set = set(video_only or ())
+    sources = config["sources"]
+    names = [source["name"] for source in sources]
+    if len(set(names)) != len(names):
+        raise ValueError("Automatic episode split and source selection require unique source names")
+    if unknown := sorted(video_only_set - set(names)):
+        raise ValueError(f"Unknown video_only_sources not found in sources: {unknown}")
+    resolved = {}
+    for source in sources:
+        name = source["name"]
+        declared = source.get("stage")
+        if declared is not None and declared not in ("action", "video"):
+            raise ValueError(f"Source {name} stage must be action or video")
+        if stage == "video":
+            if declared == "action":
+                raise ValueError(f"Source {name} cannot request stage='action' when data.stage='video'")
+            resolved[name] = "video"
+        elif name in video_only_set:
+            if declared == "action":
+                raise ValueError(f"Source {name} declares stage='action' and cannot be in video_only_sources")
+            resolved[name] = "video"
+        else:
+            resolved[name] = "video" if declared == "video" else "action"
+    if (
+        stage == "action"
+        and require_action_source
+        and sources
+        and all(value == "video" for value in resolved.values())
+    ):
+        raise ValueError("Action stage requires at least one action source; use stage='video' for video-only datasets")
+    return resolved
+
+
+def _action_derived_video_geometry(geometry: Geometry) -> dict:
+    """Derive VideoDataset/VideoFrameDataset geometry kwargs from Action Geometry."""
+    return dict(
+        latent_block_size=geometry.actions_per_block // geometry.actions_per_latent,
+        temporal_compression=geometry.temporal_compression,
+        spatial_compression=geometry.spatial_compression,
+        patch_size=geometry.patch_size,
+    )
+
+
 def _build_subset(task):
     dataset_class, kwargs = task
     return dataset_class(**kwargs)
 
 
-def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
-    """Build one stage's sources without batching or inferring optimizer step counts.
+def build_dataset(config, tokenize, *, template=None, prompt_formatter=None, require_action_source=True):
+    """Build sources for global video or action (including optional video-only sources).
 
     Config paths are ordered subset roots, directory globs or JSON manifests. No HF
     dataset conversion cache. tokenize(prompt) must return actual final token IDs.
     Geometry must match the chosen VAE/network, supplied by the caller's config.
-    stage defaults to action; video construction never loads action statistics.
+    stage defaults to action; video-only sources never load action statistics.
     """
     stage = config.get("stage", "action")
-    if stage not in ("action", "video"):
-        raise ValueError("stage must be action or video")
+    source_stages = resolve_source_stages(config, require_action_source=require_action_source)
     if not callable(tokenize):
         raise ValueError("The causal Cosmos3 pipeline requires an explicit tokenize(prompt) callback")
     parallel = get_parallel_state()
@@ -213,11 +270,18 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
     subtask_mode = sample_options.pop("subtask_mode", "subtask_concat")
     if stage == "action":
         geometry = Geometry(**config.get("geometry", {}))
+        video_geometry = _action_derived_video_geometry(geometry)
+        video_sample_options = {k: v for k, v in sample_options.items() if k not in ("mode", "mode_weights")}
+        video_sample_options.setdefault("full_history", True)
+    else:
+        video_geometry = config.get("geometry", {})
+        video_sample_options = sample_options
     groups, names, weights = [], [], []
     subset_number = 0
     with get_context("fork").Pool(processes=8) as pool:
         for source in config["sources"]:
-            if stage == "action":
+            source_stage = source_stages[source["name"]]
+            if source_stage == "action":
                 processors = {}
                 subset_processors = []
                 columns = ActionColumns(**source.get("columns", {}))
@@ -251,7 +315,7 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
                         color_jitter=config.get("color_jitter"),
                         **read_options,
                     )
-                    if stage == "action":
+                    if source_stage == "action":
                         statistics = source["statistics"]
                         if isinstance(statistics, str):
                             statistics = statistics.replace("{root}", root)
@@ -287,22 +351,25 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
                     else:
                         if isinstance(candidates, FrameCandidateConfig):
                             dataset_class = VideoFrameDataset
+                            frame_geometry = dict(video_geometry)
+                            if stage == "action" and "video_stride" not in common:
+                                frame_geometry["video_stride"] = geometry.video_stride
                             kwargs = dict(
                                 **common,
                                 labels=source.get("labels"),
-                                **config.get("geometry", {}),
+                                **frame_geometry,
                                 subtask_mode=subtask_mode,
-                                **sample_options,
+                                **video_sample_options,
                             )
                         else:
                             dataset_class = VideoDataset
-                            kwargs = dict(**common, **config.get("geometry", {}), **sample_options)
+                            kwargs = dict(**common, **video_geometry, **video_sample_options)
                     tasks.append((dataset_class, kwargs))
                     subset_number += 1
                 for i, subset in enumerate(pool.imap(_build_subset, tasks)):
                     subset.tokenize = tokenize
                     subset.prompt_formatter = prompt_formatter
-                    if stage == "action":
+                    if source_stage == "action":
                         subset.processor = subset_processors[i]
                     subsets.append(subset)
                     progress.update(1)
