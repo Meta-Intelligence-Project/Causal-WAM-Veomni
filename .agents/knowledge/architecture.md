@@ -179,7 +179,23 @@ errors propagate through the evaluator's existing cross-rank synchronization. Re
 VAE/model loss and gradient parity for frame samples still require verification.
 See `docs/data/causal_cosmos3/frame_dataset.md` for the contract.
 
-Causal Cosmos3 inference uses the training source-FPS override from
+Edge action and video samples optionally tokenize their window's first RGB image into
+the UND prefix (`data.sample.use_und_image`). Enabling this requires
+`model.condition_model_cfg.use_und_image`. Both default to false. With the
+model switch enabled, the condition model loads the frozen Edge vision tower
+and projector when it first receives image pixels in `get_condition()`. Packing
+aligns the features and spatial mRoPE to the UND rows consumed by the backbone.
+Legacy and frame-anchor datasets select the first frame of the actual sampled window.
+Both stages require `tokenize(prompt, image=...)` callbacks returning a dictionary
+of token IDs and image metadata; without images the image fields are `None`.
+
+Causal Cosmos3 inference's optional `use_und_image` path
+shares the training prompt processor and frozen Edge vision encoder. Each
+rollout keeps its initial UND token IDs, image positions and projected features
+fixed, including CFG's negative branch, while GEN video history slides. UND
+conditions are rebuilt for each new pipeline request. `processor_path` points
+to the complete processor root; `vision_encoder_path` defaults to it.
+Inference uses the training source-FPS override from
 `meta/episodes.jsonl` for prompts and mRoPE. Its `ops_implementation` mapping
 must match training as well: switching BF16 RoPE/RMSNorm between eager and
 `torch_npu` changes predictions, even with identical prepared input tensors.

@@ -5,6 +5,7 @@ import math
 import sys
 from pathlib import Path
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -32,6 +33,11 @@ from veomni.utils.device import IS_NPU_AVAILABLE
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+def text_condition(prompt, *, image=None):
+    assert image is None
+    return dict(text_token_ids=[1, 2], und_pixels=None, und_grid=None, und_image_start=None)
 
 
 class ConstantVelocity(torch.nn.Module):
@@ -191,7 +197,7 @@ def test_pipeline_inherits_distilled_schedule_and_records_effective_guidance(ove
     if override:
         options["fixed_step_sampler_config"] = dict(t_list=[0.75], sample_type="sde")
     config = dict(source=source, sampling=options)
-    pipe = CausalCosmos3Pipeline(model, None, processor, lambda text: [1, 2], config)
+    pipe = CausalCosmos3Pipeline(model, None, processor, text_condition, config)
     expected = options["fixed_step_sampler_config"] if override else model.config.fixed_step_sampler_config
     assert pipe.sampling_options["fixed_step_sampler_config"] == expected
     assert pipe.config["sampling"]["fixed_step_sampler_config"] == expected
@@ -209,24 +215,37 @@ def test_cli_forwards_sampling_extensions_and_exports_resolved_config(tmp_path, 
     _, processor, source = feedback_fixture()
     path = tmp_path / "inference.yaml"
     path.write_text(
-        yaml.safe_dump(dict(device="mock_device", source=source, sampling=dict(normalize_cfg=not normalize)))
+        yaml.safe_dump(
+            dict(
+                device="mock_device",
+                source=source,
+                use_und_image=not normalize,
+                sampling=dict(normalize_cfg=not normalize),
+            )
+        )
     )
     saved = {}
     devices = []
+    und_text = "<|im_start|>user\nmove<|im_end|><|vision_start|>"
+    decode = Mock(return_value=und_text)
 
     def build(checkpoint, config):
-        pipe = CausalCosmos3Pipeline(ConstantVelocity(), None, processor, lambda text: [1, 2], config)
+        pipe = CausalCosmos3Pipeline(ConstantVelocity(), None, processor, text_condition, config)
         pipe.last_input_identity = {}
         pipe.loading_report = {}
+        pipe.prompt_processor = SimpleNamespace(tokenizer=SimpleNamespace(decode=decode))
         pipe.rollout = lambda **kwargs: SimpleNamespace(
-            semantics="test", actions=torch.zeros(3, 55), video=torch.zeros(3, 1, 32, 32)
+            semantics="test",
+            actions=torch.zeros(3, 55),
+            video=torch.zeros(3, 1, 32, 32),
+            und_input_ids=torch.tensor([1, 2]),
         )
         return pipe
 
     monkeypatch.setitem(sys.modules, "torch_npu", SimpleNamespace())
     monkeypatch.setattr(torch, "npu", SimpleNamespace(set_device=devices.append), raising=False)
     monkeypatch.setattr(inference.CausalCosmos3Pipeline, "from_pretrained", staticmethod(build))
-    monkeypatch.setattr(inference, "save_result", lambda result, output, **kwargs: saved.update(kwargs["config"]))
+    monkeypatch.setattr(inference, "save_result", lambda result, output, **kwargs: saved.update(kwargs))
     monkeypatch.setattr(
         sys,
         "argv",
@@ -248,6 +267,7 @@ def test_cli_forwards_sampling_extensions_and_exports_resolved_config(tmp_path, 
             "200",
             "800",
             "--normalize-cfg" if normalize else "--no-normalize-cfg",
+            "--use-und-image" if normalize else "--no-use-und-image",
             "--fixed-step-sigmas",
             "0.999",
             "0.5",
@@ -257,9 +277,13 @@ def test_cli_forwards_sampling_extensions_and_exports_resolved_config(tmp_path, 
     )
     cli.main()
     assert devices == ["mock_device"]
+    decode.assert_called_once_with([1, 2], skip_special_tokens=False, clean_up_tokenization_spaces=False)
+    assert saved["und_text"] == und_text
+    saved = saved["config"]
     assert saved["sampling"]["guidance"] == 1
     assert saved["sampling"]["guidance_interval"] == [200, 800]
     assert saved["sampling"]["normalize_cfg"] is normalize
+    assert saved["use_und_image"] is normalize
     assert saved["sampling"]["fixed_step_sampler_config"] == dict(t_list=[0.999, 0.5], sample_type="sde")
 
 
@@ -531,7 +555,7 @@ def test_rollout_uses_decoded_pixels_and_final_valid_absolute_action(monkeypatch
     monkeypatch.setattr(inference_module, "sample_block", controlled)
     dummy = ConstantVelocity()
     pipe = CausalCosmos3Pipeline(
-        dummy, VAE(), processor, lambda prompt: [1, 2], dict(source=source, sampling=dict(history=history))
+        dummy, VAE(), processor, text_condition, dict(source=source, sampling=dict(history=history))
     )
     result = rollout(pipe, initial)
     count, context_limit = (horizon + 31) // 32, (history + 1) // 2
@@ -585,7 +609,7 @@ def test_teacher_forcing_uses_measured_next_block_history_and_state(monkeypatch,
         source=source,
         processor=processor,
         geometry=Geometry(),
-        tokenize=lambda prompt: [1],
+        tokenize=text_condition,
         caption="move",
         fps=30,
         task=task,
@@ -610,9 +634,10 @@ def test_teacher_forcing_uses_measured_next_block_history_and_state(monkeypatch,
 
     monkeypatch.setattr(inference_module, "sample_block", controlled)
     pipe = CausalCosmos3Pipeline(
-        ConstantVelocity(), VAE(), processor, lambda prompt: [1], dict(source=source, sampling=dict(history=1))
+        ConstantVelocity(), VAE(), processor, text_condition, dict(source=source, sampling=dict(history=1))
     )
     result = teacher_forcing(pipe, sample)
+    torch.testing.assert_close(result.und_input_ids, sample["text_token_ids"])
     assert seen == [0, 1]
     assert [record["anchor"][0] for record in result.blocks] == [2, 70]
     assert all(record["padded_action_steps"] == record["temporal_padding_frames"] == 0 for record in result.blocks)
@@ -635,7 +660,7 @@ def test_feedback_does_not_require_or_interpret_unit_labels(units):
 @pytest.mark.parametrize("change", ["mask", "mapping"])
 def test_invalid_feedback_contract_is_rejected(change):
     initial, processor, source = feedback_fixture()
-    pipe = CausalCosmos3Pipeline(ConstantVelocity(), None, processor, lambda text: [1], dict(source=source))
+    pipe = CausalCosmos3Pipeline(ConstantVelocity(), None, processor, text_condition, dict(source=source))
     if change == "mask":
         initial.action_mask[1] = True
     if change == "mapping":
@@ -701,6 +726,126 @@ def test_real_cfg_uses_distinct_text_without_changing_known_first_frame():
     torch.testing.assert_close(guided["video_latents"][:, 0], sample["video_latents"][:, 0], atol=0, rtol=0)
 
 
+@pytest.mark.parametrize("use_und_image", [False, True])
+@pytest.mark.parametrize("guidance", [1.0, 2.0])
+def test_rollout_freezes_initial_und_across_sliding_history_and_resets_each_request(
+    monkeypatch, use_und_image, guidance
+):
+    import veomni.models.diffusers.causal_cosmos3.inference as inference
+    from veomni.models.diffusers.causal_cosmos3.cosmos3_core.vision_encoder import EdgeVisionEncoder
+
+    initial, processor, source = feedback_fixture(horizon=96)
+    tokenized, vision_calls, loads, histories, conditions = [], [], [], [], []
+
+    def tokenize(prompt, *, image=None):
+        tokenized.append((prompt, None if image is None else image.clone()))
+        negative = prompt == "negative"
+        return dict(
+            text_token_ids=[1, 2, 3, 4] if negative else [1, 2, 3],
+            und_pixels=image.float().mean().reshape(1, 1) if image is not None else None,
+            und_grid=(1, 1) if image is not None else None,
+            und_image_start=(2 if negative else 1) if image is not None else None,
+        )
+
+    class Vision:
+        def encode_pack(self, samples):
+            assert not torch.is_grad_enabled()
+            output = dict(samples[0])
+            pixels = output.pop("und_pixels")
+            vision_calls.append(pixels.clone())
+            output["und_image_features"] = pixels.repeat(1, 8)
+            return [output]
+
+    def load(root, device, dtype):
+        loads.append(root)
+        return Vision()
+
+    class VAE:
+        def encode_pack(self, samples):
+            sample = samples[0]
+            histories.append(sample["video"][:, 0].clone())
+            return [{**sample, "video_latents": torch.zeros(2, 1 + (sample["video"].shape[1] - 1) // 4, 2, 2)}]
+
+        def decode(self, latents):
+            return torch.full((3, 1 + (latents.shape[1] - 1) * 4, 32, 32), 77, dtype=torch.uint8)
+
+    def predict(model, sample, block, *, negative_condition, **kwargs):
+        conditions.append((sample.copy(), negative_condition))
+        assert sample["token_length"] == sum(
+            Geometry()
+            .token_layout(len(sample["action"]), *sample["image_size"], len(sample["text_token_ids"]))
+            .values()
+        )
+        return dict(video_latents=sample["video_latents"], action=sample["action"], seeds={})
+
+    monkeypatch.setattr(EdgeVisionEncoder, "from_checkpoint", staticmethod(load))
+    monkeypatch.setattr(inference, "sample_block", predict)
+    pipe = CausalCosmos3Pipeline(
+        ConstantVelocity(),
+        VAE(),
+        processor,
+        tokenize,
+        dict(
+            source=source,
+            processor_path="edge-root",
+            use_und_image=use_und_image,
+            sampling=dict(history=1, guidance=guidance, negative_prompt="negative"),
+        ),
+    )
+    for marker in (10, 25):
+        initial.image.fill_(marker)
+        initial.caption = f"move {marker}"
+        result = rollout(pipe, initial)
+        assert histories[-3].eq(marker).all() and histories[-1].eq(77).all()
+        positive = conditions[-3][0]
+        torch.testing.assert_close(result.und_input_ids, positive["text_token_ids"])
+        for sample, negative in conditions[-3:]:
+            assert sample["text_token_ids"] is positive["text_token_ids"]
+            if use_und_image:
+                assert sample["und_image_features"] is positive["und_image_features"]
+                assert sample["und_image_features"].eq(marker).all()
+            if guidance == 1:
+                assert negative is None
+            elif use_und_image:
+                assert negative["und_image_features"] is positive["und_image_features"]
+                assert negative["und_image_start"] == 2 and sample["und_image_start"] == 1
+    assert len(tokenized) == (2 if guidance == 1 else 4)
+    assert len(vision_calls) == (2 if use_und_image else 0)
+    assert loads == (["edge-root"] if use_und_image else [])
+    if use_und_image:
+        assert [int(image[0, 0, 0]) for _, image in tokenized] == ([10, 25] if guidance == 1 else [10, 10, 25, 25])
+
+
+def test_image_cfg_packs_each_branch_positions_and_shared_features_with_real_model():
+    sample = payload_sample("policy", actions=32)
+    config = tiny_config()
+    recorded = []
+
+    class RecordedModel(Cosmos3Model):
+        def forward(self, **inputs):
+            recorded.append((inputs["und_image_rows"].clone(), inputs["und_image_features"].clone()))
+            return super().forward(**inputs)
+
+    with ops_config_scope(eager_ops_config()):
+        model = RecordedModel(config).eval()
+    features = torch.randn(2, config.hidden_size)
+    sample["token_length"] += 4 - len(sample["text_token_ids"])
+    sample.update(
+        text_token_ids=torch.tensor([1, 2, 2, 3]), und_grid=(1, 2), und_image_start=1, und_image_features=features
+    )
+    negative = dict(
+        text_token_ids=torch.tensor([0, 1, 2, 2, 3]), und_grid=(1, 2), und_image_start=2, und_image_features=features
+    )
+    generated = sample_block(model, sample, 0, steps=2, guidance=2, negative_condition=negative)
+    assert torch.isfinite(generated["action"]).all()
+    assert [rows.tolist() for rows, _ in recorded] == [[1, 2], [2, 3]] * 2
+    for _, packed in recorded:
+        torch.testing.assert_close(packed, features)
+    assert sample["und_image_start"] == 1
+    with pytest.raises(ValueError, match="complete negative_condition"):
+        sample_block(model, sample, 0, guidance=2, negative_text_ids=torch.tensor([0]))
+
+
 def test_one_frame_output_records_exact_fps_timestamps_and_physical_actions(tmp_path):
     import json
 
@@ -729,6 +874,7 @@ def test_one_frame_output_records_exact_fps_timestamps_and_physical_actions(tmp_
         config=dict(source=dict(position_unit="mm")),
         checkpoint=tmp_path / "ckpt",
         identity={},
+        und_text="<|im_start|>user\nmove<|im_end|>",
     )
     with av.open(str(output / "generated.mp4")) as container:
         assert float(container.streams.video[0].average_rate) == 6.25
@@ -738,6 +884,8 @@ def test_one_frame_output_records_exact_fps_timestamps_and_physical_actions(tmp_
         np.testing.assert_array_equal(stored["action_timestamps"], result.action_timestamps.numpy())
         assert stored["actions"].shape[0] == 3
     run = json.loads((output / "run.json").read_text())
+    assert run["und_text"] == "<|im_start|>user\nmove<|im_end|>"
+    assert "und_input_ids" not in run
     assert run["video_fps"] == 6.25 and run["valid_actions"] == 3
     assert run["identity"]["preprocessing"]["canvas"] == [32, 32]
     assert (output / "actions.svg").stat().st_size > 0

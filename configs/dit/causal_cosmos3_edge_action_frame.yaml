@@ -14,6 +14,7 @@ model:
     weight_loading:
       skip_patterns: ["audio_*", "action_*"]
   condition_model_cfg:
+    use_und_image: false
     attention_backend: npu_tnd
   ops_implementation:
     attn_implementation: eager
@@ -56,6 +57,7 @@ data:
     max_blocks: 4  # 相当于每次取 max_blocks * actions_per_block帧
     anchor_stride: 1 # 每条episode按照stride来采样
   sample:
+    use_und_image: false
     mode: policy
     full_history: true
     subtask_mode: subtask_concat  # choices: task, subtask_concat, subtask_single.

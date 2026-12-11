@@ -11,7 +11,6 @@ from typing import Literal
 
 import numpy as np
 import pyarrow.parquet as pq
-import torch
 from torch.utils.data import Dataset, get_worker_info
 
 from ..readers.lerobot import (
@@ -29,6 +28,7 @@ from ..readers.lerobot import (
 from ..transforms.color_jitter import ColorJitterConfig, jitter_video
 from ..transforms.layout import VIEW_ROLES, camera_layout, format_prompt, resolve_camera_roles, view_description
 from ..transforms.processing import Geometry, num_valid_video_latents, video_token_layout
+from ..transforms.tokenization import prepare_prompt_condition
 from .dataset import MODES
 
 
@@ -95,6 +95,7 @@ class LeRobotFrameDataset(Dataset, ABC):
         episodes=None,
         prompt_formatter=None,
         video=True,
+        use_und_image=False,
         color_jitter=None,
         labels=None,
         video_stride=4,
@@ -125,6 +126,9 @@ class LeRobotFrameDataset(Dataset, ABC):
         self.source, self.tokenize = source, tokenize
         self.resolution, self.viewpoint = str(resolution), viewpoint
         self.decode_threads, self.tolerance_s, self.video = decode_threads, tolerance_s, video
+        if use_und_image and not video:
+            raise ValueError("use_und_image requires video=True to decode the window's first frame")
+        self.use_und_image = use_und_image
         self.prompt_formatter = prompt_formatter
         if viewpoint not in VIEW_ROLES:
             raise ValueError(f"Unsupported viewpoint: {viewpoint}")
@@ -386,23 +390,25 @@ class LeRobotFrameDataset(Dataset, ABC):
                 window, queries, tolerance_s=self.tolerance_s, decode_threads=self.decode_threads
             )
 
-    def prepare_sample(self, sample):
+    def prepare_sample(self, sample, *, augment_video=False):
         """Format the completed sample; tokenize only when a callback is supplied."""
         prompt = (self.prompt_formatter or format_prompt)(sample)
         if not isinstance(prompt, str) or not prompt.strip():
             raise ValueError("A nonempty task prompt is required")
+        if augment_video and "video" in sample:
+            sample["video"] = jitter_video(
+                sample["video"], sample["window"].cameras, self.color_jitter.sample_factors()
+            )
         sample["prompt"] = prompt
         if self.tokenize is not None:
-            ids = torch.as_tensor(self.tokenize(prompt), dtype=torch.long)
-            if ids.ndim != 1:
-                raise ValueError("tokenize must return a 1D sequence, including final special tokens")
-            sample["text_token_ids"] = ids
+            sample["und_image"] = sample["video"][:, 0] if self.use_und_image else None
+            sample.update(prepare_prompt_condition(self.tokenize, prompt, image=sample["und_image"]))
         return sample
 
-    def make_sample(self, index):
+    def make_sample(self, index, *, augment_video=False):
         """Return video data and text without model-dependent length alignment."""
         sample = self.read_sample(index)
-        return self.prepare_sample(sample)
+        return self.prepare_sample(sample, augment_video=augment_video)
 
     def __getitem__(self, index):
         length = len(self)
@@ -411,11 +417,9 @@ class LeRobotFrameDataset(Dataset, ABC):
             row, anchor = self.locate(index)
             episode = int(self.episodes["episode_index"][row])
             try:
-                sample = self.make_sample(index)
-                if self.color_jitter.active and "video" in sample:
-                    factors = self.color_jitter.sample_factors()
-                    sample["video"] = jitter_video(sample["video"], sample["window"].cameras, factors)
-                return sample
+                if self.color_jitter.active:
+                    return self.make_sample(index, augment_video=True)
+                return self.make_sample(index)
             except EmptyTemporalSampleError:
                 pass
             except Exception as error:
@@ -474,6 +478,7 @@ class ActionFrameDataset(LeRobotFrameDataset):
         episodes=None,
         prompt_formatter=None,
         video=True,
+        use_und_image=False,
         color_jitter=None,
         labels=None,
         video_stride=None,
@@ -522,6 +527,7 @@ class ActionFrameDataset(LeRobotFrameDataset):
             episodes=episodes,
             prompt_formatter=prompt_formatter,
             video=video,
+            use_und_image=use_und_image,
             color_jitter=color_jitter,
             labels=labels,
             video_stride=self.geometry.video_stride if video_stride is None else video_stride,
@@ -545,7 +551,7 @@ class ActionFrameDataset(LeRobotFrameDataset):
         window.max_blocks = self.candidates.max_blocks
         return window
 
-    def make_sample(self, index, *, mode=None, history=None):
+    def make_sample(self, index, *, mode=None, history=None, augment_video=False):
         if self.processor is None or not callable(self.tokenize):
             raise ValueError("Prepared action samples require processor and tokenize; use read_sample for raw data")
         if mode is not None and mode not in MODES:
@@ -569,7 +575,7 @@ class ActionFrameDataset(LeRobotFrameDataset):
             conditioning_fps_action=sample["source_fps"],
             template_id=self.processor.template.template_id,
         )
-        sample = self.prepare_sample(sample)
+        sample = self.prepare_sample(sample, augment_video=augment_video)
         layout = self.geometry.token_layout(total, *sample["image_size"], len(sample["text_token_ids"]))
         sample.update(
             token_layout=layout,
@@ -639,7 +645,7 @@ class VideoFrameDataset(LeRobotFrameDataset):
         window.max_blocks = self.candidates.max_blocks
         return window
 
-    def make_sample(self, index, *, history=None):
+    def make_sample(self, index, *, history=None, augment_video=False):
         if not callable(self.tokenize):
             raise ValueError("Prepared video samples require tokenize; use read_sample for raw data")
         if history is not None and (type(history) is not int or history < 1):
@@ -657,7 +663,7 @@ class VideoFrameDataset(LeRobotFrameDataset):
             num_valid_video_latents=num_valid_video_latents(total, window.video_stride, self.temporal_compression),
         )
         self._decode_sample_video(sample, total)
-        sample = self.prepare_sample(sample)
+        sample = self.prepare_sample(sample, augment_video=augment_video)
         layout = video_token_layout(
             total // window.video_stride + 1,
             *sample["image_size"],

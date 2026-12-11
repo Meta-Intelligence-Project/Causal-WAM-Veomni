@@ -59,6 +59,7 @@ class CausalCosmos3ConditionModel(PreTrainedModel):
         # meta_init is the offline runtime's convention; neither mode loads VAE
         # weights until raw video encoding is actually requested.
         self.video_vae = None
+        self.vision_encoder = None
 
     @property
     def device(self):
@@ -73,6 +74,8 @@ class CausalCosmos3ConditionModel(PreTrainedModel):
         """Encode one list of raw samples; retain CPU indexes and sample metadata."""
         if not samples:
             raise ValueError("A nonempty pack is required")
+        if not self.config.use_und_image and any(sample.get("und_pixels") is not None for sample in samples):
+            raise ValueError("Samples with und_pixels require model.condition_model_cfg.use_und_image=true")
         if self.video_vae is None:
             from ..cosmos3_core.vae import Cosmos3VideoVAE
 
@@ -80,7 +83,20 @@ class CausalCosmos3ConditionModel(PreTrainedModel):
                 raise ValueError("get_condition requires condition config vae_path")
             self.video_vae = Cosmos3VideoVAE(self.config.vae_path, device=self.device, dtype=self.dtype)
             self.video_vae.eval().requires_grad_(False)
-        return {"samples": self.video_vae.encode_pack(samples)}
+        samples = self.video_vae.encode_pack(samples)
+        if any(sample.get("und_pixels") is not None for sample in samples):
+            if self.vision_encoder is None:
+                from ..cosmos3_core.vision_encoder import EdgeVisionEncoder
+
+                if self.config.vision_encoder_path is None:
+                    raise ValueError(
+                        "Encoding UND images requires vision_encoder_path to point to the Edge checkpoint root"
+                    )
+                self.vision_encoder = EdgeVisionEncoder.from_checkpoint(
+                    self.config.vision_encoder_path, self.device, self.dtype
+                )
+            samples = self.vision_encoder.encode_pack(samples)
+        return {"samples": samples}
 
     @torch.no_grad()
     def process_condition(self, samples):

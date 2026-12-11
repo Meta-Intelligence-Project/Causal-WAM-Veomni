@@ -151,6 +151,10 @@ class CausalCosmos3Trainer(DiTTrainer):
         if stage not in ("action", "video"):
             raise ValueError("Cosmos3 data stage must be action or video")
         condition_options = args.model.condition_model_cfg
+        data_uses_image = self.dataset_config.get("sample", {}).get("use_und_image", False)
+        model_uses_image = condition_options.get("use_und_image", False)
+        if data_uses_image and not model_uses_image:
+            raise ValueError("data.sample.use_und_image=true requires model.condition_model_cfg.use_und_image=true")
         if "stage" in condition_options and condition_options["stage"] != stage:
             raise ValueError("Condition stage must match the data stage")
         # Check the effective architecture, including JSON defaults and YAML
@@ -376,7 +380,7 @@ class CausalCosmos3Validator:
                     data=config,
                     condition=condition_config,
                     model=self.runtime.model.config.to_dict(),
-                    tokenizer_path=trainer.args.model.tokenizer_path,
+                    processor_path=trainer.args.model.processor_path,
                 )
             )
         )

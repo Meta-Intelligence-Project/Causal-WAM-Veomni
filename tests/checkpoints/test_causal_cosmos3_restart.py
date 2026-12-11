@@ -72,7 +72,13 @@ def test_cosmos3_installs_its_own_callback(monkeypatch):
         self.base = base
 
     monkeypatch.setattr(DiTTrainer, "__init__", init_parent)
-    trainer = CausalCosmos3Trainer(object(), dataset_config={}, tokenize=lambda prompt: [1])
+    trainer = CausalCosmos3Trainer(
+        object(),
+        dataset_config={},
+        tokenize=lambda prompt, *, image=None: dict(
+            text_token_ids=[1], und_pixels=None, und_grid=None, und_image_start=None
+        ),
+    )
     assert isinstance(trainer.base.global_state_callback, CausalCosmos3GlobalStateCallback)
     assert base._callbacks == [other, base.global_state_callback]
     assert base.global_state_callback.trainer is base

@@ -10,6 +10,7 @@ import pyarrow.parquet as pq
 import torch
 
 from ..transforms.layout import VIEW_ROLES, camera_layout, format_prompt, resolve_camera_roles, view_description
+from ..transforms.tokenization import prepare_prompt_condition
 from .lerobot import ActionColumns, decode_camera, plan_window, read_info, read_metadata, read_rows, read_window
 
 
@@ -97,7 +98,21 @@ def task_caption(root, task_index):
     return ""
 
 
-def make_sample(raw, *, source, processor, geometry, tokenize, caption, fps, task, history, camera_presence=None):
+def make_sample(
+    raw,
+    *,
+    source,
+    processor,
+    geometry,
+    tokenize,
+    caption,
+    fps,
+    task,
+    history,
+    camera_presence=None,
+    use_und_image=False,
+    prompt_condition=None,
+):
     """Use the training transform/prompt/token geometry with explicit inference tasks."""
     if task not in ("policy", "forward_dynamics", "inverse_dynamics") or history < 1:
         raise ValueError("An explicit task and positive history are required")
@@ -132,7 +147,10 @@ def make_sample(raw, *, source, processor, geometry, tokenize, caption, fps, tas
         additional_view_description=view_description(viewpoint, camera_presence),
     )
     sample["prompt"] = format_prompt(sample)
-    sample["text_token_ids"] = torch.as_tensor(tokenize(sample["prompt"]), dtype=torch.long)
+    if prompt_condition is None:
+        image = sample["video"][:, 0] if use_und_image else None
+        prompt_condition = prepare_prompt_condition(tokenize, sample["prompt"], image=image)
+    sample.update(prompt_condition)
     sample["token_length"] = sum(
         geometry.token_layout(len(sample["action"]), *sample["image_size"], len(sample["text_token_ids"])).values()
     )
@@ -143,7 +161,19 @@ def make_sample(raw, *, source, processor, geometry, tokenize, caption, fps, tas
 
 
 def read_teacher_window(
-    root, episode, start, horizon, *, source, processor, geometry, tokenize, task, history, prompt=None
+    root,
+    episode,
+    start,
+    horizon,
+    *,
+    source,
+    processor,
+    geometry,
+    tokenize,
+    task,
+    history,
+    prompt=None,
+    use_und_image=False,
 ):
     window, fps, preprocessing = episode_window(root, episode, start, horizon, source, geometry)
     raw = read_window(window)
@@ -158,6 +188,7 @@ def read_teacher_window(
         fps=fps,
         task=task,
         history=history,
+        use_und_image=use_und_image,
     )
     sample["identity"] = dict(
         dataset=str(Path(root).resolve()), episode=episode, start=start, preprocessing=preprocessing
@@ -168,7 +199,7 @@ def read_teacher_window(
 
 
 def validate_feedback(source, processor, geometry, state_mask, action_mask):
-    """Require complete, matching feedback channels independently of dataset columns."""
+    """Require compatible geometry and complete, matching feedback channels."""
     identity = list(range(processor.template.width))
     state_mapping = identity if processor.state_mapping is None else list(processor.state_mapping)
     action_mapping = identity if processor.action_mapping is None else list(processor.action_mapping)

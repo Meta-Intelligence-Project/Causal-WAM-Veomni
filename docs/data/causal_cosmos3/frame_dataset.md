@@ -43,7 +43,12 @@ cameras:
 ## 直接读取与样本处理
 
 ```python
+from functools import partial
+
 from veomni.data.causal_cosmos3 import ActionFrameDataset, ActionProcessor, FrameCandidateConfig
+from veomni.data.causal_cosmos3.transforms.tokenization import build_prompt_processor, tokenize_prompt
+
+encode = partial(tokenize_prompt, processor=build_prompt_processor("/path/to/Cosmos3-Edge"))
 
 dataset = ActionFrameDataset(
     "/path/to/lerobot_v3",
@@ -51,7 +56,7 @@ dataset = ActionFrameDataset(
     viewpoint="concat_view",
     candidates=FrameCandidateConfig(max_blocks=4, anchor_stride=1),
     processor=ActionProcessor("/path/to/measured_block_statistics.json"),
-    tokenize=tokenize_prompt,  # 实际训练 tokenizer 的回调
+    tokenize=encode,
     mode="policy",
 )
 raw = dataset.read_sample(0)
@@ -60,7 +65,7 @@ sample = dataset.make_sample(0, mode="policy", history=9)
 
 `processor=None` 时可以使用 `read_sample` 检查原始 action/state，不能生成处理后样本。`ActionProcessor(None)` 可用于未归一化的数据检查；配置构建 action 样本要求实测统计量。`tokenize` 在原始检查中可选，处理后样本要求显式回调。
 
-Action/Video frame 数据类都支持 `color_jitter`，训练配置放在 `data.color_jitter`，参数见[颜色增强配置](../../usage/causal_cosmos3_training.md)。`dataset[index]` 在完成样本处理后，对所有帧和相机使用同一组颜色参数；`read_sample`、`make_sample` 和模型验证直接读取原图。未配置时关闭增强。
+Action/Video frame 数据类都支持 `color_jitter`，训练配置放在 `data.color_jitter`，参数见[颜色增强配置](../../usage/causal_cosmos3_training.md)。`dataset[index]` 在图像 token 化前，对所有帧和相机使用同一组颜色参数；`read_sample`、`make_sample` 和模型验证直接读取原图。未配置时关闭增强。开启 `data.sample.use_und_image` 和 `model.condition_model_cfg.use_und_image` 后，UND 读取实际窗口首帧（`window.anchor - window.past`），与送入 VAE 的第一帧共用增强结果。
 
 ## 接口职责
 
@@ -75,7 +80,7 @@ Action/Video frame 数据类都支持 `color_jitter`，训练配置放在 `data.
 | [`read_validation_episode(index)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L248) | 验证 worker 每个 episode 调用一次；index 是该 episode 的候选编号，返回必要列的 NumPy 数组，供 validate_candidate 复用，任务结束释放。 |
 | [`validate_candidate(index, episode_data)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L259) | 框架提供的完整块候选校验入口，由验证 worker 调用，Action/Video 共用；episode_data 是同一 episode 经 read_validation_episode 读取的 NumPy 列数组。成功返回 None；无法成块抛 EmptyTemporalSampleError，其他数据错误传播。不构造 caption 或样本张量。 |
 | [`read_sample(index, *, video=None)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L325) | Action/Video 共用的原始 payload 接口，返回与训练相同的完整块、时间 mask、时间戳和窗口 caption。默认遵循实例 video 设置，也可显式跳过解码；不单独配置检查窗口。 |
-| [`prepare_sample(sample)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L389) | 只生成 prompt 并按需 tokenize；元数据已由 read_sample 一次写入。由基类及两个子类的 make_sample 调用。 |
+| [`prepare_sample(sample)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L389) | 生成 prompt，训练时按配置增强视频，并按需编码文本与窗口首帧；元数据已由 read_sample 一次写入。由基类及两个子类的 make_sample 调用。 |
 | [`_decode_sample_video(sample, real_intervals)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L379) | 基类提供处理后视频解码。子类传入实际窗口时间轴和有效帧间隔数，查询按 window.video_stride 抽取，写回 sample.video。由两个子类的 make_sample 调用。 |
 | [`select_history(num_latents, *, explicit=None, rng=None)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L435) | 基类提供 latent 帧单位的 history 选择。显式值和 full_history 不抽随机数，否则使用传入 RNG 或按需初始化实例 RNG；由两个子类的 make_sample 调用。 |
 | [`state_dict()` / `load_state_dict(state)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L446) | 基类统一保存、恢复实例 RNG，返回含 rng 的字典；由外层 Dataset wrapper 转发调用。 |
@@ -156,7 +161,7 @@ dataset = VideoFrameDataset(
     candidates=FrameCandidateConfig(max_blocks=4, anchor_stride=1),
     latent_block_size=2,
     temporal_compression=4,
-    tokenize=tokenize_prompt,
+    tokenize=encode,  # 复用上例的 processor 回调
     full_history=False,
     history_range=(1, 32),
 )

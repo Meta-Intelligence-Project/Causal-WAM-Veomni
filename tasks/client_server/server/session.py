@@ -102,6 +102,7 @@ class CausalInferenceSession:
     def _reset_context(self, step):
         self.encoder.reset()
         self.latents = None
+        self.positive_condition = self.negative_condition = None
         self.segment_block = 0
         self.segment_start_step = step
 
@@ -201,11 +202,27 @@ class CausalInferenceSession:
             if observed.shape[1] != expected_latents:
                 raise ValueError(f"Expected {expected_latents} observed latents, got {observed.shape[1]}")
             self.latents = observed if self.latents is None else torch.cat((self.latents, observed), dim=1)
-            sample, block = observation_sample(self.pipe, initial, self.latents, history_blocks=self.history_latents)
+            sample, block = observation_sample(
+                self.pipe,
+                initial,
+                self.latents,
+                history_blocks=self.history_latents,
+                prompt_condition=self.positive_condition,
+            )
+            if self.positive_condition is None:
+                self.positive_condition, self.negative_condition = self.pipe.prepare_und_conditions(sample)
+            sample.pop("video")
+            sample.pop("und_pixels", None)
+            sample.update(self.positive_condition)
             if block != self.segment_block:
                 raise ValueError("Observation history and segment position disagree")
             generated = sample_block(
-                self.pipe.model, sample, block, seed_block=self.revision, **self.pipe.sampling_options
+                self.pipe.model,
+                sample,
+                block,
+                seed_block=self.revision,
+                negative_condition=self.negative_condition,
+                **self.pipe.sampling_options,
             )
             action = self.pipe.processor.decode(
                 generated["action"][-self.size :].cpu(), state.expand(self.size, -1), self.adapter.action_mask

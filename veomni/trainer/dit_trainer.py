@@ -126,6 +126,10 @@ class DiTDataCollator(DataCollator):
 
 @dataclass
 class DiTModelArguments(ModelArguments):
+    processor_path: Optional[str] = field(
+        default=None,
+        metadata={"help": "Prompt processor path. Cosmos3 defaults to its complete pretrained checkpoint root."},
+    )
     condition_model_path: Optional[str] = field(
         default=None,
         metadata={"help": "Path to condition model."},

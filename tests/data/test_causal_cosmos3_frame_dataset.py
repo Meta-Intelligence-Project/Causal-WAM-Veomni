@@ -263,8 +263,8 @@ def single_rank(monkeypatch):
         monkeypatch.setattr(module, "get_parallel_state", lambda: state)
 
 
-def tokenize(text):
-    return [1, *text.encode(), 2]
+def tokenize(text, *, image=None):
+    return dict(text_token_ids=[1, *text.encode(), 2], und_pixels=None, und_grid=None, und_image_start=None)
 
 
 @pytest.fixture
@@ -576,8 +576,8 @@ def test_frame_factory_pool_matches_serial_samples(long_root, tmp_path_factory, 
         source["statistics"] = block_statistics()
     original = copy.deepcopy(cfg)
 
-    def local_tokenize(text):
-        return tokenize(text)
+    def local_tokenize(text, *, image=None):
+        return tokenize(text, image=image)
 
     def local_formatter(sample):
         return sample["caption"]
@@ -952,6 +952,38 @@ def test_prepared_action_uses_one_read_and_exact_bidirectional_video(long_root, 
     assert sample["states"].shape == (4, 55) and sample["caption"] == "second."
 
 
+@pytest.mark.parametrize("stage", ["action", "video"])
+def test_frame_und_uses_augmented_window_start(long_root, monkeypatch, stage):
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+    from veomni.data.causal_cosmos3.transforms.color_jitter import ColorJitterConfig
+
+    def decode(path, timestamps, output, **kwargs):
+        output[:] = np.rint(timestamps * 30).astype(np.uint8)[None, :, None, None]
+
+    def encode(prompt, *, image):
+        return dict(text_token_ids=[1, 2, 3], und_image_start=1, und_grid=(1, 1), und_pixels=image.clone())
+
+    monkeypatch.setattr(reader, "decode_into", decode)
+    monkeypatch.setattr(ColorJitterConfig, "sample_factors", lambda self: (0.5, 1, 1, 0))
+    factory = action_dataset if stage == "action" else video_dataset
+    ds = factory(
+        long_root,
+        tokenize=encode,
+        use_und_image=True,
+        video=True,
+        candidates=FrameCandidateConfig(max_blocks=2),
+        color_jitter=dict(enabled=True),
+    )
+    direct, training = ds.make_sample(69), ds[69]
+    window = direct["window"]
+    start = window.anchor - window.past
+    assert 0 < start < window.anchor
+    assert direct["und_pixels"].eq(start).all()
+    assert not torch.equal(direct["und_pixels"], training["und_pixels"])
+    torch.testing.assert_close(training["und_pixels"], training["video"][:, 0])
+    assert training["token_layout"]["text"] == len(training["text_token_ids"]) == 3
+
+
 def test_full_forward_window_has_33_video_frames(long_root, monkeypatch):
     import veomni.data.causal_cosmos3.readers.lerobot as reader
 
@@ -1259,7 +1291,7 @@ def test_frame_validation_runs_existing_model_evaluator(
         model_fwd_context=nullcontext(),
         validation_config=cfg,
         args=SimpleNamespace(
-            model=SimpleNamespace(tokenizer_path=None),
+            model=SimpleNamespace(processor_path=None),
             train=SimpleNamespace(
                 global_rank=0,
                 wandb=SimpleNamespace(enable=False),
@@ -1689,7 +1721,7 @@ def test_concat_subtask_caption_filters_edges_and_preserves_middle(long_root, st
         assert result["caption_kind"] == ("subtask" if expected else "task")
         assert result["video_frame_indices"] == list(range(0, len(ids), stride))
     assert expected_caption in sample["prompt"]
-    assert sample["text_token_ids"].tolist() == tokenize(sample["prompt"])
+    assert sample["text_token_ids"].tolist() == tokenize(sample["prompt"])["text_token_ids"]
     assert sample["token_layout"]["text"] == len(sample["text_token_ids"])
 
 
@@ -1942,7 +1974,7 @@ def test_validation_pool_preserves_indices_rng_and_parent_datasets(long_root, mo
     first._get_rng().integers(100, size=17)
     before = copy.deepcopy(first.state_dict())
     # Local callbacks are deliberately unpicklable; fork workers inherit them without IPC.
-    first.tokenize = lambda text: tokenize(text)
+    first.tokenize = lambda text, *, image=None: tokenize(text, image=image)
     built = SimpleNamespace(datasets=[second, first])
     monkeypatch.setattr(validation, "get_context", mp.get_context)
     children = {child.pid for child in mp.active_children()}

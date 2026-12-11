@@ -23,6 +23,7 @@ from ..transforms.layout import (
     view_description,
 )
 from ..transforms.processing import Geometry, num_valid_video_latents, video_token_layout
+from ..transforms.tokenization import prepare_prompt_condition
 
 
 logger = logging.getLogger(__name__)
@@ -82,6 +83,7 @@ class LeRobotDataset(Dataset, ABC):
         candidates=None,
         seed=0,
         rank=0,
+        use_und_image=False,
         full_history=True,
         history_range=(1, 32),
         decode_threads=1,
@@ -103,6 +105,9 @@ class LeRobotDataset(Dataset, ABC):
             raise ValueError("Invalid history_range")
         self.full_history, self.history_range = full_history, history_range
         self.decode_threads, self.tolerance_s, self.video = decode_threads, tolerance_s, video
+        if use_und_image and not video:
+            raise ValueError("use_und_image requires video=True to decode the window's first frame")
+        self.use_und_image = use_und_image
         self.prompt_formatter = prompt_formatter
         if viewpoint not in VIEW_ROLES:
             raise ValueError(f"Unsupported viewpoint: {viewpoint}")
@@ -256,11 +261,9 @@ class LeRobotDataset(Dataset, ABC):
 
     def __getitem__(self, index, **options):
         try:
-            sample = self.make_sample(index, **options)
-            if self.color_jitter.active and "video" in sample:
-                factors = self.color_jitter.sample_factors()
-                sample["video"] = jitter_video(sample["video"], sample["window"].cameras, factors)
-            return sample
+            if self.color_jitter.active:
+                options["augment_video"] = True
+            return self.make_sample(index, **options)
         except (MemoryError, torch.OutOfMemoryError):
             raise
         except Exception as error:
@@ -301,7 +304,7 @@ class LeRobotDataset(Dataset, ABC):
         rng = self._get_rng() if rng is None else rng
         return int(rng.integers(self.history_range[0], self.history_range[1] + 1))
 
-    def prepare_sample(self, sample, *, index, caption, source_fps):
+    def prepare_sample(self, sample, *, index, caption, source_fps, augment_video=False):
         """Attach common identity/video metadata and tokenize the final task prompt.
 
         The subclass supplies its task fields before calling this method and
@@ -326,10 +329,13 @@ class LeRobotDataset(Dataset, ABC):
         prompt = (self.prompt_formatter or format_prompt)(sample)
         if not prompt.strip():
             raise ValueError("A nonempty task prompt is required")
-        ids = torch.as_tensor(self.tokenize(prompt), dtype=torch.long)
-        if ids.ndim != 1:
-            raise ValueError("tokenize must return a 1D sequence, including final special tokens")
-        sample.update(prompt=prompt, text_token_ids=ids)
+        if augment_video and "video" in sample:
+            sample["video"] = jitter_video(
+                sample["video"], sample["window"].cameras, self.color_jitter.sample_factors()
+            )
+        sample["prompt"] = prompt
+        sample["und_image"] = sample["video"][:, 0] if self.use_und_image else None
+        sample.update(prepare_prompt_condition(self.tokenize, prompt, image=sample["und_image"]))
         return sample
 
     def state_dict(self):
@@ -366,6 +372,7 @@ class ActionDataset(LeRobotDataset):
         rank=0,
         mode="joint",
         mode_weights=(1, 1, 1),
+        use_und_image=False,
         full_history=True,
         history_range=(1, 32),
         decode_threads=1,
@@ -408,6 +415,7 @@ class ActionDataset(LeRobotDataset):
             candidates=candidates,
             seed=seed,
             rank=rank,
+            use_und_image=use_und_image,
             full_history=full_history,
             history_range=history_range,
             decode_threads=decode_threads,
@@ -443,7 +451,7 @@ class ActionDataset(LeRobotDataset):
         """Count padded video latents for training and validation history."""
         return 1 + window.actions // self.geometry.actions_per_latent
 
-    def make_sample(self, index, *, mode=None, history=None):
+    def make_sample(self, index, *, mode=None, history=None, augment_video=False):
         """Build a window with optional explicit task/history before tokenization.
 
         Errors propagate to the caller; __getitem__ handles logging and skipping.
@@ -472,7 +480,9 @@ class ActionDataset(LeRobotDataset):
             block_size=self.geometry.actions_per_block // self.geometry.actions_per_latent,
             template_id=self.processor.template.template_id,
         )
-        sample = self.prepare_sample(sample, index=index, caption=caption, source_fps=source_fps)
+        sample = self.prepare_sample(
+            sample, index=index, caption=caption, source_fps=source_fps, augment_video=augment_video
+        )
         ids = sample["text_token_ids"]
         layout = self.geometry.token_layout(window.actions, window.height, window.width, len(ids))
         sample.update(token_layout=layout, token_length=sum(layout.values()))
@@ -527,7 +537,7 @@ class VideoDataset(LeRobotDataset):
         """Count padded video latents after this window's FPS-based downsampling."""
         return 1 + (window.video_frames - 1) // self.temporal_compression
 
-    def make_sample(self, index, *, history=None):
+    def make_sample(self, index, *, history=None, augment_video=False):
         if history is not None and (type(history) is not int or history < 1):
             raise ValueError("Explicit history must be a positive integer")
         window, caption, source_fps = self.plan_read_window(index)
@@ -544,7 +554,9 @@ class VideoDataset(LeRobotDataset):
                 window.real_intervals, window.video_stride, self.temporal_compression
             ),
         )
-        sample = self.prepare_sample(sample, index=index, caption=caption, source_fps=source_fps)
+        sample = self.prepare_sample(
+            sample, index=index, caption=caption, source_fps=source_fps, augment_video=augment_video
+        )
         layout = video_token_layout(
             window.video_frames,
             window.height,

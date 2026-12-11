@@ -19,7 +19,7 @@ from tasks.client_server.server.adapter import Unified55Adapter
 from tasks.client_server.server.session import CAMERA_KEYS, CausalInferenceSession, build_adapter
 from tests.models.compare import eager_ops_config, ops_config_scope
 from tests.models.diffusers.test_causal_cosmos3 import tiny_config
-from tests.models.diffusers.test_causal_cosmos3_inference import ConstantVelocity
+from tests.models.diffusers.test_causal_cosmos3_inference import ConstantVelocity, text_condition
 from veomni.data.causal_cosmos3.transforms.processing import ActionProcessor
 from veomni.models.diffusers.causal_cosmos3.cosmos3_transformer.modeling_cosmos3_transformer import Cosmos3Model
 from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeline
@@ -76,11 +76,11 @@ def serving_session(*, max_blocks=4, real_model=False):
         torch.manual_seed(63)
         with ops_config_scope(eager_ops_config()):
             model = Cosmos3Model(tiny_config(action_dim=55, state_dim=55))
-    pipe = CausalCosmos3Pipeline(model, ObservedVAE(), ActionProcessor(statistics), lambda text: [1, 2], config)
+    pipe = CausalCosmos3Pipeline(model, ObservedVAE(), ActionProcessor(statistics), text_condition, config)
     session = CausalInferenceSession(pipe, fps=30, max_blocks=max_blocks)
     compose = session._compose
     # Keep real camera composition, but reduce the canvas for CPU model tests.
-    session._compose = lambda cameras: compose(cameras)[:, :, ::12, ::14].contiguous()
+    session._compose = lambda cameras: torch.nn.functional.interpolate(compose(cameras), size=(32, 32), mode="nearest")
     return session
 
 
@@ -108,6 +108,44 @@ def sampled(monkeypatch):
 
     monkeypatch.setattr(session_module, "sample_block", zero_delta)
     return seen
+
+
+def test_online_und_and_cfg_use_first_measured_image_of_each_segment(monkeypatch):
+    session = serving_session(max_blocks=2)
+    pipe = session.pipe
+    pipe.use_und_image = True
+    pipe.sampling_options["guidance"] = 2
+    images, features = [], []
+
+    def tokenize(prompt, *, image):
+        images.append(int(image[0, 0, 0]))
+        negative = prompt == pipe.negative_prompt
+        return dict(
+            text_token_ids=[2, 3, 4] if negative else [1, 3],
+            und_pixels=image[:1, :1, 0],
+            und_grid=(1, 1),
+            und_image_start=int(negative),
+        )
+
+    def project(samples):
+        sample = dict(samples[0])
+        sample["und_image_features"] = sample.pop("und_pixels").float()
+        return [sample]
+
+    def predict(model, sample, block, *, negative_condition, **kwargs):
+        assert negative_condition["und_image_features"] is sample["und_image_features"]
+        assert negative_condition["und_image_start"] == 1 and sample["und_image_start"] == 0
+        features.append(int(sample["und_image_features"].item()))
+        return dict(action=torch.zeros_like(sample["action"]), video_latents=sample["video_latents"])
+
+    pipe.tokenize = tokenize
+    pipe.vision_encoder = SimpleNamespace(encode_pack=project)
+    monkeypatch.setattr(session_module, "sample_block", predict)
+    session.infer(dict(reset=True, prompt="move"))
+    for step in (0, 32, 64):
+        session.infer(observation(step))
+    assert images == [0, 0, 64, 64]
+    assert features == [0, 0, 64]
 
 
 @pytest.mark.parametrize("max_blocks", [1, 2, 4])

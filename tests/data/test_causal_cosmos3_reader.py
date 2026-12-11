@@ -2,7 +2,6 @@
 
 import json
 from dataclasses import replace
-from types import SimpleNamespace
 
 import numpy as np
 import pyarrow as pa
@@ -10,7 +9,15 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
-from veomni.data.causal_cosmos3 import ActionColumns, Geometry, plan_window, read_metadata, read_rows, read_window
+from veomni.data.causal_cosmos3 import (
+    ActionColumns,
+    Camera,
+    Geometry,
+    plan_window,
+    read_metadata,
+    read_rows,
+    read_window,
+)
 from veomni.data.causal_cosmos3.readers.video import decode_into
 
 
@@ -176,7 +183,7 @@ def test_video_matching_uses_same_fps_tolerance(root, monkeypatch, fps, toleranc
         fps=fps,
         height=2,
         width=2,
-        cameras=(SimpleNamespace(top=0, left=0, height=2, width=2),),
+        cameras=(Camera(key="cam", top=0, left=0, height=2, width=2),),
         video_paths=("unused.mp4",),
         video_offsets=(0.0,),
     )

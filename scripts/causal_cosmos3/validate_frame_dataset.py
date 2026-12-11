@@ -87,9 +87,9 @@ def passthrough(sample):
     return sample
 
 
-def inspection_tokenize(text):
+def inspection_tokenize(text, *, image=None):
     """Explicit inspection IDs; not a model vocabulary. Must support spawn workers."""
-    return [1, *text.encode(), 2]
+    return dict(text_token_ids=[1, *text.encode(), 2], und_pixels=None, und_grid=None, und_image_start=None)
 
 
 def benchmark(dataset, indexes, workers):

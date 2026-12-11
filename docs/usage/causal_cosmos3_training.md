@@ -77,7 +77,8 @@ each camera/frame separately. Camera rectangles are processed independently;
 empty slots and pixels outside those rectangles are preserved.
 
 `LeRobotDataset.__getitem__()` and `LeRobotFrameDataset.__getitem__()` apply
-jitter after `make_sample()` and before packing/VAE encoding.
+jitter during sample preparation, before the optional UND image is tokenized.
+UND and VAE therefore receive the same augmented first frame.
 RGB uint8 `[3,T,H,W]` pixels are processed in
 float32 `[T,3,H,W]` chunks, clipped at each operation, then rounded back to uint8.
 Chunks share the same factors and bound temporary memory. Actions, states,
@@ -86,7 +87,7 @@ and samples without video also bypass augmentation without drawing random factor
 
 For direct Dataset use, pass `color_jitter={"enabled": True}` and read with
 `dataset[index]`. The Dataset's initialization config is the only augmentation
-switch; `__getitem__()` has no per-read override. `split_dataset_config()` sets
+switch for indexing. `split_dataset_config()` sets
 `color_jitter.enabled: false` on the held-out configuration before the trainer
 constructs its separate validation Dataset. When constructing a validation
 Dataset directly, omit `color_jitter` or set `enabled: false`.
@@ -398,9 +399,22 @@ contexts are not yet connected to its checkpoint calls.
 ## Assets and model selection
 
 `model.model_path` is the complete pretrained root containing `transformer/`,
-`text_tokenizer/` and `vae/`. The entry point resolves these paths and supplies
-the real prompt tokenizer to the dataset. Structure and condition configuration
-are separate: `model.config_path` and `model.condition_model_path`.
+`vae/` and the multimodal processor assets. Training defaults
+`model.processor_path` to this root. An explicit processor path overrides that
+default. `build_prompt_processor(path)` loads the processor and registers the
+generation boundary tokens. The dataset calls `tokenize_prompt(prompt, processor=processor, image=None)`
+with the optional window image. Both inputs use the processor's chat template and
+return a dictionary with `text_token_ids`, `und_pixels`, `und_grid`, and
+`und_image_start`. With `image=None`, the three image fields are `None`.
+Both datasets require callbacks accepting `tokenize(prompt, image=...)` and
+returning this dictionary, including when `image=None`. Callbacks returning
+token IDs directly are no longer supported. With images enabled, the dictionary
+must contain the corresponding image patches, grid and placeholder start.
+When an image is supplied, `prepare_sample()` rejects non-mapping returns or
+missing/`None` values for any of the four fields with a `ValueError`, before
+packing. The existing `__getitem__()` error handler logs and skips such samples.
+The architecture and condition configs come from `model.config_path`
+and `model.condition_model_path`.
 
 Before loading model weights, the trainer checks the effective structure config
 (architecture JSON plus `model.model_config` overrides). Video requires
@@ -426,6 +440,40 @@ matching pretrained root; changing `variant` alone does not change the model.
 These selections do not imply full-weight validation of those variants.
 
 ## Training parameters
+
+Edge action and video training share two UND image switches. Both default to `false`.
+
+| `data.sample.use_und_image` | `model.condition_model_cfg.use_und_image` | Training behavior |
+| --- | --- | --- |
+| `false` | `false` | UND receives task text. The vision encoder and projector stay unloaded. |
+| `false` | `true` | The dataset supplies task text. The condition model can encode images and loads the frozen weights only upon receiving image pixels. |
+| `true` | `false` | Trainer setup fails before model construction. |
+| `true` | `true` | UND receives the first RGB frame of each sampled window followed by the task text. |
+
+With RoboTwin `concat_view`, that frame is the same head-and-wrist canvas used
+by the video path. The image tokens count toward the pack token budget.
+Both legacy and frame-anchor Action/Video datasets select this frame after
+window decoding and resizing. For `frame_anchor`, its episode index is
+`window.anchor - window.past`, which can precede the sampled anchor.
+Enabling `use_und_image` requires video decoding (`video=True`); disabling it
+only removes the UND image condition, not the video used by VAE/GEN training.
+
+The native Edge processor resizes the window image and emits patches grouped
+by spatial merge block. The frozen vision encoder restores raster patch order
+before SigLIP2 applies its positional embeddings, then groups the encoded
+patches for the projector. The vision weights come from
+`vision_encoder/model.safetensors` under the complete Edge checkpoint root.
+When `model.condition_model_cfg.use_und_image` is enabled, the training entrypoint
+sets `model.condition_model_cfg.vision_encoder_path` to that complete root,
+which also supplies `config.json`; this path is not the `vision_encoder/` subdirectory.
+The condition model passes the VAE-encoded samples to `vision_encoder.encode_pack()`:
+it copies each sample's metadata, removes `und_pixels`, and adds frozen
+`und_image_features` only for samples containing image pixels. Text-only packs
+do not trigger vision encoder loading.
+Set
+`model.model_config.train_generation_only: false` to train UND and GEN together
+with the existing Policy loss, or use `true` to train the GEN parameters selected
+by the recipe.
 
 `model.optimizer.eps` controls the AdamW numerical stability epsilon and defaults
 to `1e-8` when omitted. The Action recipe explicitly uses `1e-8`; the Video recipe
