@@ -127,7 +127,7 @@ def parser():
     p.add_argument("--statistics")
     p.add_argument("--adapter-config", help="JSON with canonical unified55 masks and optional arm DOFs")
     p.add_argument("--fps", type=float, help="Training-aligned action/control FPS")
-    p.add_argument("--steps", type=int)
+    p.add_argument("--steps", type=int, help="UniPC steps; overrides both stage step counts in IDM")
     p.add_argument("--max-blocks", type=int, help="Blocks per segment; match training candidates.max_blocks")
     p.add_argument("--seed", type=int)
     return p
@@ -141,8 +141,8 @@ def main():
     config_path = Path(args.config).expanduser().resolve()
     logger.info("Inference configuration: %s", config_path)
     config = yaml.safe_load(config_path.read_text())
-    if config.get("task", "policy") != "policy":
-        raise ValueError("This server supports Policy inference")
+    if config.get("task", "policy") not in ("policy", "inverse_dynamics"):
+        raise ValueError("This server supports policy or inverse_dynamics inference")
     sampling = config.setdefault("sampling", {})
     if sampling.get("kv_cache", False) or sampling.get("observation_mode", "streaming") != "streaming":
         raise ValueError("This server uses streaming VAE with non-KV Transformer inference")
@@ -158,6 +158,9 @@ def main():
             if name == "steps" and value < 1:
                 raise ValueError(f"{name} must be positive")
             config.setdefault("sampling", {})[name] = value
+            if name == "steps" and config.get("task") == "inverse_dynamics":
+                for stage in ("video", "action"):
+                    sampling.setdefault(stage, {})["steps"] = value
     if args.adapter_config:
         import json
 

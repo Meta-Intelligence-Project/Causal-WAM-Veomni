@@ -1,0 +1,50 @@
+# Same trained IDM checkpoint for video generation and action generation.
+# Pass --checkpoint RUN/checkpoints/global_step_N or a complete local HF export.
+device: npu:0
+task: inverse_dynamics
+max_blocks: 4  # Match training candidates.max_blocks; re-anchor after 128 executed actions.
+dtype: bfloat16
+attention_backend: npu_tnd
+ops_implementation:
+  attn_implementation: eager
+  rotary_pos_emb_implementation: torch_npu
+  rms_norm_implementation: torch_npu
+tokenizer: /mnt/sfs_turbo/public/ckpts/Cosmos/Cosmos3-Edge/text_tokenizer
+vae: /mnt/sfs_turbo/public/ckpts/Cosmos/Cosmos3-Edge/vae
+statistics: /mnt/sfs_turbo/public/datasets/robotwin_processed/causal_action_stats.json
+fps: 30.0
+base_fps: 24.0
+temporal_modality_margin: 15000
+geometry:
+  actions_per_block: 32
+  video_stride: 4
+  temporal_compression: 4
+  spatial_compression: 16
+  patch_size: 2
+source:
+  name: online
+  resolution: '256'
+  viewpoint: concat_view
+# Supply --adapter-config if source masks differ in the training statistics.
+adapter:
+  left_arm_dof: 6
+  right_arm_dof: 6
+sampling:
+  observation_mode: streaming
+  kv_cache: false
+  seed: 42  # Original video/action/sampler seed rules, indexed by global block.
+  negative_prompt: ''
+  guidance_interval: null
+  normalize_cfg: false
+  # Null inherits a checkpoint's fixed schedule; otherwise use UniPC.
+  # A fixed schedule owns its step count/sigmas and uses guidance=1.
+  fixed_step_sampler_config: null
+  # Inference baseline, independent of training's waver / 3.0 distribution.
+  video:
+    steps: 20
+    shift: 1.0
+    guidance: 1.0
+  action:
+    steps: 20
+    shift: 1.0
+    guidance: 1.0

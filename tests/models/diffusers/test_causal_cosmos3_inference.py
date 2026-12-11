@@ -24,8 +24,10 @@ from veomni.models.diffusers.causal_cosmos3.cosmos3_transformer.modeling_cosmos3
 from veomni.models.diffusers.causal_cosmos3.inference import (
     CausalCosmos3Pipeline,
     load_trained_model,
+    noise_seed,
     rollout,
     sample_block,
+    sample_idm_block,
     teacher_forcing,
 )
 from veomni.utils.device import IS_NPU_AVAILABLE
@@ -49,6 +51,104 @@ class ConstantVelocity(torch.nn.Module):
             video=torch.full_like(inputs["video_tokens"], value),
             action=torch.full_like(inputs["action_tokens"], value),
         )
+
+
+@pytest.mark.parametrize("fixed", [None, dict(t_list=[0.8, 0.3])])
+def test_idm_stages_handoff_clean_latents_freeze_conditions_and_preserve_seeds(monkeypatch, fixed):
+    from veomni.models.diffusers.causal_cosmos3 import inference
+
+    sample = payload_sample("id", actions=64)
+    sample["target_frame_indexes_vision"] = [1, 2, 3, 4]
+    before = copy.deepcopy(sample)
+    calls, packed = [], []
+
+    class RecordedVelocity(ConstantVelocity):
+        def forward(self, **inputs):
+            packed.append(
+                {key: inputs[key].clone() for key in ("video_tokens", "video_timesteps", "action_timesteps")}
+            )
+            return super().forward(**inputs)
+
+    def record(model, branch, block, **options):
+        result = sample_block(model, branch, block, **options)
+        calls.append((branch, result))
+        return result
+
+    monkeypatch.setattr(inference, "sample_block", record)
+    model = RecordedVelocity()
+    video_options = dict(steps=2, shift=1.0, seed=42, fixed_step_sampler_config=fixed)
+    action_options = dict(steps=3, shift=2.0, seed=42, fixed_step_sampler_config=fixed)
+    rng = torch.get_rng_state()
+    result = sample_idm_block(
+        model, sample, 1, seed_block=7, video_options=video_options, action_options=action_options
+    )
+    assert torch.equal(rng, torch.get_rng_state())
+    assert len(calls) == 2
+    first, second = calls
+    torch.testing.assert_close(second[0]["video_latents"], first[1]["video_latents"], atol=0, rtol=0)
+    torch.testing.assert_close(result["video_latents"], first[1]["video_latents"], atol=0, rtol=0)
+    torch.testing.assert_close(result["video_latents"][:, :3], sample["video_latents"][:, :3], atol=0, rtol=0)
+    torch.testing.assert_close(result["action"][:32], sample["action"][:32].masked_fill(~sample["action_mask"], 0))
+    assert not result["action"][:, ~sample["action_mask"]].any()
+    video_steps = 2
+    assert len(packed) == video_steps + (3 if fixed is None else 2)
+    condition_tokens = patchify_video(first[1]["video_latents"], 2)
+    for inputs in packed[:video_steps]:
+        assert inputs["video_timesteps"].any() and not inputs["action_timesteps"].any()
+    for inputs in packed[video_steps:]:
+        assert not inputs["video_timesteps"].any() and inputs["action_timesteps"].any()
+        # The first video copy is C, the actual input visible to action.
+        torch.testing.assert_close(inputs["video_tokens"][: len(condition_tokens)], condition_tokens, atol=0, rtol=0)
+    assert result["seeds"]["video"]["video"] != result["seeds"]["action"]["action"]
+    expected_seeds = {name: noise_seed(42, 7, name) for name in ("video", "action")}
+    if fixed is not None:
+        expected_seeds["sampler"] = noise_seed(42, 7, "sampler")
+    assert result["seeds"] == dict(video=expected_seeds, action=expected_seeds)
+    repeated = sample_idm_block(
+        model, sample, 1, seed_block=7, video_options=video_options, action_options=action_options
+    )
+    for key in ("video_latents", "action"):
+        torch.testing.assert_close(result[key], repeated[key], atol=0, rtol=0)
+    for key, value in before.items():
+        if isinstance(value, torch.Tensor):
+            torch.testing.assert_close(sample[key], value, atol=0, rtol=0)
+        else:
+            assert sample[key] == value
+
+
+def test_native_idm_video_ignores_state_action_and_action_reads_predicted_video():
+    torch.manual_seed(81)
+    sample = payload_sample("id", actions=64)
+    with ops_config_scope(eager_ops_config()):
+        model = Cosmos3Model(tiny_config()).eval()
+    options = dict(fixed_step_sampler_config=dict(t_list=[0.8]), seed=23)
+
+    def generate(value, video_options=None):
+        return sample_idm_block(model, value, 1, video_options=video_options or options, action_options=options)
+
+    original = generate(sample)
+    changed = copy.deepcopy(sample)
+    changed["states"] += 50
+    changed["action"] += 50
+    perturbed = generate(changed)
+    torch.testing.assert_close(original["video_latents"], perturbed["video_latents"], atol=0, rtol=0)
+    assert not torch.allclose(original["action"][32:], perturbed["action"][32:])
+    # Earlier state/action slots are placeholders, never context for the current block.
+    changed = copy.deepcopy(sample)
+    changed["states"][:-1] += 50
+    changed["action"][:32] += 50
+    past_changed = generate(changed)
+    torch.testing.assert_close(original["action"][32:], past_changed["action"][32:], atol=0, rtol=0)
+    # Unknown future C and action placeholders must not act as ground truth.
+    changed = copy.deepcopy(sample)
+    changed["video_latents"][:, 3:] += 50
+    changed["action"][32:] += 50
+    unknown_changed = generate(changed)
+    torch.testing.assert_close(original["video_latents"], unknown_changed["video_latents"], atol=0, rtol=0)
+    torch.testing.assert_close(original["action"][32:], unknown_changed["action"][32:], atol=0, rtol=0)
+    # Change only the generated video; action initial noise and state stay identical.
+    other_video = generate(sample, dict(options, seed=24))
+    assert not torch.allclose(original["action"][32:], other_video["action"][32:])
 
 
 @pytest.mark.parametrize("task", ["policy", "fd", "id"])

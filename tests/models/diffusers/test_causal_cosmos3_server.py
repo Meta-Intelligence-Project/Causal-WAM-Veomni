@@ -58,7 +58,7 @@ class ObservedVAE:
         return torch.zeros(3, 1 + 4 * (latents.shape[1] - 1), 4, 6, dtype=torch.uint8)
 
 
-def serving_session(*, max_blocks=4, real_model=False):
+def serving_session(*, max_blocks=4, real_model=False, task="policy", sampling=None):
     mask = torch.zeros(55, dtype=torch.bool)
     mask[list(range(6)) + list(range(7, 13)) + [28, 29]] = True
     statistics = dict(
@@ -67,10 +67,12 @@ def serving_session(*, max_blocks=4, real_model=False):
         provenance=dict(sources=[dict(state_mask=mask.tolist(), action_mask=mask.tolist())]),
     )
     config = dict(
+        task=task,
         source=dict(viewpoint="concat_view", resolution="256"),
         statistics=statistics,
         sampling=dict(steps=1, seed=42, fixed_step_sampler_config=dict(t_list=[0.5])),
     )
+    config["sampling"].update(sampling or {})
     model = ConstantVelocity()
     if real_model:
         torch.manual_seed(63)
@@ -96,6 +98,75 @@ def observation(step=0):
     )
 
 
+def test_idm_stage_options_and_effective_checkpoint_schedule():
+    session = serving_session(
+        task="inverse_dynamics",
+        sampling=dict(
+            fixed_step_sampler_config=None,
+            steps=6,
+            shift=1.5,
+            video=dict(steps=3, guidance=2),
+            action=dict(steps=7, shift=2.0),
+        ),
+    )
+    assert {
+        stage: {key: options[key] for key in ("steps", "shift", "guidance")}
+        for stage, options in session.pipe.idm_sampling_options.items()
+    } == dict(
+        video=dict(steps=3, shift=1.5, guidance=2),
+        action=dict(steps=7, shift=2.0, guidance=1.0),
+    )
+    pipe = session.pipe
+    pipe.model.config.fixed_step_sampler_config = dict(t_list=[0.9, 0.5])
+    config = copy.deepcopy(pipe.config)
+    config["sampling"]["action"]["fixed_step_sampler_config"] = dict(t_list=[0.7])
+    inherited = CausalCosmos3Pipeline(pipe.model, pipe.vae, pipe.processor, pipe.tokenize, config)
+    fixed = CausalInferenceSession(inherited, fps=30)
+    fixed._compose = session._compose
+    assert fixed.metadata["steps"] == 6  # Common configured steps, not the sum of stage schedules.
+    fixed.infer(dict(observation(), prompt="Move."))
+    # The checkpoint's two video steps and the action override's single step
+    # are actually executed, with distilled guidance avoiding extra CFG calls.
+    assert [(float(v.max()), float(a.max())) for v, a in pipe.model.times] == [(900, 0), (500, 0), (0, 700)]
+
+
+@pytest.mark.parametrize("overrides", [dict(steps=0), dict(shift=-1), dict(guidance=float("nan"))])
+def test_idm_invalid_stage_values_fail_in_sampler(overrides):
+    session = serving_session(task="inverse_dynamics", sampling=dict(fixed_step_sampler_config=None, action=overrides))
+    with pytest.raises(ValueError, match="steps, shift and guidance"):
+        session.infer(dict(observation(), prompt="Move."))
+
+
+def test_idm_unknown_stage_option_fails_at_startup():
+    with pytest.raises(ValueError):
+        serving_session(task="inverse_dynamics", sampling=dict(action=dict(shfit=3)))
+
+
+def test_idm_action_stage_failure_requires_reset(monkeypatch):
+    from veomni.models.diffusers.causal_cosmos3 import inference
+
+    session = serving_session(task="inverse_dynamics")
+    original = inference.sample_block
+    stages = []
+
+    def fail_action(*args, **kwargs):
+        stages.append(kwargs["progress_label"])
+        if kwargs["progress_label"] == "idm_action":
+            raise RuntimeError("action stage failed")
+        return original(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(inference, "sample_block", fail_action)
+        with pytest.raises(RuntimeError, match="action stage failed"):
+            session.infer(dict(observation(), prompt="Move.", record_video=True, reset=True))
+    assert stages == ["idm_video", "idm_action"]
+    assert session.needs_reset and session.latents is None and session.encoder.features is None
+    assert session.revision == 0 and not session.video_segments
+    with pytest.raises(ValueError, match="send reset"):
+        session.infer(observation())
+    assert session.infer(dict(observation(), prompt="Move.", reset=True))["revision"] == 1
+
+
 @pytest.fixture
 def sampled(monkeypatch):
     seen = []
@@ -107,12 +178,14 @@ def sampled(monkeypatch):
         )
 
     monkeypatch.setattr(session_module, "sample_block", zero_delta)
+    monkeypatch.setattr(session_module, "sample_idm_block", zero_delta)
     return seen
 
 
 @pytest.mark.parametrize("max_blocks", [1, 2, 4])
-def test_segment_restart_resets_vae_history_and_positions_but_preserves_global_steps(sampled, max_blocks):
-    session = serving_session(max_blocks=max_blocks)
+@pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
+def test_segment_restart_resets_vae_history_and_positions_but_preserves_global_steps(sampled, max_blocks, task):
+    session = serving_session(max_blocks=max_blocks, task=task)
     session.infer(dict(reset=True, prompt="Move the bottle.", control_mode="joint"))
     resets = session.pipe.vae.resets
     for index in range(2 * max_blocks + 1):
@@ -128,6 +201,7 @@ def test_segment_restart_resets_vae_history_and_positions_but_preserves_global_s
         assert session.pipe.vae.resets == resets + index // max_blocks
         assert session.latents.shape[1] == 1 + 2 * block
         sample, sampled_block, seed_block = sampled[-1]
+        assert sample["mode"] == task
         assert sampled_block == block and seed_block == index
         assert sample["video_latents"].shape[1] == 1 + 2 * (block + 1)
         assert sample["condition_frame_indexes_vision"] == list(range(1 + 2 * block))
@@ -174,8 +248,9 @@ def test_invalid_boundary_feedback_does_not_clear_or_advance_context(sampled, ch
 
 
 @pytest.mark.parametrize("failure", ["encode", "sample"])
-def test_inference_failure_clears_vae_and_requires_explicit_reset(sampled, monkeypatch, failure):
-    session = serving_session()
+@pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
+def test_inference_failure_clears_vae_and_requires_explicit_reset(sampled, monkeypatch, failure, task):
+    session = serving_session(task=task)
     session.infer(dict(observation(), prompt="Move.", reset=True, record_video=True))
     assert session.video_segments
 
@@ -186,7 +261,7 @@ def test_inference_failure_clears_vae_and_requires_explicit_reset(sampled, monke
         if failure == "encode":
             patch.setattr(session.encoder, "encode", fail)
         else:
-            patch.setattr(session_module, "sample_block", fail)
+            patch.setattr(session_module, "sample_idm_block" if task == "inverse_dynamics" else "sample_block", fail)
         with pytest.raises(RuntimeError, match="broken"):
             session.infer(observation(32))
     assert session.needs_reset and session.latents is None and session.encoder.features is None
@@ -196,8 +271,10 @@ def test_inference_failure_clears_vae_and_requires_explicit_reset(sampled, monke
     assert session.infer(dict(observation(), reset=True, prompt="Move."))["revision"] == 1
 
 
-def test_native_model_sampling_runs_across_segment_boundary():
-    session = serving_session(max_blocks=2, real_model=True)
+@pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
+def test_native_model_sampling_runs_across_segment_boundary(task, monkeypatch):
+    session = serving_session(max_blocks=2, real_model=True, task=task)
+    monkeypatch.setattr(session.pipe.vae, "decode", lambda *args: pytest.fail("sampling must not decode video"))
     for step in (0, 32, 64):
         result = session.infer(dict(observation(step), prompt="Move."))
         assert result["action"]["joint"].shape == (32, 14)
@@ -206,8 +283,11 @@ def test_native_model_sampling_runs_across_segment_boundary():
 
 
 @pytest.mark.parametrize("max_blocks", [1, 2, 4])
-def test_recorded_predictions_survive_restarts_and_decode_with_separate_anchors(sampled, monkeypatch, max_blocks):
-    session = serving_session(max_blocks=max_blocks)
+@pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
+def test_recorded_predictions_survive_restarts_and_decode_with_separate_anchors(
+    sampled, monkeypatch, max_blocks, task
+):
+    session = serving_session(max_blocks=max_blocks, task=task)
     session.infer(dict(reset=True, record_video=True, prompt="Move."))
     for index in range(2 * max_blocks + 1):
         session.infer(observation(index * 32))
@@ -341,10 +421,12 @@ def test_server_rejects_invalid_fps_before_loading(tmp_path, monkeypatch, fps):
 
 
 @pytest.mark.parametrize("checkpoint", ["RUN/checkpoints/global_step_1", "exports/hf_weights"])
-def test_server_cli_preserves_checkpoint_loader_and_overrides(monkeypatch, checkpoint):
+@pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
+def test_server_cli_preserves_checkpoint_loader_and_overrides(monkeypatch, checkpoint, task):
     from tasks.client_server.server import server as module
 
-    config = Path(__file__).resolve().parents[3] / "configs/server/causal_cosmos3_server.yaml"
+    filename = "causal_cosmos3_server_idm.yaml" if task == "inverse_dynamics" else "causal_cosmos3_server.yaml"
+    config = Path(__file__).resolve().parents[3] / "configs/server" / filename
     monkeypatch.setattr(
         sys,
         "argv",
@@ -362,6 +444,8 @@ def test_server_cli_preserves_checkpoint_loader_and_overrides(monkeypatch, check
             "60",
             "--model-config",
             "trained.json",
+            "--steps",
+            "7",
         ],
     )
     monkeypatch.delenv("WORLD_SIZE", raising=False)
@@ -369,7 +453,7 @@ def test_server_cli_preserves_checkpoint_loader_and_overrides(monkeypatch, check
 
     def load(checkpoint, options):
         loaded.append((checkpoint, options))
-        return serving_session().pipe
+        return serving_session(task=task, sampling=options["sampling"]).pipe
 
     @contextmanager
     def server(session, **kwargs):
@@ -384,9 +468,14 @@ def test_server_cli_preserves_checkpoint_loader_and_overrides(monkeypatch, check
     assert loaded[0][0] == checkpoint
     assert loaded[0][1]["model_config"] == "trained.json"
     assert served[0].max_blocks == 2 and served[0].fps == 60
+    assert served[0].metadata["mode"] == task
+    if task == "inverse_dynamics":
+        assert served[0].metadata["steps"] == 7
+        assert all(stage["steps"] == 7 for stage in served[0].pipe.idm_sampling_options.values())
 
 
-def test_websocket_boundary_errors_single_client_and_reconnect(sampled):
+@pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
+def test_websocket_boundary_errors_single_client_and_reconnect(sampled, task):
     pytest.importorskip("websockets", minversion="15")
     pytest.importorskip("msgpack")
     from websockets.exceptions import ConnectionClosed
@@ -395,7 +484,7 @@ def test_websocket_boundary_errors_single_client_and_reconnect(sampled):
     from tasks.client_server.server.server import create_server
     from tasks.client_server.wire import packb, unpackb
 
-    session = serving_session(max_blocks=1)
+    session = serving_session(max_blocks=1, task=task)
     with create_server(session, host="127.0.0.1", port=0) as server:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()

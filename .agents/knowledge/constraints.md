@@ -265,13 +265,17 @@ Core files:
 
 ## Causal Cosmos3 numerical compatibility
 
-- Online Policy serving retains streaming VAE features and measured latents
+- Online Policy/IDM serving retains streaming VAE features and measured latents
   only within a `max_blocks` segment. On rollover, validate feedback first,
   reset VAE features/shape and latent history, then encode only the latest
   image with its same-time measured state. Keep global observation steps and
   sampling revisions monotonic while resetting model-local block positions.
   Never append predicted pixels/actions to the real observation history.
   Explicit reset/disconnect/inference failure also release VAE session state.
+  Two-stage IDM retains inverse_dynamics visibility in both passes. Transfer
+  generated V latents into clean C before action sampling, with no VAE round trip;
+  action reads C, not V. Use separate stage schedulers/generators while preserving
+  the original video/action/sampler seed rules (no stage prefixes).
 - `data.samples_per_pack` is a Cosmos3 recipe-local opt-in for all-frame_anchor,
   sample_uniform finite epochs, overriding max_seq_len/buffer. micro_batch_size=1
   and global_batch_size still count packs; pad sampler indices to B*D*A samples

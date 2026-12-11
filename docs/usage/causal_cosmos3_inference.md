@@ -211,7 +211,7 @@ not read future ground truth.
 
 The [server](../../tasks/client_server/server/server.py) uses the same DCP loader,
 action processor and non-KV `sample_block()` as offline inference. It supports
-Policy generation with a session-owned streaming VAE. Each block shows a
+Policy and two-stage IDM generation with a session-owned streaming VAE. Each block shows a
 terminal denoising progress bar with the global block number, completed/total
 scheduler steps and estimated remaining time. The same bar is shown in offline
 inference; fixed-step sampling uses the checkpoint's actual sigma schedule.
@@ -235,7 +235,57 @@ match the training recipe's `candidates.max_blocks`. The default is four blocks
 of 32 actions. This is a serving segment policy, not an inferred model limit.
 The server derives full within-segment attention history from `max_blocks`;
 offline `sampling.history` does not control this server. Only streaming VAE,
-non-KV Transformer inference and Policy generation are currently supported.
+non-KV Transformer inference with Policy or IDM generation is supported.
+
+### Two-stage IDM serving
+
+Use the [IDM configuration](../../configs/server/causal_cosmos3_server_idm.yaml)
+with `task: inverse_dynamics` and a complete trained IDM checkpoint. The same
+model generates video first and action second **within each 32-action block**:
+
+1. Encode only measured images with the session's streaming VAE. Supply the
+   measured history and unknown future latents to
+   [`sample_idm_block()`](../../veomni/models/diffusers/causal_cosmos3/inference.py).
+2. Denoise the future video V with action held fixed. Both passes use IDM
+   attention; video cannot read state/action.
+3. Pass the generated video latents directly into clean condition video C.
+   Freeze all video and denoise action, conditioned on C, text and the current
+   measured state. There is **no VAE decode/re-encode between stages**, no
+   condition augmentation, and C has zero timestep.
+4. Decode physical actions using the current measured state. Only subsequent
+   measured camera feedback enters session history. Optional recording keeps
+   stage-one predicted latents separately and decodes them at `finish_video`.
+
+The feedback/reset/segment protocol below is shared by Policy and IDM. IDM does
+not generate all 128 actions before accepting feedback. The existing offline
+IDM teacher-forcing API still means action conditioned on supplied future video;
+the offline pixel-feedback `rollout()` remains Policy-only.
+
+`sampling.video` and `sampling.action` independently override `steps`, `shift`,
+`guidance`, `guidance_interval`, `normalize_cfg` and
+`fixed_step_sampler_config`. Omitted stage fields inherit common `sampling`
+settings (defaults: 20 steps, shift 1, guidance 1). The example explicitly uses
+that baseline in both stages; these inference settings do not change training's
+`waver / 3.0`. `--steps N` overrides both stage step counts. The common seed and
+negative prompt are shared. Seeds retain the original stream names (`video`,
+`action`, `sampler`) and global block revision, without stage prefixes. Video
+and action initial noise therefore use different seeds. For fixed-step SDE,
+both passes use the same legacy `sampler` seed for a given base seed/block.
+Every pass creates fresh generators and a fresh scheduler, including after
+segment resets.
+
+A null/missing stage fixed-step config inherits the common/checkpoint config.
+Fixed-step sampling uses its sigma list rather than `steps`/`shift` and forces
+guidance to 1, matching the existing distilled inference convention. Progress
+bars identify each stage and show its actual scheduler step count. Metadata
+`steps` retains the common configured step count.
+IDM `mode` is `inverse_dynamics`. Clients that restrict accepted
+mode strings must accept this value.
+
+Both passes still execute the full packed model; freezing a modality does not
+skip its Transformer computation. This implementation introduces no KV cache or
+training changes. Action training uses real future video while serving uses
+generated future video, so closed-loop success requires separate evaluation.
 
 ### Feedback and the 128-step boundary
 

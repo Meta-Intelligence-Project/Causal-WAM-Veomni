@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: OpenMDW-1.1
-"""Measured-feedback Policy serving with streaming VAE and bounded segments."""
+"""Measured-feedback Policy/IDM serving with streaming VAE and bounded segments."""
 
 import json
 import math
@@ -11,7 +11,12 @@ import torch
 
 from veomni.data.causal_cosmos3.readers.observation import InitialObservation
 from veomni.data.causal_cosmos3.transforms.layout import camera_layout
-from veomni.models.diffusers.causal_cosmos3.inference import observation_sample, sample_block, write_video
+from veomni.models.diffusers.causal_cosmos3.inference import (
+    observation_sample,
+    sample_block,
+    sample_idm_block,
+    write_video,
+)
 
 from .adapter import Unified55Adapter
 
@@ -66,6 +71,9 @@ class CausalInferenceSession:
         if pipe.source.get("viewpoint", "concat_view") != "concat_view":
             raise ValueError("Online inference serving requires concat_view")
         self.pipe, self.fps, self.max_blocks = pipe, float(fps), max_blocks
+        self.mode = pipe.config.get("task", "policy")
+        if self.mode not in ("policy", "inverse_dynamics"):
+            raise ValueError("Serving supports policy or inverse_dynamics")
         self.adapter = adapter or build_adapter(pipe)
         self.size = pipe.geometry.actions_per_block
         self.latent_block = self.size // pipe.geometry.actions_per_latent
@@ -80,7 +88,7 @@ class CausalInferenceSession:
             implementation="veomni-full-pack",
             observation_mode="streaming",
             kv_cache=False,
-            mode="policy",
+            mode=self.mode,
             action_dim=55,
             actions_per_block=self.size,
             execute_steps=self.size,
@@ -204,9 +212,19 @@ class CausalInferenceSession:
             sample, block = observation_sample(self.pipe, initial, self.latents, history_blocks=self.history_latents)
             if block != self.segment_block:
                 raise ValueError("Observation history and segment position disagree")
-            generated = sample_block(
-                self.pipe.model, sample, block, seed_block=self.revision, **self.pipe.sampling_options
-            )
+            if self.mode == "inverse_dynamics":
+                generated = sample_idm_block(
+                    self.pipe.model,
+                    sample,
+                    block,
+                    seed_block=self.revision,
+                    video_options=self.pipe.idm_sampling_options["video"],
+                    action_options=self.pipe.idm_sampling_options["action"],
+                )
+            else:
+                generated = sample_block(
+                    self.pipe.model, sample, block, seed_block=self.revision, **self.pipe.sampling_options
+                )
             action = self.pipe.processor.decode(
                 generated["action"][-self.size :].cpu(), state.expand(self.size, -1), self.adapter.action_mask
             ).numpy()

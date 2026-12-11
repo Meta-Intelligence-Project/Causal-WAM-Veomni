@@ -89,6 +89,10 @@ veomni/
 │   │   tasks/infer/infer_causal_cosmos3.py provides teacher forcing and pixel-feedback rollout.
 │   │   tasks/client_server/server/ serves real feedback with streaming VAE, non-KV sampling,
 │   │   and max_blocks-bounded segments (latest-image/state re-anchor; default 128 actions).
+│   │   Policy calls sample_block once; IDM calls sample_idm_block for video then action
+│   │   on the same weights, passing predicted V latents directly into clean C without VAE decoding.
+│   │   Stage schedulers are independent; seeds retain the original block/stream rules.
+│   │   Only measured feedback enters session history.
 │   │   Optional prediction recording keeps separate CPU latent segments; finish_video returns an MP4
 │   │   after independent per-segment decoding and removal of duplicate boundary frames.
 │   ├── text_dpo_trainer.py  DPO training for text models

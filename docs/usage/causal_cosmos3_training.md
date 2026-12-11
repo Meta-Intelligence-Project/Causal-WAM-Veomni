@@ -572,7 +572,10 @@ supplies both time streams and disables condition augmentation, without advancin
 training RNG. Its clean-video-conditioned action loss is not an execution-success
 metric for generated-video conditioning. The existing inference sampler uses its
 condition indexes to select active streams, overriding training target metadata;
-this migration does not add a two-stage rollout, KV cache or policy server.
+the [online server](causal_cosmos3_inference.md#two-stage-idm-serving) additionally
+supports generated-video-conditioned action through two-stage IDM sampling.
+It reuses these attention rules without changing training; no Transformer KV
+cache or offline two-stage pixel-feedback rollout is introduced.
 
 For review, the core contracts live in
 [`attention.py`](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/attention.py),

@@ -2,7 +2,8 @@
 """Independent causal Cosmos3 teacher forcing and pixel-feedback policy rollout.
 
 CausalCosmos3Pipeline loads complete VeOmni DCP or local HF weights and native data assets.
-The same block sampler serves FD/ID/Policy teacher forcing and Policy rollout.
+The same block sampler serves FD/ID/Policy teacher forcing, Policy rollout,
+and latent-only video-then-action IDM serving.
 Result helpers export physical actions, RGB video and block feedback records.
 """
 
@@ -155,6 +156,21 @@ class CausalCosmos3Pipeline:
                 temporal_modality_margin=config.get("temporal_modality_margin", 15000),
             ),
         )
+        self.idm_sampling_options = {}
+        if config.get("task") == "inverse_dynamics":
+            # Stage overrides inherit the common inference settings, not training
+            # time samplers. Keep the Policy options and RNG streams unchanged.
+            allowed = {"steps", "shift", "guidance", "guidance_interval", "normalize_cfg", "fixed_step_sampler_config"}
+            for stage in ("video", "action"):
+                overrides = options.get(stage, {})
+                if not isinstance(overrides, dict) or set(overrides) - allowed:
+                    raise ValueError(f"sampling.{stage} must contain only {sorted(allowed)}")
+                resolved = dict(self.sampling_options)
+                resolved.update(overrides)
+                resolved["fixed_step_sampler_config"] = overrides.get("fixed_step_sampler_config") or fixed_step
+                if resolved["fixed_step_sampler_config"] is not None:
+                    resolved["guidance"] = 1.0
+                self.idm_sampling_options[stage] = resolved
         if model.config.patch_size != self.geometry.patch_size:
             raise ValueError("Model and source patch sizes differ")
 
@@ -239,6 +255,7 @@ def sample_block(
     attention_backend="grouped",
     initial_noise=None,
     position_options=None,
+    progress_label=None,
 ):
     """Sample one block; the clean sample supplies only causally visible context.
 
@@ -324,7 +341,9 @@ def sample_block(
         seeds["sampler"] = noise_seed(seed, sid, "sampler")
         step_options = dict(generator=torch.Generator(device=video.device).manual_seed(seeds["sampler"]))
     scheduler.set_timesteps(steps, device=video.device, shift=float(shift))
-    for timestep in tqdm(scheduler.timesteps, desc=f"Denoising block {sid + 1}", unit="step", dynamic_ncols=True):
+    # The stage label is for display only; seeds retain the original stream names.
+    description = f"Denoising block {sid + 1}" + (f" ({progress_label})" if progress_label else "")
+    for timestep in tqdm(scheduler.timesteps, desc=description, unit="step", dynamic_ncols=True):
         current = torch.where(active, latent, reference)
         velocity = predict(current, timestep, None)
         use_cfg = guidance != 1 and (
@@ -346,6 +365,44 @@ def sample_block(
         action=latent[video.numel() :].reshape_as(action).masked_fill(~channels, 0),
         seeds=seeds,
     )
+
+
+@torch.no_grad()
+def sample_idm_block(model, sample, block, *, video_options, action_options, seed_block=None):
+    """Generate V, then supply its latents as clean C for action denoising.
+
+    Both passes retain IDM visibility: V cannot read state/action; action reads
+    C + current state/action. No VAE conversion or caller-history mutation occurs.
+    Each pass owns its scheduler and generators, using the original block/stream seeds.
+    """
+    frames = sample["video_latents"].shape[1]
+    start, stop = 1 + block * sample["block_size"], min(1 + (block + 1) * sample["block_size"], frames)
+    # The active block is unknown even if the source carries teacher-forcing
+    # condition indexes. Only earlier measured C can be read by this block's V.
+    video_sample = dict(
+        sample,
+        condition_frame_indexes_vision=[i for i in range(frames) if not start <= i < stop],
+        target_frame_indexes_vision=list(range(start, stop)),
+        condition_frame_indexes_action=list(range(len(sample["action"]))),
+    )
+    predicted = sample_block(
+        model, video_sample, block, seed_block=seed_block, progress_label="idm_video", **video_options
+    )
+    action_sample = dict(
+        sample,
+        # Packing constructs C from this field, not from the current V argument.
+        video_latents=predicted["video_latents"],
+        condition_frame_indexes_vision=list(range(frames)),
+        target_frame_indexes_vision=[],
+        condition_frame_indexes_action=[
+            i for i, frame in enumerate(sample["action_frame_ids"]) if not start <= frame < stop
+        ],
+    )
+    generated = sample_block(
+        model, action_sample, block, seed_block=seed_block, progress_label="idm_action", **action_options
+    )
+    generated["seeds"] = dict(video=predicted["seeds"], action=generated["seeds"])
+    return generated
 
 
 # Teacher forcing and rollout
@@ -429,7 +486,9 @@ def teacher_forcing(pipe, sample):
     )
 
 
-def rollout_sample(initial, state, history, *, source, processor, geometry, tokenize, history_blocks, valid):
+def rollout_sample(
+    initial, state, history, *, source, processor, geometry, tokenize, history_blocks, valid, task="policy"
+):
     """Build synthetic unknown targets without reading any episode data."""
     frame_count = geometry.actions_per_block // geometry.video_stride
     context, remainder = divmod(history.shape[1] - 1, frame_count)
@@ -459,7 +518,7 @@ def rollout_sample(initial, state, history, *, source, processor, geometry, toke
         tokenize=tokenize,
         caption=initial.caption,
         fps=initial.fps,
-        task="policy",
+        task=task,
         history=history_blocks,
     )
     sample["condition_frame_indexes_vision"] = list(
@@ -470,7 +529,7 @@ def rollout_sample(initial, state, history, *, source, processor, geometry, toke
 
 @torch.no_grad()
 def observation_sample(pipe, initial, observed_history, *, history_blocks):
-    """Pack a segment's measured latents with one unknown Policy target block.
+    """Pack measured latents with one unknown Policy or two-stage IDM block.
 
     Reuse training preprocessing for current state/actions and native packing
     for local positions. Only measured RGB enters the caller's streaming VAE;
@@ -490,6 +549,7 @@ def observation_sample(pipe, initial, observed_history, *, history_blocks):
         tokenize=pipe.tokenize,
         history_blocks=history_blocks,
         valid=pipe.geometry.actions_per_block,
+        task=pipe.config.get("task", "policy"),
     )
     sample.pop("video")
     actions = pipe.geometry.actions_per_block

@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Serve real-observation Policy inference in an activated accelerator environment.
+# Serve real-observation Policy or IDM inference in an activated accelerator environment.
 # Usage: bash scripts/causal_cosmos3/inference_scripts/serve_action.sh \
 #   --checkpoint /path/to/run/checkpoints/global_step_17184 \
 #   --config /path/to/matched_server.yaml
