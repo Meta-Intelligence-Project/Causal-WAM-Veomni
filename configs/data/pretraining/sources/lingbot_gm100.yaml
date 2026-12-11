@@ -1,0 +1,45 @@
+# 同型号共用一份 statistics；占位路径在训练前替换。
+# sampling / validation 由父配置设置；cameras 按各 root 元数据自动识别。
+sources:
+  - name: agibot_g1
+    roots:
+      - /path/to/Pretrain/Lingbot-GM100/standard_v3/AgiBotG1__*
+    statistics: /path/to/lingbot_gm100_agibot_g1_statistics.json
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: '256'
+    viewpoint: concat_view
+    read:
+      decode_threads: 1
+  - name: agilex_cobot_magic
+    roots:
+      - /path/to/Pretrain/Lingbot-GM100/standard_v3/AgileX__*
+    statistics: /path/to/lingbot_gm100_agilex_cobot_magic_statistics.json
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: '256'
+    viewpoint: concat_view
+    read:
+      decode_threads: 1
+  - name: galaxea_r1pro
+    roots:
+      - /path/to/Pretrain/Lingbot-GM100/standard_v3/GalaxeaR1Pro__*
+    statistics: /path/to/lingbot_gm100_galaxea_r1pro_statistics.json
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: '256'
+    viewpoint: concat_view
+    read:
+      decode_threads: 1

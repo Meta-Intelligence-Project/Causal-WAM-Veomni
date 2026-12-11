@@ -1,0 +1,271 @@
+# 按任务目录的型号前缀分组，区分大小写；同一前缀共用一份 statistics。
+# statistics 为占位路径，训练前替换；sampling / validation 由父配置设置。
+# cameras 按各 root 元数据自动识别。
+sources:
+- name: Agilex_Cobot_Magic
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/Agilex_Cobot_Magic_*
+  statistics: /path/to/robocoin_Agilex_Cobot_Magic_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: Agilex_Split_Aloha
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/Agilex_Split_Aloha_*
+  statistics: /path/to/robocoin_Agilex_Split_Aloha_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: AI2_Alphabot_2
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/AI2_Alphabot_2_*
+  statistics: /path/to/robocoin_AI2_Alphabot_2_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: AIRBOT_MMK2
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/AIRBOT_MMK2_*
+  statistics: /path/to/robocoin_AIRBOT_MMK2_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: Airbot_MMK2
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/Airbot_MMK2_*
+  statistics: /path/to/robocoin_Airbot_MMK2_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: AgiBot-g1
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/AgiBot-g1_*
+  statistics: /path/to/robocoin_AgiBot-g1_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: alpha_bot_2
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/alpha_bot_2_*
+  statistics: /path/to/robocoin_alpha_bot_2_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: Galaxea_R1_Lite
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galaxea_R1_Lite_*
+  statistics: /path/to/robocoin_Galaxea_R1_Lite_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: R1_Lite
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/R1_Lite_*
+  statistics: /path/to/robocoin_R1_Lite_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+# 保留原有目录范围，排除 outside_training_snapshot 的 Galbot_G1_pull_curtain。
+- name: Galbot_G1
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_G1_bag_*
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_G1_clear_*
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_G1_discard_towel_1
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_G1_fold_*
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_G1_hang_*
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_G1_line_*
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_G1_load_*
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_G1_move_*
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_G1_organize_table
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_G1_pick_*
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_G1_scrub_toilet
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_G1_steamer_storage_baozi
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_G1_store_*
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_G1_use_*
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_G1_wipe_mirror
+  statistics: /path/to/robocoin_Galbot_G1_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: Galbot_g1
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/Galbot_g1_*
+  statistics: /path/to/robocoin_Galbot_g1_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: Leju_Kuavo_4
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/Leju_Kuavo_4_*
+  statistics: /path/to/robocoin_Leju_Kuavo_4_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: leju_robot
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/leju_robot_*
+  statistics: /path/to/robocoin_leju_robot_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: RMC-AIDA-L
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/RMC-AIDA-L_*
+  statistics: /path/to/robocoin_RMC-AIDA-L_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: Realman_RMC_AIDA_L
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/Realman_RMC_AIDA_L_*
+  statistics: /path/to/robocoin_Realman_RMC_AIDA_L_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: Tianqin_A2
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/Tianqin_A2_*
+  statistics: /path/to/robocoin_Tianqin_A2_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: G1edu-u3
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/G1edu-u3_*
+  statistics: /path/to/robocoin_G1edu-u3_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1
+- name: Unitree_G1edu_u3
+  roots:
+  - /path/to/Pretrain/RoboCoin/standard_v3/Unitree_G1edu_u3_*
+  statistics: /path/to/robocoin_Unitree_G1edu_u3_statistics.json
+  columns:
+    state: state_unified
+    target: action_unified
+    state_mask: mask_state
+    target_mask: mask_action
+    target_offset: 0
+  resolution: '256'
+  viewpoint: concat_view
+  read:
+    decode_threads: 1

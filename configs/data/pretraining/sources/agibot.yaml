@@ -1,0 +1,18 @@
+# 同型号共用一份 statistics；占位路径在训练前替换。
+# sampling / validation 由父配置设置；cameras 按各 root 元数据自动识别。
+# 元数据未标注型号，暂保留一组；直接读取已生成的 action_unified。
+sources:
+  - name: agibot
+    roots:
+      - /path/to/Pretrain/AgiBot/standard_v3/task_*
+    statistics: /path/to/agibot_statistics.json
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: '256'
+    viewpoint: concat_view
+    read:
+      decode_threads: 1

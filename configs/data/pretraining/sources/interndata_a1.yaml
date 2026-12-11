@@ -1,0 +1,59 @@
+# 同型号共用一份 statistics；占位路径在训练前替换。
+# sampling / validation 由父配置设置；cameras 按各 root 元数据自动识别。
+sources:
+  - name: agilex_split_aloha
+    roots:
+      - /path/to/Pretrain/interndata-a1/standard_v3/*--split_aloha--*
+    statistics: /path/to/interndata_a1_agilex_split_aloha_statistics.json
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: '256'
+    viewpoint: concat_view
+    read:
+      decode_threads: 1
+  - name: arx_lift_2
+    roots:
+      - /path/to/Pretrain/interndata-a1/standard_v3/*--lift2--*
+    statistics: /path/to/interndata_a1_arx_lift_2_statistics.json
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: '256'
+    viewpoint: concat_view
+    read:
+      decode_threads: 1
+  - name: franka
+    roots:
+      - /path/to/Pretrain/interndata-a1/standard_v3/*--franka--*
+    statistics: /path/to/interndata_a1_franka_statistics.json
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: '256'
+    viewpoint: concat_view
+    read:
+      decode_threads: 1
+  - name: genie_1
+    roots:
+      - /path/to/Pretrain/interndata-a1/standard_v3/*--genie1--*
+    statistics: /path/to/interndata_a1_genie_1_statistics.json
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: '256'
+    viewpoint: concat_view
+    read:
+      decode_threads: 1

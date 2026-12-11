@@ -1,0 +1,17 @@
+# 同型号共用一份 statistics；占位路径在训练前替换。
+# sampling / validation 由父配置设置；cameras 按各 root 元数据自动识别。
+sources:
+  - name: xdof_abc_dual_arm
+    roots:
+      - /path/to/Pretrain/abc-130k/standard_v3/*
+    statistics: /path/to/abc_130k_xdof_abc_dual_arm_statistics.json
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: '256'
+    viewpoint: concat_view
+    read:
+      decode_threads: 1

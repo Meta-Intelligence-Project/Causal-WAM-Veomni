@@ -1,0 +1,20 @@
+# EgoSuite 单视角数据；statistics 占位路径在正式训练前替换。
+sources:
+  - name: egosuite
+    roots:
+      - /mnt/obs/egodata/egosuite_processed/v0/standard/*
+    statistics: /path/to/egosuite_statistics.json
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: '256'
+    viewpoint: concat_view
+    read:
+      decode_threads: 1
+    cameras:
+      head: observation.images.head_left
+      left: null
+      right: null

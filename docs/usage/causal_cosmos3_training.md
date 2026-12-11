@@ -641,7 +641,8 @@ candidates are errors, and zero-weight groups are excluded from the training sam
 packing both work unchanged. For continuous weighted training use
 `num_train_epochs: 1` and a positive `max_steps`.
 
-See the [design and compatibility details](../design/causal_cosmos3_sampling_groups.md).
+See the [pretraining mixture](../../configs/data/pretraining/sampling_groups.yaml) and
+[design and compatibility details](../design/causal_cosmos3_sampling_groups.md).
 
 ## JSON episode manifests
 

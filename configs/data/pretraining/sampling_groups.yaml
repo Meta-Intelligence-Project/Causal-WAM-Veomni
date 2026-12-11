@@ -1,0 +1,32 @@
+# robot / ego 等概率采样；各分类内部按有效候选样本均匀采样。
+# 子配置路径相对此文件；statistics 占位路径在正式训练前替换。
+# stage、geometry、candidates、sample 和 packing 仍由训练 recipe 设置。
+# 使用 source_weighted 时，训练 recipe 需设置正数 train.max_steps。
+sampling: source_weighted
+
+validation:
+  split_ratio: 0.05
+  seed: 73
+
+sampling_groups:
+  - name: robot
+    weight: 1
+    datasets:
+      - name: robocoin
+        config: ./sources/robocoin.yaml
+      - name: agibot
+        config: ./sources/agibot.yaml
+      - name: lingbot_gm100
+        config: ./sources/lingbot_gm100.yaml
+      - name: yam
+        config: ./sources/yam.yaml
+      - name: abc_130k
+        config: ./sources/abc_130k.yaml
+      - name: interndata_a1
+        config: ./sources/interndata_a1.yaml
+
+  - name: ego
+    weight: 1
+    datasets:
+      - name: egosuite
+        config: ./sources/egosuite.yaml
