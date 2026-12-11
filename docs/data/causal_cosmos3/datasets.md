@@ -65,8 +65,8 @@ does not create a pool.
 ## Video latent count
 
 The concrete Dataset owns `num_video_latents(window)`:
-[Action implementation](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L440),
-[Video implementation](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L524).
+[Action implementation](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L442),
+[Video implementation](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L526).
 It receives a legal Reader `Window` and returns the positive number of video
 latent frames **including tail padding**, not the number of latent blocks or
 supervised frames. It must use the same geometry as that Dataset's reader plan,
@@ -74,8 +74,8 @@ perform no reads, and consume no random state. Empty/illegal windows are rejecte
 by candidate construction or Reader planning before this method is called.
 
 Training calls it from
-[Action `make_sample`](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L444)
-and [Video `make_sample`](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L528).
+[Action `make_sample`](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L446)
+and [Video `make_sample`](../../../veomni/data/causal_cosmos3/datasets/dataset.py#L530).
 [Validation](../../../veomni/data/causal_cosmos3/datasets/validation.py#L208)
 uses the same count for full history. A subclass changing its temporal geometry
 must update this method with its read rules; using the wrong count changes
