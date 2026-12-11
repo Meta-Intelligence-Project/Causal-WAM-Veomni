@@ -21,7 +21,7 @@ Trainer 和独立辅助入口共用 [build_fixed_sample_dataloader](../../veomni
 | sampler | 可索引 Dataset 的打乱与 DP 分片；加权 IterableDataset 自己取样。 |
 | collator | 每 B 个样本组成一个 pack。 |
 | [Trainer._build_dataloader](../../veomni/trainer/causal_cosmos3.py#L232) | 仍只区分固定组包和 token 组包，固定路径调用共用函数。 |
-| [build_action_dataloader](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L349) | 构建 Dataset 后调用同一组包入口。 |
+| [build_action_dataloader](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L371) | 构建 Dataset 后调用同一组包入口。 |
 
 ## epoch 与组包分开判断
 

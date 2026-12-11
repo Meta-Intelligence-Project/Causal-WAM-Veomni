@@ -104,6 +104,20 @@ veomni/
 └── utils/              Shared utilities (logging, device, constants, helpers)
 ```
 
+Causal Cosmos3 `datasets/config.py::load_dataset_config` loads legacy sources unchanged
+or expands `sampling_groups` references before episode splitting. Expanded snapshots
+contain flat sources with sampling_group/dataset_name/original_name metadata and
+group name/weight pairs; reloading needs no child YAML. Child sources retain their
+own statistics and read options, while child sampling/validation/source weights do
+not control grouped training. In source_weighted mode, `build_dataset` nests existing StatefulConcatDataset
+instances per group, then reuses UniformSource and WeightedMultiSourceDataset:
+groups are weighted, candidates within each group are uniform with replacement.
+The same organization supports sample_uniform (also the default when omitted):
+all candidates are concatenated and all weights, including zero, are ignored;
+with samples_per_pack, training follows the existing finite epoch sampler.
+Validation still splits per leaf source and enumerates sample_uniform, even when
+some groups have no held-out sources. Shared samplers, loaders and trainers are unchanged.
+
 Causal Cosmos3 source resolution (`datasets/pipeline.py::resolve_source_roots`) accepts
 directories, directory globs and explicit JSON manifests in the existing `roots`
 list. Manifests supply `lerobot_path` and episode-ID whitelists; both dataset

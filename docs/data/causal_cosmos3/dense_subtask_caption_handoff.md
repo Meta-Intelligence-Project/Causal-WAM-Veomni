@@ -75,7 +75,7 @@ Video 子类不读取 action/state；按 `video_stride × temporal_compression �
 
 | 顺序 | 代码位置 | 关注内容 |
 | --- | --- | --- |
-| 1 | [`tasks/train_causal_cosmos3.py::parse_causal_cosmos3_args`](../../../tasks/train_causal_cosmos3.py#L25) | 组装 recipe 和 source YAML；实验字段进入 `dataset_config`。 |
+| 1 | [`tasks/train_causal_cosmos3.py::parse_causal_cosmos3_args`](../../../tasks/train_causal_cosmos3.py#L26) | 组装 recipe 和 source YAML；实验字段进入 `dataset_config`。 |
 | 2 | [`datasets/pipeline.py::build_dataset`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L210) | 根据 stage 和候选模式构造 Action/Video Frame Dataset。 |
 | 3 | [`frame_dataset.py::FrameCandidateConfig / FrameLabelConfig`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L36) | 窗口参数、逐帧标签列与文本表契约。 |
 | 4 | [`LeRobotFrameDataset::_candidate_ranges / locate`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L165) | 候选计数、前缀索引；Action/Video 分别在 `_candidate_ranges` 中提供可用长度。 |

@@ -2,8 +2,10 @@
 
 import copy
 import json
+from collections import Counter
 from contextlib import nullcontext
 from functools import partial
+from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
 
@@ -25,6 +27,7 @@ from veomni.data.causal_cosmos3 import (
     VideoDataset,
     build_action_dataloader,
     collate_action_pack,
+    load_dataset_config,
 )
 from veomni.data.causal_cosmos3.datasets.dataset import segment_windows
 from veomni.data.causal_cosmos3.datasets.frame_dataset import (
@@ -3499,7 +3502,11 @@ def test_frame_pack_count_is_owned_by_recipe_and_preserves_pack_batch_units(trai
 @pytest.mark.parametrize("stage", ["action", "video"])
 @pytest.mark.parametrize("rank", [0, 1])
 @pytest.mark.parametrize("max_steps", [None, 1])
-def test_frame_trainer_uses_finite_epochs_after_episode_split(tmp_path, roots, monkeypatch, stage, rank, max_steps):
+@pytest.mark.parametrize("grouped", [False, True])
+@pytest.mark.parametrize("roots", [(75, 41, 109)], indirect=True)
+def test_frame_trainer_uses_finite_epochs_after_episode_split(
+    tmp_path, roots, monkeypatch, stage, rank, max_steps, grouped
+):
     build_schedule = BaseTrainer._build_lr_scheduler
     args, cfg = action_args(tmp_path, roots, monkeypatch, "sample_uniform", rank=rank)
     add_split_episodes(roots[0], 3)
@@ -3511,6 +3518,13 @@ def test_frame_trainer_uses_finite_epochs_after_episode_split(tmp_path, roots, m
     if stage == "video":
         cfg["sample"].pop("mode")
         args.model.model_config.update(action_interface="none", state_dim=0)
+    if grouped:
+        path = write_grouped_config(tmp_path, cfg)
+        mixture = yaml.safe_load(path.read_text())
+        for group in mixture["sampling_groups"]:
+            group["weight"] = 0
+        path.write_text(yaml.safe_dump(mixture))
+        cfg = load_dataset_config(path)
     args.data.max_seq_len = 0
     args.data.dyn_bsz_buffer_size = 0
     args.train.max_steps = max_steps
@@ -3533,6 +3547,8 @@ def test_frame_trainer_uses_finite_epochs_after_episode_split(tmp_path, roots, m
     assert args.train.micro_batch_size == 1 and args.train.gradient_accumulation_steps == 2
     assert args.train.global_batch_size == 4 and args.train.dataloader_batch_size == 6
     count = len(base.train_dataset)
+    if grouped:
+        assert {ds.source.split("/")[0] for ds in dataset_subsets(base.train_dataset)} == {"robot", "ego"}
     expected_steps = (count + 11) // 12
     assert args._train_steps == expected_steps == len(loader)
     assert base.train_steps == args.train_steps == (max_steps or expected_steps)
@@ -3557,9 +3573,8 @@ def test_frame_trainer_uses_finite_epochs_after_episode_split(tmp_path, roots, m
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("stage", ["action", "video"])
 @pytest.mark.parametrize("roots", [(75, 41, 109)], indirect=True)
-def test_weighted_frame_trainer_uses_step_budget(tmp_path, roots, monkeypatch, stage):
-    from itertools import islice
-
+@pytest.mark.parametrize("grouped", [False, True])
+def test_weighted_frame_trainer_uses_step_budget(tmp_path, roots, monkeypatch, stage, grouped):
     build_schedule = BaseTrainer._build_lr_scheduler
     args, cfg = action_args(tmp_path, roots, monkeypatch, "source_weighted")
     for root, count in zip(roots, (4, 3, 5), strict=True):
@@ -3571,6 +3586,8 @@ def test_weighted_frame_trainer_uses_step_budget(tmp_path, roots, monkeypatch, s
         args.model.model_config.update(action_interface="none", state_dim=0)
     else:
         cfg["sample"]["mode"] = "policy"
+    if grouped:
+        cfg = load_dataset_config(write_grouped_config(tmp_path, cfg))
     args.data.max_seq_len = args.data.dyn_bsz_buffer_size = 0
     args.train.max_steps = 3
     args.train.num_train_epochs = 1
@@ -3594,7 +3611,11 @@ def test_weighted_frame_trainer_uses_step_budget(tmp_path, roots, monkeypatch, s
     assert args.train.dyn_bsz is False and args.train.dataloader_batch_size == 6
     assert args.train.global_batch_size == 4
     assert _split_episode_keys(dataset).isdisjoint(_split_episode_keys(trainer.base.validation_dataset))
-    expected_weights = np.array([source.get("weight", 1.0) for source in cfg["sources"]])
+    expected_weights = np.array(
+        [group["weight"] for group in cfg["sampling_groups"]]
+        if grouped
+        else [source.get("weight", 1.0) for source in cfg["sources"]]
+    )
     np.testing.assert_allclose(dataset._weights / dataset._weights.sum(), expected_weights / expected_weights.sum())
     assert not hasattr(trainer.base.validation_dataset, "_weights")
     iterator = iter(loader)
@@ -3605,6 +3626,10 @@ def test_weighted_frame_trainer_uses_step_budget(tmp_path, roots, monkeypatch, s
     assert cfg == original
     saved = yaml.safe_load((Path(args.train.checkpoint.output_dir) / "dataset_config.yaml").read_text())
     assert saved == cfg
+    if grouped:
+        for child in (tmp_path / "children").glob("*.yaml"):
+            child.unlink()
+        assert load_dataset_config(Path(args.train.checkpoint.output_dir) / "dataset_config.yaml") == cfg
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
@@ -3615,3 +3640,314 @@ def test_weighted_fixed_frame_trainer_requires_positive_integer_step_budget(tmp_
     args.train.max_steps = steps
     with pytest.raises(ValueError, match="positive train.max_steps"):
         CausalCosmos3Trainer(args, dataset_config=cfg, tokenize=tokenize)
+
+
+def write_grouped_config(tmp_path, cfg):
+    """Reference two existing source files, with deliberately conflicting child policies."""
+    directory = tmp_path / "children"
+    directory.mkdir(exist_ok=True)
+    groups = []
+    for name, sources in (("robot", cfg["sources"][:2]), ("ego", cfg["sources"][2:])):
+        (directory / f"{name}.yaml").write_text(
+            yaml.safe_dump(dict(sampling="sample_uniform", validation=dict(split_ratio=0.9), sources=sources))
+        )
+        groups.append(dict(name=name, weight=1, datasets=[dict(name="collection", config=f"children/{name}.yaml")]))
+    path = tmp_path / "grouped.yaml"
+    path.write_text(yaml.safe_dump({**{k: v for k, v in cfg.items() if k != "sources"}, "sampling_groups": groups}))
+    return path
+
+
+@pytest.mark.parametrize("mode", ["sample_uniform", "source_weighted"])
+def test_dataset_config_legacy_preserves_sources_and_sampling(tmp_path, roots, monkeypatch, mode):
+    patch_rank(monkeypatch, 0)
+    cfg = config(roots, mode, 0)
+    path = tmp_path / "legacy.yaml"
+    path.write_text(yaml.safe_dump(cfg))
+    loaded = load_dataset_config(path)
+    assert loaded == cfg
+    expected, actual = (build_dataset(c, tokenize) for c in (cfg, loaded))
+    expected = list(islice(expected, 6))
+    actual = list(islice(actual, 6))
+    assert signature([expected]) == signature([actual])
+
+
+@pytest.mark.parametrize("roots", [(75, 41, 109)], indirect=True)
+def test_sampling_groups_expand_before_training_entry_and_snapshot_reload(training_yaml, tmp_path, roots):
+    from tasks.train_causal_cosmos3 import parse_causal_cosmos3_args
+
+    cfg = config(roots, "source_weighted", 0)
+    cfg["validation"] = dict(split_ratio=0.2, seed=73)
+    # Repeated local names across different child files are valid.
+    cfg["sources"][2]["name"] = cfg["sources"][0]["name"]
+    cfg["sources"][0]["episodes"] = [17]
+    path = write_grouped_config(tmp_path, cfg)
+    _, loaded = parse_causal_cosmos3_args([str(training_yaml), "--data.train_path", str(path)])
+    assert loaded["sampling"] == "source_weighted" and loaded["validation"] == cfg["validation"]
+    assert loaded["sampling_groups"] == [dict(name="robot", weight=1), dict(name="ego", weight=1)]
+    for i, source in enumerate(loaded["sources"]):
+        group = "robot" if i < 2 else "ego"
+        original = cfg["sources"][i]
+        assert source == {
+            **original,
+            "name": f"{group}/collection/{original['name']}",
+            "sampling_group": group,
+            "dataset_name": "collection",
+            "original_name": original["name"],
+        }
+    snapshot = tmp_path / "snapshot.yaml"
+    snapshot.write_text(yaml.safe_dump(loaded))
+    path.unlink()
+    for child in (tmp_path / "children").glob("*.yaml"):
+        child.unlink()
+    assert load_dataset_config(snapshot) == loaded
+    snapshot.write_text(yaml.safe_dump(load_dataset_config(snapshot)))
+    assert load_dataset_config(snapshot) == loaded
+
+
+@pytest.mark.parametrize("roots", [(75, 41, 109)], indirect=True)
+def test_sampling_groups_preserve_independent_statistics_and_episode_split(tmp_path, roots, monkeypatch):
+    patch_rank(monkeypatch, 0)
+    cfg = config(roots, "source_weighted", 0)
+    for i, source in enumerate(cfg["sources"]):
+        stats = statistics()
+        for field in ("state", "action"):
+            stats[field]["low"] = [-10.0 * (i + 1)] * 55
+            stats[field]["high"] = [10.0 * (i + 1)] * 55
+        path = tmp_path / f"stats-{i}.json"
+        path.write_text(json.dumps(stats))
+        source["statistics"] = str(path)
+    # The ego source stays training-only, while both robot sources have held-out episodes.
+    for root in roots[:2]:
+        add_split_episodes(root, 4)
+    cfg["validation"] = dict(split_ratio=0.5, seed=73, max_episodes_per_source=1)
+    loaded = load_dataset_config(write_grouped_config(tmp_path, cfg))
+    old_train, old_eval, _ = split_dataset_config(cfg)
+    train, evaluation, manifest = split_dataset_config(loaded)
+    assert [s["episodes"] for s in train["sources"]] == [s["episodes"] for s in old_train["sources"]]
+    assert [s["episodes"] for s in evaluation["sources"]] == [s["episodes"] for s in old_eval["sources"]]
+    assert manifest["validation_count"] == 2
+    assert {s["sampling_group"] for s in evaluation["sources"]} == {"robot"}
+    training = build_dataset(train, tokenize)
+    heldout = build_dataset({**evaluation, "sampling": "sample_uniform"}, tokenize)
+    assert _split_episode_keys(training).isdisjoint(_split_episode_keys(heldout))
+    assert not hasattr(heldout, "_weights")
+    subsets = dataset_subsets(training)
+    assert len({id(ds.processor) for ds in subsets}) == 3
+    values, mask = torch.ones(1, 55), torch.tensor([True] + [False] * 54)
+    for i, ds in enumerate(subsets):
+        normalized, _ = ds.processor.normalize(values, mask, "action")
+        assert normalized[0, 0].item() == pytest.approx(1 / (10 * (i + 1)))
+        assert ds[0]["source"] == train["sources"][i]["name"]
+
+
+@pytest.mark.parametrize("roots", [(75, 41, 109)], indirect=True)
+def test_sampling_groups_candidate_probabilities_ignore_leaf_weights_and_partition(tmp_path, roots, monkeypatch):
+    patch_rank(monkeypatch, 0)
+    cfg = config(roots, "source_weighted", 0)
+    cfg.update(stage="video", candidates=dict(mode="frame_anchor", anchor_stride=1, max_blocks=1))
+    cfg["sources"][0]["weight"] = 1000
+    cfg["sources"][1]["weight"] = 0
+    loaded = load_dataset_config(write_grouped_config(tmp_path, cfg))
+    loaded["sampling_groups"][1]["weight"] = 3
+    # Inspect selected candidate identities without paying video decode cost.
+    monkeypatch.setattr(
+        VideoFrameDataset,
+        "__getitem__",
+        lambda self, index: dict(source=self.source, root=self.root, candidate_index=index, token_length=1),
+    )
+    built = build_dataset(loaded, tokenize)
+    pools = [stream.dataset for stream in built._datasets]
+    identities = [[(pool[i]["root"], pool[i]["candidate_index"]) for i in range(len(pool))] for pool in pools]
+    assert all(len(keys) == len(set(keys)) for keys in identities)
+    drawn = list(islice(built, 24000))
+    counts = Counter((s["root"], s["candidate_index"]) for s in drawn)
+    group_counts = Counter(s["source_name"] for s in drawn)
+    assert group_counts["robot"] / len(drawn) == pytest.approx(0.25, abs=0.015)
+    for probability, keys in zip((0.25, 0.75), identities, strict=True):
+        expected = len(drawn) * probability / len(keys)
+        for key in keys:
+            assert abs(counts[key] - expected) < 6 * np.sqrt(expected)
+    assert len(counts) < len(drawn)  # With replacement, including repeats inside one stream.
+    assert all(s["source"].startswith(s["source_name"] + "/") for s in drawn)
+    # Merge the two robot sources without changing their candidate pool.
+    merged = copy.deepcopy(loaded)
+    merged["sources"][0]["roots"] += merged["sources"].pop(1)["roots"]
+    pool = build_dataset(merged, tokenize)._datasets[0].dataset
+    assert [(pool[i]["root"], pool[i]["candidate_index"]) for i in range(len(pool))] == identities[0]
+
+
+@pytest.mark.parametrize("weight", [-1, float("nan"), float("inf"), True, "1", 0])
+def test_sampling_groups_reject_invalid_weights(tmp_path, weight):
+    path = tmp_path / "bad.yaml"
+    path.write_text(
+        yaml.safe_dump(
+            dict(sampling="source_weighted", sampling_groups=[dict(name="robot", weight=weight)], sources=[])
+        )
+    )
+    with pytest.raises(ValueError, match="weights"):
+        load_dataset_config(path)
+
+
+@pytest.mark.parametrize("roots", [(75, 41, 109)], indirect=True)
+def test_sampling_groups_reject_mixed_config_and_invalid_membership(tmp_path, roots):
+    path = write_grouped_config(tmp_path, config(roots, "source_weighted", 0))
+    original = yaml.safe_load(path.read_text())
+    path.write_text(yaml.safe_dump({**original, "sources": []}))
+    with pytest.raises(ValueError, match="Do not mix"):
+        load_dataset_config(path)
+    path.write_text(yaml.safe_dump(original))
+    loaded = load_dataset_config(path)
+    loaded["sources"][0]["sampling_group"] = "missing"
+    invalid_snapshot = tmp_path / "invalid_snapshot.yaml"
+    invalid_snapshot.write_text(yaml.safe_dump(loaded))
+    with pytest.raises(ValueError, match="Unknown sampling_group"):
+        load_dataset_config(invalid_snapshot)
+
+
+@pytest.mark.parametrize("roots", [(75, 41, 109)], indirect=True)
+def test_sampling_groups_empty_positive_group_and_zero_weight_group(tmp_path, roots, monkeypatch):
+    patch_rank(monkeypatch, 0)
+    loaded = load_dataset_config(write_grouped_config(tmp_path, config(roots, "source_weighted", 0)))
+    loaded["sources"] = loaded["sources"][:2]
+    with pytest.raises(ValueError, match="ego.*no training candidates"):
+        build_dataset(loaded, tokenize)
+    loaded["sampling_groups"][1]["weight"] = 0
+    built = build_dataset(loaded, tokenize)
+    assert built._source_names == ["robot"]
+    assert {s["source_name"] for s in islice(built, 4)} == {"robot"}
+
+
+@pytest.mark.parametrize("roots", [(75, 41, 109)], indirect=True)
+@pytest.mark.parametrize("workers", [0, 2])
+@pytest.mark.parametrize("fixed", [False, True])
+def test_sampling_groups_pack_real_candidates_across_ranks_and_workers(tmp_path, roots, monkeypatch, workers, fixed):
+    cfg = config(roots, "source_weighted", workers)
+    cfg.update(candidates=dict(mode="frame_anchor", max_blocks=1), train_steps=4)
+    cfg["sample"].update(mode="policy", full_history=True)
+    if fixed:
+        cfg["samples_per_pack"] = 3
+    loaded = load_dataset_config(write_grouped_config(tmp_path, cfg))
+    sequences = []
+    for rank in (0, 1):
+        patch_rank(monkeypatch, rank)
+        loader = build_action_dataloader(loaded, tokenize, collate_fn=collate_action_pack)
+        iterator = iter(loader)
+        steps = list(islice(iterator, cfg["train_steps"]))
+        assert len(steps) == cfg["train_steps"]
+        assert all(len(step) == cfg["grad_accum_iter"] for step in steps)
+        for step in steps:
+            for pack in step:
+                if fixed:
+                    assert len(pack["samples"]) == 3
+                else:
+                    assert (
+                        len(pack["samples"]) == 1
+                        or sum(s["token_length"] for s in pack["samples"]) <= cfg["token_budget"]
+                    )
+        samples = [s for step in steps for pack in step for s in pack["samples"]]
+        assert {s["source_name"] for s in samples} == {"robot", "ego"}
+        assert all(s["source"].startswith(s["source_name"] + "/") and "action" in s for s in samples)
+        sequences.append([(s["source"], s["candidate_index"]) for s in samples])
+        if fixed:
+            assert next(iterator)
+        del iterator, loader
+    assert sequences[0] != sequences[1]
+
+
+@pytest.mark.parametrize("roots", [(75, 41, 109)], indirect=True)
+def test_sampling_groups_nested_state_round_trip(tmp_path, roots, monkeypatch):
+    patch_rank(monkeypatch, 0)
+    loaded = load_dataset_config(write_grouped_config(tmp_path, config(roots, "source_weighted", 0)))
+    built = build_dataset(loaded, tokenize)
+    iterator = iter(built)
+    list(islice(iterator, 7))
+    state = copy.deepcopy(built.state_dict())
+    expected = signature([list(islice(iterator, 8))])
+    restored = build_dataset(loaded, tokenize)
+    restored.load_state_dict(state)
+    assert signature([list(islice(restored, 8))]) == expected
+
+
+@pytest.mark.parametrize("roots", [(75, 41, 109)], indirect=True)
+def test_sampling_groups_multiple_child_files_share_one_candidate_pool(tmp_path, roots, monkeypatch):
+    patch_rank(monkeypatch, 0)
+    cfg = config(roots, "source_weighted", 0)
+    cfg["sources"][2]["name"] = cfg["sources"][0]["name"]
+    path = write_grouped_config(tmp_path, cfg)
+    raw = yaml.safe_load(path.read_text())
+    other = raw["sampling_groups"].pop()["datasets"][0]
+    other["name"] = "other_collection"
+    raw["sampling_groups"][0]["datasets"].append(other)
+    path.write_text(yaml.safe_dump(raw))
+    loaded = load_dataset_config(path)
+    assert [s["name"] for s in loaded["sources"]] == [
+        "robot/collection/source0",
+        "robot/collection/source1",
+        "robot/other_collection/source0",
+    ]
+    built = build_dataset(loaded, tokenize)
+    assert built._source_names == ["robot"]
+    assert [ds.root for ds in dataset_subsets(built)] == [str(root) for root in roots]
+    assert len(built._datasets[0].dataset) == sum(len(ds) for ds in dataset_subsets(built))
+
+
+@pytest.mark.parametrize("invalid", ["group_name", "dataset_name", "source_name", "nested"])
+def test_sampling_groups_reject_ambiguous_names_and_nested_inputs(tmp_path, roots, invalid):
+    path = write_grouped_config(tmp_path, config(roots, "source_weighted", 0))
+    raw = yaml.safe_load(path.read_text())
+    child_path = tmp_path / "children/robot.yaml"
+    child = yaml.safe_load(child_path.read_text())
+    if invalid == "group_name":
+        raw["sampling_groups"][1]["name"] = "robot"
+    elif invalid == "dataset_name":
+        raw["sampling_groups"][0]["datasets"].append(dict(name="collection", config="children/ego.yaml"))
+    elif invalid == "source_name":
+        child["sources"][1]["name"] = child["sources"][0]["name"]
+    elif invalid == "nested":
+        child["sampling_groups"] = raw["sampling_groups"]
+    child_path.write_text(yaml.safe_dump(child))
+    path.write_text(yaml.safe_dump(raw))
+    message = "unique" if invalid.endswith("name") else "existing sources format"
+    with pytest.raises(ValueError, match=message):
+        load_dataset_config(path)
+
+
+@pytest.mark.parametrize("roots", [(75, 41, 109)], indirect=True)
+@pytest.mark.parametrize("weight", [None, 0, -1, "ignored"])
+@pytest.mark.parametrize("explicit_mode", [False, True])
+def test_sampling_groups_uniform_ignores_weights_and_preserves_candidate_pool(
+    tmp_path, roots, monkeypatch, weight, explicit_mode
+):
+    patch_rank(monkeypatch, 0)
+    cfg = config(roots, "sample_uniform", 0)
+    cfg["candidates"] = dict(mode="frame_anchor", max_blocks=1)
+    path = write_grouped_config(tmp_path, cfg)
+    mixture = yaml.safe_load(path.read_text())
+    if not explicit_mode:
+        mixture.pop("sampling")
+    for group in mixture["sampling_groups"]:
+        if weight is None:
+            group.pop("weight")
+        else:
+            group["weight"] = weight
+    path.write_text(yaml.safe_dump(mixture))
+    loaded = load_dataset_config(path)
+    for source in loaded["sources"]:
+        source["weight"] = 0
+    actual = build_dataset(loaded, tokenize)
+    expected = build_dataset(cfg, tokenize)
+    assert not isinstance(actual, torch.utils.data.IterableDataset)
+    assert len(actual) == len(expected)
+    assert [(ds.root, len(ds)) for ds in dataset_subsets(actual)] == [
+        (ds.root, len(ds)) for ds in dataset_subsets(expected)
+    ]
+    for rank in (0, 1):
+        from veomni.data.causal_cosmos3.datasets.pipeline import FrameEpochSampler
+
+        options = dict(samples_per_rank_step=6, num_replicas=2, rank=rank, seed=19)
+        assert list(FrameEpochSampler(actual, **options)) == list(FrameEpochSampler(expected, **options))
+    snapshot = tmp_path / "snapshot.yaml"
+    snapshot.write_text(yaml.safe_dump(loaded))
+    for child in (tmp_path / "children").glob("*.yaml"):
+        child.unlink()
+    assert load_dataset_config(snapshot) == loaded

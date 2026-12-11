@@ -214,6 +214,7 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
     dataset conversion cache. tokenize(prompt) must return actual final token IDs.
     Geometry must match the chosen VAE/network, supplied by the caller's config.
     stage defaults to action; video construction never loads action statistics.
+    Sampling-group configs must already be expanded and validated by load_dataset_config.
     """
     stage = config.get("stage", "action")
     if stage not in ("action", "video"):
@@ -328,6 +329,36 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
     if mode == "sample_uniform":
         dataset = StatefulConcatDataset([subset for group in groups for subset in group.datasets])
     elif mode == "source_weighted":
+        if "sampling_groups" in config:
+            # Each classification is one weighted source; concatenation gives
+            # every candidate equal probability regardless of dataset/subset size.
+            members = {group["name"]: [] for group in config["sampling_groups"]}
+            """
+            按照group(robot/ego)来归类数据集,整理成:
+                members = {
+                    "robot": [ agibot, robocoin],
+                    "ego": [ egosuite, egodex],
+                },
+            """
+            for source, dataset in zip(config["sources"], groups, strict=True):
+                members[source["sampling_group"]].append(dataset)
+                logger.info_rank0(
+                    f"Sampling source {source['name']}: group={source['sampling_group']}, candidates={len(dataset)}"
+                )
+            # 然后每个group 组合成一个StatefulConcatDataset，然后每个来源记录如下：
+            # names = ["robot", "ego"] weights = [1, 1]
+            groups, names, weights = [], [], []
+            for group in config["sampling_groups"]:
+                name, weight = group["name"], group["weight"]
+                count = sum(len(dataset) for dataset in members[name])
+                logger.info_rank0(f"Sampling group {name}: weight={weight}, candidates={count}")
+                if weight == 0:
+                    continue
+                if count == 0:
+                    raise ValueError(f"Positive-weight sampling group {name!r} has no training candidates")
+                groups.append(StatefulConcatDataset(members[name]))
+                names.append(name)
+                weights.append(weight)
         if any(not math.isfinite(w) or w < 0 for w in weights) or sum(weights) <= 0:
             raise ValueError("Source weights must be finite, nonnegative and have positive sum")
         dataset = WeightedMultiSourceDataset(

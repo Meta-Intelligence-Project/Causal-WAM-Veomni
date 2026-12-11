@@ -7,6 +7,7 @@ from pathlib import Path
 import yaml
 
 from veomni.arguments.parser import _add_arguments_recursive, _deep_update, _instantiate_recursive
+from veomni.data.causal_cosmos3.datasets.config import load_dataset_config
 from veomni.data.causal_cosmos3.transforms.tokenization import build_prompt_tokenizer, tokenize_prompt
 from veomni.trainer.causal_cosmos3 import CausalCosmos3Trainer
 from veomni.trainer.dit_trainer import VeOmniDiTArguments
@@ -58,9 +59,7 @@ def parse_causal_cosmos3_args(argv=None):
         train_config.pop("global_batch_size", None)
     args = _instantiate_recursive(VeOmniDiTArguments, config)
     configure_gradient_accumulation(args, steps)
-    with open(args.data.train_path) as stream:
-        sources = yaml.safe_load(stream)
-    dataset_config.update(sources)
+    dataset_config.update(load_dataset_config(args.data.train_path))
     condition_options = args.model.condition_model_cfg
     condition_options["stage"] = stage
     return args, dataset_config

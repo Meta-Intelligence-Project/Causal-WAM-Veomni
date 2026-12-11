@@ -1,5 +1,6 @@
 """Native causal Cosmos video/action datasets and the existing Action training pipeline."""
 
+from .datasets.config import load_dataset_config
 from .datasets.dataset import ActionDataset, CandidateConfig, LeRobotDataset, VideoDataset
 from .datasets.frame_dataset import (
     ActionFrameDataset,
@@ -47,6 +48,7 @@ __all__ = [
     "build_dataset",
     "collate_action_pack",
     "iter_frame_samples",
+    "load_dataset_config",
     "plan_frame_window",
     "plan_window",
     "read_metadata",

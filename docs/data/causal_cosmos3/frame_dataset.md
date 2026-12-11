@@ -261,7 +261,7 @@ train:
 
 | 接口 | 调用方与作用 |
 | --- | --- |
-| [`get_samples_per_pack(config)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L42) | Trainer 的 [`_setup`](../../../veomni/trainer/causal_cosmos3.py#L124) 和 [`build_action_dataloader`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L349) 调用，校验正整数及 frame_anchor 候选模式；未配置返回 None。 |
+| [`get_samples_per_pack(config)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L42) | Trainer 的 [`_setup`](../../../veomni/trainer/causal_cosmos3.py#L124) 和 [`build_action_dataloader`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L371) 调用，校验正整数及 frame_anchor 候选模式；未配置返回 None。 |
 | [`FrameEpochSampler`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L57) | `build_fixed_sample_dataloader` 构造，只调整父 sampler 的 num_samples/total_size，使每 rank 样本数整除 B*A；shuffle、分片、set_epoch 和状态接口继承 StatefulDistributedSampler。 |
 | [`collate_frame_step(samples, ...)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L68) | 原生 loader 调用，将一次更新的 B*A 条样本切成 A 个 pack，再逐 pack 调用传入的 collator。默认返回 list[packs]；训练返回 list[dict(samples=...)]。 |
 | [`build_fixed_sample_dataloader(...)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L75) | Trainer 的 [`_build_dataloader`](../../../veomni/trainer/causal_cosmos3.py#L232) 和 `build_action_dataloader` 共用；可索引 Dataset 返回有限 epoch，IterableDataset 返回无限流；每次迭代返回一次更新所需的全部 pack。 |

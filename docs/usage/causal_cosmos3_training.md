@@ -228,7 +228,7 @@ stage. Condition, Packing, model loss and the validation executor support both
 stages. `parse_causal_cosmos3_args()` in `tasks/train_causal_cosmos3.py` reads
 the DiT recipe and CLI overrides, extracts `data.stage`, `data.geometry`,
 `data.candidates`, `data.sample` and `data.color_jitter`, and loads the source YAML once. Configure
-`sampling`, optional `validation`, and `sources` in that file; keep experiment
+`sampling`, optional `validation`, and either `sources` or `sampling_groups` in that file; keep experiment
 parameters in the DiT recipe. The function returns `(args, dataset_config)`
 using the existing DiT argument classes and sets
 `model.condition_model_cfg.stage` from the recipe's `data.stage`.
@@ -489,7 +489,7 @@ or a `len(dataset)` calculation. Every source must still use `frame_anchor`.
 
 Cosmos3 source YAML has its own schema; the causal trainer disables the
 generic text multisource tracker that expects a `names` field.
-It owns only `sampling`, `validation` and `sources`. The DiT recipe owns
+It owns `sampling`, `validation` and `sources` or `sampling_groups`. The DiT recipe owns
 `data.stage`, `data.geometry`, `data.candidates`, `data.sample`, packing and
 dataloader options, plus the optimizer-step, accumulation and seed settings in
 `train`. Set `stage`, `geometry`, `candidates` and `sample` directly in the DiT
@@ -564,6 +564,84 @@ losses. The Cosmos3 adapter deliberately omits loader snapshots, including raw
 video buffers, while retaining training progress and RNG recovery. The shared
 dynamic loader keeps its existing exact-replay limitations; validate the selected
 worker configuration and topology independently.
+
+## Sampling groups across dataset files
+
+Use `sampling: source_weighted` with `sampling_groups` to control category
+probabilities while keeping every candidate within a category equally likely.
+For example, this mixture gives robot and ego 50% each, regardless of their sizes:
+
+```yaml
+sampling: source_weighted
+validation:
+  split_ratio: 0.05
+  seed: 73
+sampling_groups:
+  - name: robot
+    weight: 1
+    datasets:
+      - name: robocoin
+        config: ./robocoin.yaml
+      - name: agibot
+        config: ./agibot.yaml
+  - name: ego
+    weight: 1
+    datasets:
+      - name: egosuite
+        config: ./egosuite.yaml
+```
+
+Each child file uses the existing `sources` format. Keep separate sources for
+different statistics, action columns or camera layouts; no statistics are merged.
+The `datasets` layer only organizes files, and adds no sampling step or weight.
+Within robot, a source with 300 candidates has three times the total probability
+of a source with 100 candidates; every individual candidate has the same probability.
+Selection is with replacement, so equal category weights give expected proportions,
+not an exact quota in each optimizer batch.
+
+The same `sampling_groups` organization also supports `sampling: sample_uniform`
+(the default when `sampling` is omitted). All sources are concatenated, and both
+group and source weights are ignored, including zero weights. Group weights may
+be omitted in this mode. With `data.samples_per_pack`, training uses the existing
+finite epoch sampler, traversing all candidate indices with tail padding as needed.
+Category proportions then follow candidate counts rather than configured weights.
+
+`config` references are relative to the referring YAML. Existing source `roots`
+and `statistics` path semantics are unchanged. Only child `sources` are imported:
+child top-level options are not inherited, and child source weights are ignored
+for grouped sampling. Used independently, those same child files retain their
+original behavior. Group names, dataset names within a group and expanded source
+names must be unique. Loading and building do not deduplicate roots across sources;
+automatic validation splitting retains its requirement for unique source roots. Nested
+`sampling_groups` references are not supported.
+
+The training entry calls
+[load_dataset_config](../../veomni/data/causal_cosmos3/datasets/config.py#L43)
+before splitting episodes. Direct Python callers should use it as well:
+
+```python
+from veomni.data.causal_cosmos3 import load_dataset_config, build_dataset
+
+config = load_dataset_config("/path/to/mixture.yaml")
+# Add stage/geometry/candidates/sample settings just as for a legacy sources config.
+dataset = build_dataset(config, tokenize=tokenize)
+```
+
+The saved `dataset_config.yaml` contains expanded sources and classification
+metadata, so it can be reloaded without the child YAML files. Source names use
+`group/dataset/original_name`; each source also retains `sampling_group`,
+`dataset_name` and `original_name`. Training samples keep this leaf `source`
+identity, while the weighted sampler's `source_name` identifies the group.
+
+Automatic validation still splits episodes per original source and honors
+`max_episodes_per_source` at that level. It enumerates held-out data with
+`sample_uniform`, including sources whose training group has zero weight.
+In `source_weighted` mode, positive-weight groups with no remaining training
+candidates are errors, and zero-weight groups are excluded from the training sampler. Fixed and token-budget
+packing both work unchanged. For continuous weighted training use
+`num_train_epochs: 1` and a positive `max_steps`.
+
+See the [design and compatibility details](../design/causal_cosmos3_sampling_groups.md).
 
 ## JSON episode manifests
 
