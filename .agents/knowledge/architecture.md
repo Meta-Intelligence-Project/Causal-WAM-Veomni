@@ -118,8 +118,9 @@ validation split. See `docs/usage/causal_cosmos3_training.md` for the schema.
 
 The frame-sampling branch's `inverse_dynamics` mode jointly supervises video/action
 using the existing two video copies. Training datasets explicitly mark second-copy
-video targets. Per-sample layout modes isolate IDM video streams from action/state;
-IDM action and state share visibility into the first video copy. Other modes retain
+video targets. In IDM, V and action read the same block-start state, which reads
+only text and itself. Action reads current C, while V cannot read current C or
+action. C reads neither state nor action. Other modes retain
 legacy visibility. IDM action times are independently drawn (distribution/shift
 inherit video unless overridden); optional per-sample condition-video noise keeps
 the first latent clean and supplies actual times to IDM condition tokens. Fixed

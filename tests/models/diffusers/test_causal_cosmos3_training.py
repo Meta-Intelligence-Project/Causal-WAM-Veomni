@@ -2040,43 +2040,60 @@ def test_idm_dual_losses_and_multilayer_information_isolation(backend):
     with ops_config_scope(eager_ops_config()):
         torch.manual_seed(47)
         model = Cosmos3Model(tiny_config(num_hidden_layers=3))
-        reference = model(**inputs, attention_backend=backend)
+        reference = model(**inputs, attention_backend=backend, output_hidden_states=True)
         losses = model.loss(reference, targets)
         for value in losses.values():
             assert value.isfinite() and value > 0
+        state_grad = torch.autograd.grad(losses["video_loss"], model.state_proj_in.weight, retain_graph=True)[0]
+        assert state_grad.isfinite().all() and state_grad.abs().sum() > 0
         sum(losses.values()).backward()
         for name in ("proj_out", "action_proj_out", "state_proj_in"):
             grad = getattr(model, name).weight.grad
             assert grad is not None and grad.isfinite().all() and grad.abs().sum() > 0
 
-        # State/action must never leak back into either video stream across layers.
-        for key in ("state_tokens", "action_tokens"):
-            changed = {**inputs, key: inputs[key] + 3}
-            actual = model(**changed, attention_backend=backend)
-            torch.testing.assert_close(actual.video, reference.video, rtol=0, atol=0)
-            assert not torch.equal(actual.action, reference.action)
+        # State must never absorb action, either video copy or historical frames.
+        def forward_with_fixed_state(changed):
+            actual = model(**changed, attention_backend=backend, output_hidden_states=True)
+            torch.testing.assert_close(
+                actual.last_hidden_state[span.state], reference.last_hidden_state[span.state], rtol=0, atol=0
+            )
+            return actual
+
+        actual = forward_with_fixed_state({**inputs, "action_tokens": inputs["action_tokens"] + 3})
+        torch.testing.assert_close(actual.video, reference.video, rtol=0, atol=0)
+        assert not torch.equal(actual.action, reference.action)
 
         # Noisy video targets cannot become action conditions, even through state.
         changed = {**inputs, "video_tokens": inputs["video_tokens"].clone()}
         changed["video_tokens"][current_rows] += 3
-        actual = model(**changed, attention_backend=backend)
+        actual = forward_with_fixed_state(changed)
         torch.testing.assert_close(actual.action, reference.action, rtol=0, atol=0)
         torch.testing.assert_close(actual.video[clean_rows], reference.video[clean_rows], rtol=0, atol=0)
+
+        # The first C frame is visible history for V, but never for state.
+        changed = {**inputs, "video_tokens": inputs["video_tokens"].clone()}
+        changed["video_tokens"][clean_rows[0]] += 3
+        actual = forward_with_fixed_state(changed)
+        assert not torch.equal(actual.video[current_rows[1:3]], reference.video[current_rows[1:3]])
 
         # Only alter the last block's C: earlier history remains a legal V input.
         for key in ("video_tokens", "video_timesteps"):
             changed = {**inputs, key: inputs[key].clone()}
             changed[key][clean_rows[3:]] += 3 if key == "video_tokens" else 100
-            actual = model(**changed, attention_backend=backend)
+            actual = forward_with_fixed_state(changed)
             torch.testing.assert_close(actual.video[current_rows], reference.video[current_rows], rtol=0, atol=0)
             torch.testing.assert_close(actual.action[:32], reference.action[:32], rtol=0, atol=0)
             assert not torch.equal(actual.action[32:], reference.action[32:])
 
-        # No future state may influence the preceding block's actions.
+        # Only V and action in the same block can read the changed state.
         changed = {**inputs, "state_tokens": inputs["state_tokens"].clone()}
         changed["state_tokens"][1] += 3
         actual = model(**changed, attention_backend=backend)
+        torch.testing.assert_close(actual.video[clean_rows], reference.video[clean_rows], rtol=0, atol=0)
+        torch.testing.assert_close(actual.video[current_rows[:3]], reference.video[current_rows[:3]], rtol=0, atol=0)
+        assert not torch.equal(actual.video[current_rows[3:]], reference.video[current_rows[3:]])
         torch.testing.assert_close(actual.action[:32], reference.action[:32], rtol=0, atol=0)
+        assert not torch.equal(actual.action[32:], reference.action[32:])
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))

@@ -495,14 +495,16 @@ For the same block, visibility is:
 | Query | C | V | Action | State |
 | --- | --- | --- | --- | --- |
 | C | yes | no | no | no |
-| V | no | yes | no | no |
+| V | no | yes | no | yes |
 | Action | yes | no | yes | yes |
-| State | yes | no | yes | yes |
+| State | no | no | no | yes |
 
-All four streams also read text and the existing bounded history of earlier
-`C` frames. No stream reads future-block state. State remains an unnoised
-condition, using the existing projection without a time embedding or state loss.
-Both video copies exclude state/action KV, preventing cross-layer feedback.
+All four streams read text. Only C, V and Action read the bounded history of
+earlier C frames. As in Policy, State reads only text and same-block state.
+This lets V use the measured block-start state without indirectly reading
+current C or Action through State in later layers. Neither video copy reads Action.
+State remains unnoised, with no time embedding or state loss. Both video and
+action losses can now update the state projection.
 The model still shares GEN parameters; action gradients can update video
 representations through the condition stream. No detach or additional freeze
 is introduced.

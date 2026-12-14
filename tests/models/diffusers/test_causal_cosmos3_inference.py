@@ -116,7 +116,7 @@ def test_idm_stages_handoff_clean_latents_freeze_conditions_and_preserve_seeds(m
             assert sample[key] == value
 
 
-def test_native_idm_video_ignores_state_action_and_action_reads_predicted_video():
+def test_native_idm_video_reads_current_state_and_action_reads_predicted_video():
     torch.manual_seed(81)
     sample = payload_sample("id", actions=64)
     with ops_config_scope(eager_ops_config()):
@@ -128,16 +128,17 @@ def test_native_idm_video_ignores_state_action_and_action_reads_predicted_video(
 
     original = generate(sample)
     changed = copy.deepcopy(sample)
-    changed["states"] += 50
-    changed["action"] += 50
+    changed["states"][-1] += 50
     perturbed = generate(changed)
-    torch.testing.assert_close(original["video_latents"], perturbed["video_latents"], atol=0, rtol=0)
+    assert not torch.allclose(original["video_latents"][:, 3:], perturbed["video_latents"][:, 3:])
+    torch.testing.assert_close(original["video_latents"][:, :3], perturbed["video_latents"][:, :3], atol=0, rtol=0)
     assert not torch.allclose(original["action"][32:], perturbed["action"][32:])
     # Earlier state/action slots are placeholders, never context for the current block.
     changed = copy.deepcopy(sample)
     changed["states"][:-1] += 50
     changed["action"][:32] += 50
     past_changed = generate(changed)
+    torch.testing.assert_close(original["video_latents"], past_changed["video_latents"], atol=0, rtol=0)
     torch.testing.assert_close(original["action"][32:], past_changed["action"][32:], atol=0, rtol=0)
     # Unknown future C and action placeholders must not act as ground truth.
     changed = copy.deepcopy(sample)

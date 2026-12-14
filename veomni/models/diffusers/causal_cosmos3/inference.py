@@ -371,8 +371,8 @@ def sample_block(
 def sample_idm_block(model, sample, block, *, video_options, action_options, seed_block=None):
     """Generate V, then supply its latents as clean C for action denoising.
 
-    Both passes retain IDM visibility: V cannot read state/action; action reads
-    C + current state/action. No VAE conversion or caller-history mutation occurs.
+    Both passes read the current state. V cannot read action or current C;
+    action reads C, not V. No VAE conversion or caller-history mutation occurs.
     Each pass owns its scheduler and generators, using the original block/stream seeds.
     """
     frames = sample["video_latents"].shape[1]

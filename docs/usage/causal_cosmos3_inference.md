@@ -246,8 +246,9 @@ model generates video first and action second **within each 32-action block**:
 1. Encode only measured images with the session's streaming VAE. Supply the
    measured history and unknown future latents to
    [`sample_idm_block()`](../../veomni/models/diffusers/causal_cosmos3/inference.py).
-2. Denoise the future video V with action held fixed. Both passes use IDM
-   attention; video cannot read state/action.
+2. Denoise the future video V using the current measured state, text and
+   measured video history. V cannot read action or the current block's C.
+   In both passes, state reads only text and same-block state.
 3. Pass the generated video latents directly into clean condition video C.
    Freeze all video and denoise action, conditioned on C, text and the current
    measured state. There is **no VAE decode/re-encode between stages**, no

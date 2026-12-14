@@ -18,6 +18,10 @@ from torch.nn import functional as F
 from veomni.utils.import_utils import is_torch_npu_available
 
 
+MOD_VIDEO, MOD_ACTION, MOD_STATE = 1, 2, 3
+ROLE_TEXT, ROLE_CLEAN, ROLE_TARGET, ROLE_CONDITION, ROLE_STATE = -1, 0, 1, 2, 3
+
+
 @dataclass(frozen=True)
 class CausalLayout:
     """One entry per packed token, in the order used by position_ids.
@@ -26,8 +30,8 @@ class CausalLayout:
     Roles: text=-1, clean video=0, target=1, condition=2, state=3.
     Blocks: first latent=-1, then (latent_index - 1) // block_size.
     Each modality's payload follows its occurrence order in this layout.
-    IDM isolates its two video streams; action/state read the first video copy
-    and each other. Other tasks retain their original Scheme B visibility.
+    State reads only text and same-block state. In IDM, both denoising video
+    and action read state, but only action reads the current clean video.
     """
 
     sample_ids: tuple[int, ...]
@@ -67,29 +71,33 @@ class CausalLayout:
 def dense_generation_mask(layout, device):
     """Vectorized oracle, intentionally independent of the grouped planner."""
     s, b, r = (torch.tensor(x, device=device) for x in (layout.sample_ids, layout.block_ids, layout.roles))
-    gen = r != -1
+    gen = r != ROLE_TEXT
     qs, qb, qr = s[gen, None], b[gen, None], r[gen, None]
     ks, kb, kr = s[None, :], b[None, :], r[None, :]
     history = torch.tensor(layout.history_blocks, device=device)[qs]
     block_sizes = torch.tensor(layout.block_sizes, device=device)[qs]
     start = (1 + qb * block_sizes).clamp_min(0)
     frames = torch.tensor(layout.frame_ids, device=device)[None, :]
-    past = (kr == 0) & (kb < qb) & (frames >= start - history) & (frames < start)
-    same = (kb == qb) & torch.where(qr == 0, kr == 0, torch.where(qr == 2, kr == 2, (kr == 1) | (kr == 2)))
-    visible = (kr == -1) | past | same | ((qr != 0) & (kr == 3) & (kb == qb))
-    visible = torch.where(qr == 3, (kr == -1) | ((kr == 3) & (kb == qb)), visible)
+    past = (kr == ROLE_CLEAN) & (kb < qb) & (frames >= start - history) & (frames < start)
+    # Same-block video/action keys. State and text follow common rules below.
+    same = torch.where(
+        qr == ROLE_CLEAN,
+        kr == ROLE_CLEAN,
+        torch.where(qr == ROLE_CONDITION, kr == ROLE_CONDITION, (kr == ROLE_TARGET) | (kr == ROLE_CONDITION)),
+    )
     if "inverse_dynamics" in layout.modes:
         modalities = torch.tensor(layout.modalities, device=device)
         qm, km = modalities[gen, None], modalities[None, :]
-        action_query = (qm == 2) | (qm == 3)
-        action_key = (km == 2) | (km == 3)
-        same_idm = (kb == qb) & (
-            ((qr == 0) & (kr == 0))
-            | ((qm == 1) & (qr != 0) & (km == 1) & ((kr == 1) | (kr == 2)))
-            | (action_query & ((kr == 0) | action_key))
-        )
+        clean_visible = (qr == ROLE_CLEAN) & (kr == ROLE_CLEAN)
+        video_visible = (qm == MOD_VIDEO) & (qr != ROLE_CLEAN) & (km == MOD_VIDEO) & (kr != ROLE_CLEAN)
+        action_visible = (qm == MOD_ACTION) & ((kr == ROLE_CLEAN) | (km == MOD_ACTION))
         is_idm = torch.tensor([mode == "inverse_dynamics" for mode in layout.modes], device=device)[qs]
-        visible = torch.where(is_idm, (kr == -1) | past | same_idm, visible)
+        same = torch.where(is_idm, clean_visible | video_visible | action_visible, same)
+
+    # V and action can read state. State itself cannot relay video or action across layers.
+    same_state = (kb == qb) & (kr == ROLE_STATE)
+    visible = past | ((kb == qb) & same) | ((qr != ROLE_CLEAN) & same_state)
+    visible = (kr == ROLE_TEXT) | torch.where(qr == ROLE_STATE, same_state, visible)
     return (qs == ks) & visible
 
 
@@ -126,17 +134,17 @@ def prepare_attention(layout, device, backend="dense", max_kv_tokens=131072):
         return torch.tensor(values, dtype=torch.long, device=device)
 
     modalities = tuple(indices([i for i, m in enumerate(layout.modalities) if m == j]) for j in range(4))
-    gen = [i for i, r in enumerate(layout.roles) if r != -1]
+    gen = [i for i, r in enumerate(layout.roles) if r != ROLE_TEXT]
     buckets = defaultdict(list)
     clean_frames = defaultdict(list)
     text = defaultdict(list)
     for i, (s, r, b) in enumerate(zip(layout.sample_ids, layout.roles, layout.block_ids, strict=True)):
-        if r == -1:
+        if r == ROLE_TEXT:
             text[s].append(i)
         else:
             modality = layout.modalities[i] if layout.modes[s] == "inverse_dynamics" else -1
             buckets[s, r, b, modality].append(i)
-            if r == 0:
+            if r == ROLE_CLEAN:
                 clean_frames[s, layout.frame_ids[i]].append(i)
     # Text sample indices are relative to the text-only projections.
     text_offsets = {index: offset for offset, index in enumerate(i for i, m in enumerate(layout.modalities) if m == 0)}
@@ -165,28 +173,35 @@ def prepare_attention(layout, device, backend="dense", max_kv_tokens=131072):
         queries = [offset for offset, _ in items]
         keys = list(text[sample])
         is_idm = layout.modes[sample] == "inverse_dynamics"
-        if role != 3 or is_idm:
+        if role != ROLE_STATE:  # 除了state外的所有q，都要看历史的video
             start = max(0, 1 + block * layout.block_sizes[sample])
             for frame in range(max(0, start - layout.history_blocks[sample]), start):
                 keys.extend(clean_frames[sample, frame])
-        if is_idm:
-            if modality == 1:
-                # 当前 block 内，第一份条件视频 C（role=0）只读取同一份 C。
-                # 第二份视频 V 则读取同一份 V 中的预测目标（role=1）和已知条件（role=2）。
-                # (1, 2) 是角色编号；下方 modality=1 将读取范围限定为视频，不包含 action。
-                current_roles = (0,) if role == 0 else (1, 2)
-                for current in current_roles:
-                    keys.extend(buckets[sample, current, block, 1])
-            else:
-                # Both action and clean state queries read C + A + S.
-                keys.extend(buckets[sample, 0, block, 1])
-                keys.extend(buckets[sample, 1, block, 2])
-                keys.extend(buckets[sample, 2, block, 2])
-                keys.extend(buckets[sample, 3, block, 3])
-        else:
-            current_roles = {0: (0,), 1: (1, 2, 3), 2: (2, 3), 3: (3,)}[role]
+        if role == ROLE_STATE:
+            # 如果是State 只读取文本和当前 block 的 State。非 IDM 的桶按角色合并，modality 为 -1。
+            keys.extend(buckets[sample, ROLE_STATE, block, modality])
+        elif not is_idm:
+            current_roles = {
+                ROLE_CLEAN: (ROLE_CLEAN,),
+                ROLE_TARGET: (ROLE_TARGET, ROLE_CONDITION, ROLE_STATE),
+                ROLE_CONDITION: (ROLE_CONDITION, ROLE_STATE),
+            }[role]
             for current in current_roles:
                 keys.extend(buckets[sample, current, block, -1])
+        elif role == ROLE_CLEAN:
+            # IDM 当前 block 内，第一份条件视频 C 只读取同一份 C。
+            keys.extend(buckets[sample, ROLE_CLEAN, block, MOD_VIDEO])
+        elif modality == MOD_VIDEO:
+            # 第二份视频 V 读取同一份 V 的预测目标、已知条件，以及当前 State。
+            keys.extend(buckets[sample, ROLE_TARGET, block, MOD_VIDEO])
+            keys.extend(buckets[sample, ROLE_CONDITION, block, MOD_VIDEO])
+            keys.extend(buckets[sample, ROLE_STATE, block, MOD_STATE])
+        elif modality == MOD_ACTION:
+            # Action 读取当前 C、Action 和 State，不读取 V。
+            keys.extend(buckets[sample, ROLE_CLEAN, block, MOD_VIDEO])
+            keys.extend(buckets[sample, ROLE_TARGET, block, MOD_ACTION])
+            keys.extend(buckets[sample, ROLE_CONDITION, block, MOD_ACTION])
+            keys.extend(buckets[sample, ROLE_STATE, block, MOD_STATE])
         keys.sort()
         if len(keys) > 1_000_000 or len(queries) > 1_000_000:
             raise ValueError("One attention group exceeds the NPU TND token limit")

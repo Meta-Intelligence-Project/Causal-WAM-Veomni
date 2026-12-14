@@ -997,8 +997,14 @@ def test_invalid_timestep_and_supervision_metadata(key, value, match):
 def test_idm_visibility_and_legacy_visibility_in_mixed_pack(task):
     samples = [sample_input(task, actions=64), sample_input("policy")]
     if task == "id":
-        samples[0]["target_frame_indexes_vision"] = [1, 2, 3, 4]
+        # Include both target and condition positions in V and Action.
+        samples[0]["target_frame_indexes_vision"] = [1, 3, 4]
+        samples[0]["condition_frame_indexes_action"] = [0]
     layout, _, _ = build_packed_layout(samples)
+    # Independent same-block matrix, indexed by stream rather than numeric roles.
+    names = {0: "text", 1: "V", 2: "action", 3: "state"}
+    streams = ["C" if r == 0 else names[m] for r, m in zip(layout.roles, layout.modalities, strict=True)]
+    readable = {"C": {"C"}, "V": {"V", "state"}, "action": {"C", "action", "state"}}
     plan = prepare_attention(layout, "cpu", "grouped", max_kv_tokens=13)
     expected = torch.zeros(len(plan.gen_indexes), len(layout.roles), dtype=torch.bool)
     for row, q in enumerate(plan.gen_indexes.tolist()):
@@ -1009,16 +1015,10 @@ def test_idm_visibility_and_legacy_visibility_in_mixed_pack(task):
                 continue
             same_block = layout.block_ids[k] == block
             past = key_role == 0 and start - layout.history_blocks[sample] <= layout.frame_ids[k] < start
-            if sample == 0 and task == "id":
-                if layout.modalities[q] in (2, 3):
-                    same = same_block and (key_role == 0 or layout.modalities[k] in (2, 3))
-                elif role == 0:
-                    same = same_block and key_role == 0
-                else:
-                    same = same_block and layout.modalities[k] == 1 and key_role in (1, 2)
-                allowed = key_role == -1 or past or same
-            elif role == 3:
+            if role == 3:
                 allowed = key_role == -1 or (same_block and key_role == 3)
+            elif sample == 0 and task == "id":
+                allowed = key_role == -1 or past or (same_block and streams[k] in readable[streams[q]])
             else:
                 # Frozen scalar oracle for the pre-migration policy/FD contract.
                 allowed_roles = {0: (0,), 1: (1, 2, 3), 2: (2, 3)}[role]
