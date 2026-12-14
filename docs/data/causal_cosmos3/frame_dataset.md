@@ -60,7 +60,7 @@ sample = dataset.make_sample(0, mode="policy", history=9)
 
 `processor=None` 时可以使用 `read_sample` 检查原始 action/state，不能生成处理后样本。`ActionProcessor(None)` 可用于未归一化的数据检查；配置构建 action 样本要求实测统计量。`tokenize` 在原始检查中可选，处理后样本要求显式回调。
 
-Action/Video frame 数据类都支持 `color_jitter`，训练配置放在 `data.color_jitter`，参数见[颜色增强配置](../../usage/causal_cosmos3_training.md)。`dataset[index]` 在完成样本处理后，对所有帧和相机使用同一组颜色参数；`read_sample`、`make_sample` 和模型验证直接读取原图。未配置时关闭增强。
+Action/Video frame 数据类支持两种互斥的训练增强，参数见[图像增强配置](../../usage/causal_cosmos3_training.md)。`data.color_jitter` 在所有帧和相机间共享颜色参数。RoboTwin 后训练使用 `data.image_augmentation`，只对头部视角裁剪和旋转，每路相机独立采样外观参数，同一个样本内跨帧共享。两者都在 `dataset[index]` 完成样本处理后执行，未配置时关闭。`read_sample`、`make_sample` 和模型验证直接读取原图。
 
 ## 接口职责
 

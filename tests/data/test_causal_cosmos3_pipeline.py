@@ -4,6 +4,7 @@ import copy
 import json
 from collections import Counter
 from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -44,6 +45,7 @@ from veomni.data.causal_cosmos3.datasets.validation import (
 )
 from veomni.data.causal_cosmos3.readers.lerobot import Camera
 from veomni.data.causal_cosmos3.transforms.color_jitter import ColorJitterConfig, jitter_video
+from veomni.data.causal_cosmos3.transforms.image_augmentation import ImageAugmentation
 from veomni.data.causal_cosmos3.transforms.layout import resolve_camera_roles
 from veomni.data.causal_cosmos3.transforms.tokenization import (
     add_special_tokens,
@@ -333,6 +335,147 @@ def test_color_jitter_contrast_mean_is_per_camera_and_frame():
     torch.testing.assert_close(actual, video, atol=0, rtol=0)
 
 
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_image_augmentation_robotwin_recipe_and_validation(roots, monkeypatch):
+    from tasks.train_causal_cosmos3 import parse_causal_cosmos3_args
+    from veomni.data.causal_cosmos3.datasets import pipeline
+
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    monkeypatch.setattr(pipeline, "get_parallel_state", lambda: SimpleNamespace(dp_rank=0, sp_size=1))
+    _, cfg = parse_causal_cosmos3_args(
+        [
+            "configs/dit/posttraining/causal_cosmos3_edge_action_frame.yaml",
+            "--model.ops_implementation.rms_norm_implementation",
+            "eager",
+            "--model.ops_implementation.rotary_pos_emb_implementation",
+            "eager",
+        ]
+    )
+    assert not cfg.get("color_jitter")
+    assert ImageAugmentation(**cfg["image_augmentation"]) == ImageAugmentation(enabled=True)
+    add_split_episodes(roots[0], 2)
+    cfg.update(sources=config(roots[:1], "sample_uniform", 0)["sources"], validation=dict(split_ratio=0.5))
+    train, evaluation, _ = split_dataset_config(cfg)
+    assert train["image_augmentation"]["enabled"] and not evaluation["image_augmentation"]["enabled"]
+    for options in (train, evaluation):
+        ds = dataset_subsets(build_dataset(options, tokenize))[0]
+        assert ds.image_augmentation == ImageAugmentation(**options["image_augmentation"])
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_image_augmentation_hue_matches_torchvision():
+    from torchvision.transforms.v2 import functional as vision
+
+    from veomni.data.causal_cosmos3.transforms.image_augmentation import _shift_hue_
+
+    frame = torch.rand(3, 3, 16, 16, generator=torch.Generator().manual_seed(13))
+    frame[:, :, :2] = 0
+    frame[:, :, 2:4] = 0.5
+    for shift in (-0.5, -0.1, 0.1, 0.5):
+        actual = frame.clone()
+        _shift_hue_(actual, shift)
+        torch.testing.assert_close(actual, vision.adjust_hue(frame, shift), atol=1e-6, rtol=0)
+
+
+@pytest.fixture
+def neutral_image_augmentation():
+    return ImageAugmentation(
+        enabled=True,
+        probability=1,
+        rotation_degrees=(0, 0),
+        crop_linear_scale=(1, 1),
+        brightness=(1, 1),
+        contrast=(1, 1),
+        saturation=(1, 1),
+        hue_degrees=(0, 0),
+        gamma=(1, 1),
+        exposure_stops=(0, 0),
+        red_blue_gain=(1, 1),
+        blur_probability=0,
+        noise_sigma=0,
+        adain_probability=0,
+        fft_probability=0,
+    )
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_image_augmentation_adain_and_fft(neutral_image_augmentation):
+    # Two constant frames have zero per-frame variance but nonzero clip variance.
+    video = torch.zeros((3, 2, 6, 8), dtype=torch.uint8)
+    video[:, 1] = 255
+    cameras = [Camera("head", 0, 0, 6, 8)]
+    style = replace(
+        neutral_image_augmentation,
+        adain_probability=1,
+        adain_blend=(1, 1),
+        adain_target_mean=(0.5, 0.5),
+        adain_target_std=(0.25, 0.25),
+    )
+    result = style(video, cameras)
+    assert result[:, 0].eq(64).all() and result[:, 1].eq(191).all()
+    # Uniform spectral gain must scale every spatial frequency, including DC.
+    fft = replace(neutral_image_augmentation, fft_probability=1, fft_amplitude=(0.5, 0.5))
+    video[:, :, ::2, ::2] = 200
+    video[:, 1, 1::2] = 100
+    torch.testing.assert_close(fft(video, cameras).float(), video.float() / 2, atol=0.5, rtol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_image_augmentation_geometry_is_head_only(neutral_image_augmentation):
+    cameras = [Camera("high", 0, 0, 12, 18), Camera("left", 12, 0, 6, 9), Camera("right", 12, 9, 6, 9)]
+    video = torch.full((3, 5, 18, 18), 55, dtype=torch.uint8)
+    video[:, :, :12, :9] = 133
+    video[:, :, 12:, 9:] = 222
+    original = video.clone()
+    geometry = replace(neutral_image_augmentation, rotation_degrees=(180, 180))
+    result = geometry(video, cameras)
+    assert torch.equal(video, original)
+    assert torch.equal(result[:, :, :12], video[:, :, :12].flip((-2, -1)))
+    assert torch.equal(result[:, :, 12:], video[:, :, 12:])
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("width", [15, 16])
+def test_image_augmentation_shares_time_not_cameras(width, monkeypatch):
+    monkeypatch.setattr("random.getrandbits", lambda bits: 33)
+    cameras = [Camera("head", 0, 0, 12, width), Camera("left", 12, 0, 12, width), Camera(None, 24, 0, 12, width)]
+    video = torch.full((3, 9, 36, width), 120, dtype=torch.uint8)
+    transform = ImageAugmentation(
+        enabled=True,
+        probability=1,
+        crop_linear_scale=(1, 1),
+        rotation_degrees=(0, 0),
+        adain_probability=1,
+        blur_probability=1,
+        fft_probability=1,
+    )
+    augmented = transform(video, cameras)
+    assert torch.equal(augmented, augmented[:, :1].expand_as(augmented))
+    assert not torch.equal(augmented[:, :, :12], augmented[:, :, 12:24])
+    assert torch.equal(augmented[:, :, 24:], video[:, :, 24:])
+    assert torch.equal(transform(video, cameras), augmented)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_image_augmentation_rejects_invalid_settings_and_skips_disabled(roots, monkeypatch):
+    for options in (
+        dict(probability=1.1),
+        dict(blur_kernel=4),
+        dict(crop_linear_scale=(0, 1)),
+        dict(hue_degrees=(-190, 0)),
+        dict(fft_amplitude=(1.5, 0.5)),
+        dict(noise_sigma=float("nan")),
+    ):
+        with pytest.raises(ValueError, match="image_augmentation"):
+            ImageAugmentation(**options)
+    with pytest.raises(ValueError, match="only one"):
+        dataset(roots[0], color_jitter=dict(enabled=True), image_augmentation=dict(enabled=True))
+    monkeypatch.setattr("random.random", lambda: pytest.fail("Disabled augmentation must not consume RNG"))
+    video = torch.zeros((3, 2, 4, 4), dtype=torch.uint8)
+    assert ImageAugmentation()(video, []) is video
+    assert ImageAugmentation(enabled=True, probability=0)(video, []) is video
+
+
 @pytest.fixture(params=["segmented", "frame_anchor"])
 def jitter_dataset(roots, monkeypatch, request):
     from veomni.data.causal_cosmos3.readers import lerobot
@@ -342,7 +485,7 @@ def jitter_dataset(roots, monkeypatch, request):
 
     monkeypatch.setattr(lerobot, "decode_into", decode)
 
-    def build(stage, options, *, full_history=False):
+    def build(stage, options, *, full_history=False, image_augmentation=None):
         if request.param == "frame_anchor":
             cls = ActionFrameDataset if stage == "action" else VideoFrameDataset
             factory = partial(
@@ -360,6 +503,7 @@ def jitter_dataset(roots, monkeypatch, request):
         ds = factory(
             roots[0],
             color_jitter=options,
+            image_augmentation=image_augmentation,
             seed=73,
             full_history=full_history,
             candidates=candidates,
@@ -388,12 +532,19 @@ def test_color_jitter_disabled_preserves_pixels_and_rng(jitter_dataset, monkeypa
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("stage", ["action", "video"])
-def test_color_jitter_sample_preserves_task_history_and_targets(jitter_dataset, monkeypatch, stage):
-    draws = iter((0.85, 0.9, 0.95, 1.05, 1.1, 1.15))
-    monkeypatch.setattr(
-        "veomni.data.causal_cosmos3.transforms.color_jitter.random.uniform", lambda low, high: next(draws)
-    )
-    ds, baseline = jitter_dataset(stage, {"enabled": True}), jitter_dataset(stage, None)
+@pytest.mark.parametrize("augmentation", ["color_jitter", "image_augmentation"])
+def test_color_jitter_sample_preserves_task_history_and_targets(jitter_dataset, monkeypatch, stage, augmentation):
+    if augmentation == "image_augmentation":
+        seeds = iter((17, 29))
+        monkeypatch.setattr("random.getrandbits", lambda bits: next(seeds))
+        ds = jitter_dataset(stage, None, image_augmentation=dict(enabled=True, probability=1))
+    else:
+        draws = iter((0.85, 0.9, 0.95, 1.05, 1.1, 1.15))
+        monkeypatch.setattr(
+            "veomni.data.causal_cosmos3.transforms.color_jitter.random.uniform", lambda low, high: next(draws)
+        )
+        ds = jitter_dataset(stage, {"enabled": True})
+    baseline = jitter_dataset(stage, None)
     actual, raw = ds[0], baseline[0]
     assert not torch.equal(actual["video"], raw["video"])
     for name in raw.keys() - {"video"}:

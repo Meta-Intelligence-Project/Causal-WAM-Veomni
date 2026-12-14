@@ -45,13 +45,31 @@ model:
 data:
   train_path: configs/data/posttraining/robotwin.yaml
   stage: action
-  color_jitter:
+  image_augmentation:
+    # CloudRobo-WM RGB recipe. One gate per sample, camera-specific draws shared over time.
     enabled: true
-    # SWAM RoboTwin strengths; all frames and views share the sampled factors.
-    brightness: 0.3
-    contrast: 0.4
-    saturation: 0.5
-    hue: 0.08
+    probability: 0.8
+    # Head camera only. Wrist views retain their original geometry.
+    crop_linear_scale: [0.95, 1.0]
+    rotation_degrees: [-5.0, 5.0]
+    # All present cameras. Probabilities below are conditional on the sample gate.
+    brightness: [0.6, 1.4]
+    contrast: [0.6, 1.4]
+    saturation: [0.6, 1.4]
+    hue_degrees: [-36.0, 36.0]
+    gamma: [0.7, 1.4]
+    exposure_stops: [-0.5, 0.5]
+    red_blue_gain: [0.85, 1.15]
+    blur_probability: 0.3
+    blur_kernel: 5
+    blur_sigma: [0.1, 2.0]
+    noise_sigma: 0.03
+    adain_probability: 0.5
+    adain_target_mean: [0.2, 0.8]
+    adain_target_std: [0.05, 0.3]
+    adain_blend: [0.2, 0.5]
+    fft_probability: 0.5
+    fft_amplitude: [0.5, 1.5]
   geometry:
     actions_per_block: 32
     video_stride: 4

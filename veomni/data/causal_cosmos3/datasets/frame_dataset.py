@@ -27,6 +27,7 @@ from ..readers.lerobot import (
     validate_frame_window,
 )
 from ..transforms.color_jitter import ColorJitterConfig, jitter_video
+from ..transforms.image_augmentation import ImageAugmentation
 from ..transforms.layout import VIEW_ROLES, camera_layout, format_prompt, resolve_camera_roles, view_description
 from ..transforms.processing import Geometry, num_valid_video_latents, video_token_layout
 from .dataset import MODES
@@ -96,6 +97,7 @@ class LeRobotFrameDataset(Dataset, ABC):
         prompt_formatter=None,
         video=True,
         color_jitter=None,
+        image_augmentation=None,
         labels=None,
         video_stride=4,
         seed=0,
@@ -105,6 +107,9 @@ class LeRobotFrameDataset(Dataset, ABC):
         subtask_mode: Literal["task", "subtask_concat", "subtask_single"] = "subtask_concat",
     ):
         self.color_jitter = ColorJitterConfig(**({} if color_jitter is None else color_jitter))
+        self.image_augmentation = ImageAugmentation(**({} if image_augmentation is None else image_augmentation))
+        if self.image_augmentation.enabled and self.color_jitter.enabled:
+            raise ValueError("Enable only one of image_augmentation and color_jitter")
         self.candidates = candidates or FrameCandidateConfig()
         if subtask_mode not in ("task", "subtask_concat", "subtask_single"):
             raise ValueError("subtask_mode must be 'task', 'subtask_concat' or 'subtask_single'")
@@ -412,7 +417,9 @@ class LeRobotFrameDataset(Dataset, ABC):
             episode = int(self.episodes["episode_index"][row])
             try:
                 sample = self.make_sample(index)
-                if self.color_jitter.active and "video" in sample:
+                if self.image_augmentation.enabled and "video" in sample:
+                    sample["video"] = self.image_augmentation(sample["video"], sample["window"].cameras)
+                elif self.color_jitter.active and "video" in sample:
                     factors = self.color_jitter.sample_factors()
                     sample["video"] = jitter_video(sample["video"], sample["window"].cameras, factors)
                 return sample
@@ -475,6 +482,7 @@ class ActionFrameDataset(LeRobotFrameDataset):
         prompt_formatter=None,
         video=True,
         color_jitter=None,
+        image_augmentation=None,
         labels=None,
         video_stride=None,
         seed=0,
@@ -523,6 +531,7 @@ class ActionFrameDataset(LeRobotFrameDataset):
             prompt_formatter=prompt_formatter,
             video=video,
             color_jitter=color_jitter,
+            image_augmentation=image_augmentation,
             labels=labels,
             video_stride=self.geometry.video_stride if video_stride is None else video_stride,
             seed=seed,

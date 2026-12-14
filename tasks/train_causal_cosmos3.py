@@ -49,8 +49,9 @@ def parse_causal_cosmos3_args(argv=None):
     for section in ("geometry", "candidates", "sample", "color_jitter"):
         values = data_config.pop(section, {})
         dataset_config[section] = values
-    if "samples_per_pack" in data_config:
-        dataset_config["samples_per_pack"] = data_config.pop("samples_per_pack")
+    for key in ("image_augmentation", "samples_per_pack"):
+        if key in data_config:
+            dataset_config[key] = data_config.pop(key)
 
     train_config = config.setdefault("train", {})
     steps = train_config.pop("grad_accum_iter", None)

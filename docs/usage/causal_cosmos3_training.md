@@ -60,7 +60,7 @@ data:
     hue: 0.0
 ```
 
-Omitting `color_jitter` or its `enabled` field disables augmentation. Explicit
+Omitting `color_jitter` or its `enabled` field disables this jitter. Explicit
 `enabled: false` also preserves the original pixels and draws no random factors.
 Defaults for the four strengths are `0.2`, `0.2`, `0.2`, and `0.0`.
 `enabled` must be a boolean; strengths must be finite nonnegative numbers, with
@@ -93,9 +93,34 @@ Dataset directly, omit `color_jitter` or set `enabled: false`.
 Frame validation continues to call `make_sample()` directly with full history.
 Direct `make_sample()` and independent inference use unaugmented reader paths.
 
-Augmentation draws factors with Python's standard `random.uniform`, using the
+Color jitter draws factors with Python's standard `random.uniform`, using the
 framework/DataLoader worker initialization. It owns no separate generator or
 Dataset checkpoint state. The trainer retains the restart semantics below.
+
+The RoboTwin post-training recipe in
+`configs/dit/posttraining/causal_cosmos3_edge_action_frame.yaml` enables
+`data.image_augmentation` for CloudRobo-WM style RGB augmentation. Other recipes
+default to disabled. Enable only one of `image_augmentation` and `color_jitter`.
+Both use the same training read path. Automatic validation disables both,
+and raw reads, `make_sample()` and inference keep the original pixels.
+
+* A single draw selects a window with probability 0.8. Within that window,
+  each real camera gets its own parameters, shared across history, conditioning
+  and target frames, including the noise pattern and FFT gains. The worker's
+  Python RNG seeds a local NumPy generator for each selected window.
+* Only the head view gets a random linear crop (0.95–1.0) and in-plane
+  rotation (±5°). One bilinear warp operates inside the decoded camera
+  rectangle. Out-of-bounds pixels are reset to black. Wrists, empty slots
+  and camera boundaries keep their positions.
+* Each camera gets brightness, clip-wide contrast, saturation, hue in degrees,
+  gamma, exposure in stops, red/blue gain, optional blur and pixel noise.
+  AdaIN varies channel means and standard deviations over the whole clip.
+  FFT perturbs spatial amplitudes per channel with conjugate-symmetric gains.
+  Blur (0.3), AdaIN (0.5) and FFT (0.5) are independent draws conditional on
+  selection. Set their respective probabilities to zero to disable them.
+* Set `crop_linear_scale: [1, 1]` and `rotation_degrees: [0, 0]` to test
+  appearance alone. Set `image_augmentation.enabled: false` to disable the
+  entire transform. The recipe lists all ranges and probabilities.
 
 Cosmos3 action/video data recovery always uses **restart**, without a mode flag
 or YAML switch. Model, optimizer, scheduler, training step and training RNG
@@ -227,7 +252,7 @@ stage before construction, and `iter_validation_batches()` enumerates either
 stage. Condition, Packing, model loss and the validation executor support both
 stages. `parse_causal_cosmos3_args()` in `tasks/train_causal_cosmos3.py` reads
 the DiT recipe and CLI overrides, extracts `data.stage`, `data.geometry`,
-`data.candidates`, `data.sample` and `data.color_jitter`, and loads the source YAML once. Configure
+`data.candidates`, `data.sample`, `data.color_jitter` and optional `data.image_augmentation`, and loads the source YAML once. Configure
 `sampling`, optional `validation`, and either `sources` or `sampling_groups` in that file; keep experiment
 parameters in the DiT recipe. The function returns `(args, dataset_config)`
 using the existing DiT argument classes and sets
