@@ -249,6 +249,7 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
                         rank=rank,
                         prompt_formatter=None,
                         color_jitter=config.get("color_jitter"),
+                        image_augmentation=config.get("image_augmentation"),
                         **read_options,
                     )
                     if stage == "action":

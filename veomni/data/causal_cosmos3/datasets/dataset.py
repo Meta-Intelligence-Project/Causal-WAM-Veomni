@@ -15,6 +15,7 @@ from torch.utils.data import ConcatDataset, Dataset, IterableDataset, get_worker
 
 from ..readers.lerobot import ActionColumns, episode_frame_bounds, plan_window, read_info, read_metadata, read_window
 from ..transforms.color_jitter import ColorJitterConfig, jitter_video
+from ..transforms.image_augmentation import ImageAugmentation
 from ..transforms.layout import (
     VIEW_ROLES,
     camera_layout,
@@ -90,9 +91,13 @@ class LeRobotDataset(Dataset, ABC):
         prompt_formatter=None,
         video=True,
         color_jitter=None,
+        image_augmentation=None,
     ):
         # 公共初始化只依赖 metadata，不读取动作数据、模板或统计量。
         self.color_jitter = ColorJitterConfig(**({} if color_jitter is None else color_jitter))
+        self.image_augmentation = ImageAugmentation(**({} if image_augmentation is None else image_augmentation))
+        if self.image_augmentation.enabled and self.color_jitter.enabled:
+            raise ValueError("Enable only one of image_augmentation and color_jitter")
         self.root = str(Path(root).resolve())
         self.source, self.tokenize = source, tokenize
         self.candidates = candidates or CandidateConfig()
@@ -257,7 +262,9 @@ class LeRobotDataset(Dataset, ABC):
     def __getitem__(self, index, **options):
         try:
             sample = self.make_sample(index, **options)
-            if self.color_jitter.active and "video" in sample:
+            if self.image_augmentation.enabled and "video" in sample:
+                sample["video"] = self.image_augmentation(sample["video"], sample["window"].cameras)
+            elif self.color_jitter.active and "video" in sample:
                 factors = self.color_jitter.sample_factors()
                 sample["video"] = jitter_video(sample["video"], sample["window"].cameras, factors)
             return sample
@@ -374,6 +381,7 @@ class ActionDataset(LeRobotDataset):
         prompt_formatter=None,
         video=True,
         color_jitter=None,
+        image_augmentation=None,
     ):
         self.processor = processor
         self.columns = columns or ActionColumns()
@@ -416,6 +424,7 @@ class ActionDataset(LeRobotDataset):
             prompt_formatter=prompt_formatter,
             video=video,
             color_jitter=color_jitter,
+            image_augmentation=image_augmentation,
         )
 
     def _episode_bounds(self, length):
