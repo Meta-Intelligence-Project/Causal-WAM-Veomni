@@ -703,6 +703,12 @@ directory entries use all their episodes and JSON entries use their listed
 episodes. Duplicate resolved directories within a source are rejected, including
 duplicates across manifests or between a manifest and a directory entry.
 
+For all three input forms, resolved roots missing `meta/info.json` are skipped
+with a warning naming the source and root, before validation splitting or Dataset
+construction. Their episode mappings are removed as well. A source with no
+remaining roots fails at startup. Existing but malformed or unsupported metadata
+still raises an error; missing payload files are not covered by this filtering.
+
 A source containing JSON manifests must omit both `episodes` and `read.episodes`
 to avoid competing selections. Directory-only sources retain both existing
 episode-selection forms. When automatic validation is enabled, the shared

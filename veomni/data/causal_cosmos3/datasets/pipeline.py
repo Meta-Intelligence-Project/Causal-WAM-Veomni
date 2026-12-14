@@ -132,7 +132,7 @@ def _read_source_manifest(path):
 
 
 def resolve_source_roots(source):
-    """Normalize directory/glob/JSON roots without mutating the supplied source."""
+    """Normalize roots and skip missing info.json without mutating the supplied source."""
     selections, has_json = {}, False
     for entry in source["roots"]:
         path = Path(entry)
@@ -167,6 +167,17 @@ def resolve_source_roots(source):
         if set(episodes) != set(selections):
             raise ValueError("Episode mapping must cover exactly the resolved source roots")
         resolved_source["episodes"] = episodes
+    roots = []
+    for root in resolved_source["roots"]:
+        if not (Path(root) / "meta/info.json").exists():
+            logger.warning_rank0(f"Skipping root in source {source['name']}: missing meta/info.json: {root}")
+            continue
+        roots.append(root)
+    if not roots:
+        raise ValueError(f"No selected roots with meta/info.json in source {source['name']}")
+    resolved_source["roots"] = roots
+    if isinstance(resolved_source.get("episodes"), dict):
+        resolved_source["episodes"] = {root: resolved_source["episodes"][root] for root in roots}
     return resolved_source
 
 

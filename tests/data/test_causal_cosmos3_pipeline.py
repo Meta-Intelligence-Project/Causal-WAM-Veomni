@@ -1343,9 +1343,9 @@ def test_dataset_factory_pool_propagates_errors_and_closes_pool(roots, monkeypat
     monkeypatch.setattr(pipeline, "get_context", mp.get_context)
     cfg = config(roots[:1], "sample_uniform", 0)
     cfg["stage"] = "video"
-    (roots[0] / "meta/info.json").unlink()
+    (roots[0] / "meta/info.json").write_text(json.dumps(dict(codebase_version="v2.1")))
     children = {child.pid for child in mp.active_children()}
-    with pytest.raises(FileNotFoundError, match="info.json") as error:
+    with pytest.raises(ValueError, match="Expected LeRobot v3.0") as error:
         build_dataset(cfg, tokenize)
     assert error.value.__cause__ is not None
     assert {child.pid for child in mp.active_children()} == children
@@ -2423,13 +2423,76 @@ def test_json_source_requires_selected_roots(tmp_path, selections):
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_source_directory_globs_skip_files_and_preserve_literal_paths(tmp_path):
     root = tmp_path / "dataset[0].json"
-    root.mkdir()
+    (root / "meta").mkdir(parents=True)
+    (root / "meta/info.json").write_text("{}")
     (tmp_path / "ignored.txt").write_text("not a dataset")
     (tmp_path / "ignored.json").write_text("not a manifest")
     cfg = dict(name="fixture", roots=[str(tmp_path / "*")])
     resolved = resolve_source_roots(cfg)
     assert resolved == dict(cfg, roots=[str(root)])
     assert resolve_source_roots(resolved) == resolved
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("entry_kind", ["directory", "glob", "json"])
+@pytest.mark.parametrize("stage", ["action", "video"])
+@pytest.mark.parametrize("split", [False, True])
+def test_missing_info_roots_are_skipped_before_split_and_build(roots, tmp_path, monkeypatch, entry_kind, stage, split):
+    import veomni.data.causal_cosmos3.datasets.pipeline as pipeline
+
+    patch_rank(monkeypatch, 0)
+    warnings = []
+    monkeypatch.setattr(pipeline.logger, "warning_rank0", warnings.append)
+    selections = {str(root): add_split_episodes(root, 4)[::2] for root in roots}
+    (roots[1] / "meta/info.json").unlink()
+    cfg = config(roots[:1], "sample_uniform", 0)
+    cfg.update(stage=stage, validation=dict(split_ratio=0.5, seed=73))
+    cfg["sources"][0].update(episodes={str(roots[0]): selections[str(roots[0])]})
+    expected = copy.deepcopy(cfg)
+    source = cfg["sources"][0]
+    if entry_kind == "json":
+        source["roots"] = [write_source_manifest(tmp_path / "selected.json", selections)]
+        source.pop("episodes")
+    else:
+        source["roots"] = list(selections) if entry_kind == "directory" else [str(tmp_path / "[01]")]
+        source["episodes"] = selections
+    before = copy.deepcopy(cfg)
+    if split:
+        actual_train, actual_validation, summary = split_dataset_config(cfg)
+        expected_train, expected_validation, expected_summary = split_dataset_config(expected)
+        assert summary == expected_summary
+        pairs = [(actual_train, expected_train), (actual_validation, expected_validation)]
+    else:
+        pairs = [(cfg, expected)]
+    for actual, clean in pairs:
+        assert _split_episode_keys(build_dataset(actual, tokenize)) == _split_episode_keys(
+            build_dataset(clean, tokenize)
+        )
+    assert cfg == before
+    assert any(
+        "source0" in warning and str(roots[1]) in warning and "meta/info.json" in warning for warning in warnings
+    )
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_missing_info_rejects_empty_source(roots):
+    (roots[0] / "meta/info.json").unlink()
+    with pytest.raises(ValueError, match="No selected roots.*fixture"):
+        resolve_source_roots(dict(name="fixture", roots=[str(roots[0])]))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("invalid", ["json", "version"])
+@pytest.mark.parametrize("split", [False, True])
+def test_existing_invalid_info_still_fails(roots, monkeypatch, invalid, split):
+    patch_rank(monkeypatch, 0)
+    path = roots[0] / "meta/info.json"
+    path.write_text("{" if invalid == "json" else json.dumps(dict(codebase_version="v2.1")))
+    cfg = config(roots[:1], "sample_uniform", 0)
+    cfg["validation"] = dict(split_ratio=0.5)
+    error, match = (json.JSONDecodeError, None) if invalid == "json" else (ValueError, "Expected LeRobot v3.0")
+    with pytest.raises(error, match=match):
+        split_dataset_config(cfg) if split else build_dataset(cfg, tokenize)
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
