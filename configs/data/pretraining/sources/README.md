@@ -11,8 +11,10 @@
 
 ## 使用 G6 质检窗口
 
-现有通配符配方保持整集行为。使用 G6 清单时，在 robot 子配置中按下例指定已映射到
-`/mnt/obs/egodata/Pretrain` 的 JSON 清单。每个 robot source 都要显式配置索引。
+6 份 Robot 子配置中的全部 28 个 source 默认读取各 root 下的
+`meta/unified_train_index.jsonl`。通配符仍会选中匹配目录中的所有 episode。
+如需仅使用 G6 入选的 episode，请将 `roots` 替换为已映射到
+`/mnt/obs/egodata/Pretrain` 的 JSON 清单，示例见下方。
 EgoSuite source 省略该字段，两组共用父配置的 `source_weighted` 采样。
 若某个 root 缺少已配置的索引文件，会打印警告并使用该 root 中入选 episode 的全部帧。
 越界窗口按 episode 边界裁剪，空窗口和反向窗口不产生候选。索引中缺少某个入选 ID 时，仅该集使用全部帧，并汇总告警。入选 ID 重复时仍会报错。
@@ -35,8 +37,8 @@ sources:
 RoboCoin 直接按任务目录前缀分组；其他数据集依据 `/mnt/obs/egodata/Pretrain` 下
 各 root 的 `meta/info.json` 分组，用型号前缀或 `*--型号--*` 匹配目录。`roots` 在初始化时展开，因此新上传的匹配目录也会被纳入。
 下表 root 数为首次核对时的数量，不是固定数量，也不代表已通过质检的训练数据量。
-本次仅组织目录及统计量归属，没有迁移交付文件中的 episode 筛选、原始 train/validation
-划分或 `episode_window_index` 窗口筛选。启用父配置的自动 validation 划分时，
+默认配置未导入交付文件中的 episode 白名单和原始 train/validation 划分。
+启用父配置的自动 validation 划分时，
 划分和 `max_episodes_per_source` 均以这里的 source（通常为型号）为单位。
 
 | 文件 | source 数 | root 数 | 型号依据 |

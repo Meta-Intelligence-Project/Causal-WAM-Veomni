@@ -6,6 +6,7 @@ sampling: source_weighted
 
 validation:
   split_ratio: 0.05
+  max_episodes_per_source: 10 # 50
   seed: 73
 
 sampling_groups:

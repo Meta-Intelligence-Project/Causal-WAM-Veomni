@@ -2,6 +2,7 @@
 # sampling / validation 由父配置设置；cameras 按各 root 元数据自动识别。
 sources:
   - name: agilex_split_aloha
+    episode_window_index: meta/unified_train_index.jsonl
     roots:
       - /path/to/Pretrain/interndata-a1/standard_v3/*--split_aloha--*
     statistics: /path/to/interndata_a1_agilex_split_aloha_statistics.json
@@ -16,6 +17,7 @@ sources:
     read:
       decode_threads: 1
   - name: arx_lift_2
+    episode_window_index: meta/unified_train_index.jsonl
     roots:
       - /path/to/Pretrain/interndata-a1/standard_v3/*--lift2--*
     statistics: /path/to/interndata_a1_arx_lift_2_statistics.json
@@ -30,6 +32,7 @@ sources:
     read:
       decode_threads: 1
   - name: franka
+    episode_window_index: meta/unified_train_index.jsonl
     roots:
       - /path/to/Pretrain/interndata-a1/standard_v3/*--franka--*
     statistics: /path/to/interndata_a1_franka_statistics.json
@@ -44,6 +47,7 @@ sources:
     read:
       decode_threads: 1
   - name: genie_1
+    episode_window_index: meta/unified_train_index.jsonl
     roots:
       - /path/to/Pretrain/interndata-a1/standard_v3/*--genie1--*
     statistics: /path/to/interndata_a1_genie_1_statistics.json

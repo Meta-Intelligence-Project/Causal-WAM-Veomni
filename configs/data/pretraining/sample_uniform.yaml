@@ -1,0 +1,30 @@
+# 全部 source 的候选帧合并后均匀采样，robot / ego 仅用于组织子配置。
+# 搭配 frame_anchor 和固定 samples_per_pack，可保留 train.max_steps: null。
+# 训练前替换子配置中的 roots 和 statistics。严格使用 G6 时将 roots 指向 episode 清单。
+sampling: sample_uniform
+
+validation:
+  split_ratio: 0.05
+  max_episodes_per_source: 10 # 50
+  seed: 73
+
+sampling_groups:
+  - name: robot
+    datasets:
+      - name: robocoin
+        config: ./sources/robocoin.yaml
+      - name: agibot
+        config: ./sources/agibot.yaml
+      - name: lingbot_gm100
+        config: ./sources/lingbot_gm100.yaml
+      - name: yam
+        config: ./sources/yam.yaml
+      - name: abc_130k
+        config: ./sources/abc_130k.yaml
+      - name: interndata_a1
+        config: ./sources/interndata_a1.yaml
+
+  - name: ego
+    datasets:
+      - name: egosuite
+        config: ./sources/egosuite.yaml

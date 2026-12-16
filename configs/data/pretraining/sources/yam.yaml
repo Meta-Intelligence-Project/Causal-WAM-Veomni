@@ -2,6 +2,7 @@
 # sampling / validation 由父配置设置；cameras 按各 root 元数据自动识别。
 sources:
   - name: bi_yam_follower
+    episode_window_index: meta/unified_train_index.jsonl
     roots:
       - /path/to/Pretrain/YAM/standard_v3/yam
     statistics: /path/to/yam_bi_yam_follower_statistics.json

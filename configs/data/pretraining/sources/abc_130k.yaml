@@ -2,6 +2,7 @@
 # sampling / validation 由父配置设置；cameras 按各 root 元数据自动识别。
 sources:
   - name: xdof_abc_dual_arm
+    episode_window_index: meta/unified_train_index.jsonl
     roots:
       - /path/to/Pretrain/abc-130k/standard_v3/*
     statistics: /path/to/abc_130k_xdof_abc_dual_arm_statistics.json
