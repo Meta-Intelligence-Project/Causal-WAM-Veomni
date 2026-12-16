@@ -67,6 +67,12 @@ data:
     mode_weights: [1, 1, 1]  # 顺序: [forward_dynamics, inverse_dynamics, policy]
     full_history: true
     subtask_mode: task
+    action_prefix:  # 仅对 policy 样本生效（FD/ID 样本不受影响）
+      enabled: true
+      prob: 0.5  # 50% 保留 d=0（无前缀），50% 在 [min_steps, max_steps] 内随机采样
+      min_steps: 1
+      max_steps: 16
+      noise_std: 0.01  # 按 prob 概率对带前缀的 block 加微噪，其余保留干净前缀；设为 0 关闭加噪
   samples_per_pack: 8  # 每个 pack 的样本数；实际 global batch = 此值 × DP 卡数 × grad_accum_iter。
   max_seq_len: -1
   log_sample: false

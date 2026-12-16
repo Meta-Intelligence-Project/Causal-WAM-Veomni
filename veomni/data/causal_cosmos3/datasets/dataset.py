@@ -14,6 +14,7 @@ import torch
 from torch.utils.data import ConcatDataset, Dataset, IterableDataset, get_worker_info
 
 from ..readers.lerobot import ActionColumns, episode_frame_bounds, plan_window, read_info, read_metadata, read_window
+from ..transforms.action_prefix import ActionPrefixConfig
 from ..transforms.color_jitter import ColorJitterConfig, jitter_video
 from ..transforms.layout import (
     VIEW_ROLES,
@@ -374,10 +375,13 @@ class ActionDataset(LeRobotDataset):
         prompt_formatter=None,
         video=True,
         color_jitter=None,
+        action_prefix=None,
     ):
         self.processor = processor
         self.columns = columns or ActionColumns()
         self.geometry = geometry or Geometry()
+        self.action_prefix = ActionPrefixConfig.from_value(action_prefix)
+        self.action_prefix.validate_geometry(self.geometry.actions_per_block)
         candidates = candidates or CandidateConfig()
         candidates.validate(self.geometry)
         for key, value in {
@@ -457,6 +461,7 @@ class ActionDataset(LeRobotDataset):
         raw = read_window(window, video=self.video, tolerance_s=self.tolerance_s, decode_threads=self.decode_threads)
         if mode is None or history is None:
             self._get_rng()
+        explicit_mode = mode is not None
         # 这里随机选择训练任务和 history；候选编号由外层采样逻辑决定。
         if mode is None:
             mode = str(self.rng.choice(MODES, p=self.mode_weights)) if self.mode == "joint" else self.mode
@@ -478,6 +483,8 @@ class ActionDataset(LeRobotDataset):
         sample.update(token_layout=layout, token_length=sum(layout.values()))
         sample["condition_frame_indexes_vision"] = list(range(latents)) if mode == "inverse_dynamics" else [0]
         sample["condition_frame_indexes_action"] = list(range(window.actions)) if mode == "forward_dynamics" else []
+        if not explicit_mode and mode == "policy" and self.action_prefix.enabled:
+            self.action_prefix.apply(sample, actions_per_block=self.geometry.actions_per_block, rng=self._get_rng())
         return sample
 
 

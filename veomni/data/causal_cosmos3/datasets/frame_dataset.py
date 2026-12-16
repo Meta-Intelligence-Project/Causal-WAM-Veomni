@@ -26,6 +26,7 @@ from ..readers.lerobot import (
     read_source_fps,
     validate_frame_window,
 )
+from ..transforms.action_prefix import ActionPrefixConfig
 from ..transforms.color_jitter import ColorJitterConfig, jitter_video
 from ..transforms.layout import VIEW_ROLES, camera_layout, format_prompt, resolve_camera_roles, view_description
 from ..transforms.processing import Geometry, num_valid_video_latents, video_token_layout
@@ -494,10 +495,13 @@ class ActionFrameDataset(LeRobotFrameDataset):
         full_history=True,
         history_range=(1, 32),
         subtask_mode: Literal["task", "subtask_concat", "subtask_single"] = "subtask_concat",
+        action_prefix=None,
     ):
         self.columns = columns or ActionColumns()
         self.processor = processor
         self.geometry = geometry or Geometry()
+        self.action_prefix = ActionPrefixConfig.from_value(action_prefix)
+        self.action_prefix.validate_geometry(self.geometry.actions_per_block)
         if video_stride is not None and video_stride != self.geometry.video_stride:
             raise ValueError("video_stride must match the action geometry")
         self.mode = mode
@@ -566,6 +570,7 @@ class ActionFrameDataset(LeRobotFrameDataset):
         raw = self.read_sample(index, video=False)
         total = len(raw["action"])
         latents = 1 + total // self.geometry.actions_per_latent
+        explicit_mode = mode is not None
         if mode is None:
             mode = str(self._get_rng().choice(MODES, p=self.mode_weights)) if self.mode == "joint" else self.mode
         history = self.select_history(latents, explicit=history)
@@ -587,6 +592,8 @@ class ActionFrameDataset(LeRobotFrameDataset):
             condition_frame_indexes_vision=list(range(latents)) if mode == "inverse_dynamics" else [0],
             condition_frame_indexes_action=list(range(total)) if mode == "forward_dynamics" else [],
         )
+        if not explicit_mode and mode == "policy" and self.action_prefix.enabled:
+            self.action_prefix.apply(sample, actions_per_block=self.geometry.actions_per_block, rng=self._get_rng())
         return sample
 
 

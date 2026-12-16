@@ -102,6 +102,8 @@ def split_dataset_config(config):
         raise ValueError("Automatic episode split requires unique source names")
     training, evaluation = copy.deepcopy(config), copy.deepcopy(config)
     evaluation["color_jitter"] = {**(evaluation.get("color_jitter") or {}), "enabled": False}
+    if isinstance(evaluation.get("sample"), dict) and "action_prefix" in evaluation["sample"]:
+        evaluation["sample"]["action_prefix"] = {**(evaluation["sample"]["action_prefix"] or {}), "enabled": False}
     training["sources"], evaluation["sources"] = [], []
     evaluation.pop("train_episode_fraction", None)
     evaluation["validation"].pop("split_ratio")
