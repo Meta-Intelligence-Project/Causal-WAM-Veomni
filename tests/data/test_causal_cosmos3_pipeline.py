@@ -4014,3 +4014,28 @@ def test_sampling_groups_uniform_ignores_weights_and_preserves_candidate_pool(
     for child in (tmp_path / "children").glob("*.yaml"):
         child.unlink()
     assert load_dataset_config(snapshot) == loaded
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("roots", [(75, 71, 109)], indirect=True)
+def test_weighted_frame_sources_mix_manifest_windows_and_full_episodes(tmp_path, roots, monkeypatch):
+    patch_rank(monkeypatch, 0)
+    cfg = config(roots, "source_weighted", 0)
+    cfg["candidates"] = dict(mode="frame_anchor", max_blocks=2)
+    for i, root in enumerate(roots[:2]):
+        path = tmp_path / f"selection-{i}.json"
+        path.write_text(json.dumps([dict(lerobot_path=str(root), episodes=[17])]))
+        index = "meta/unified_train_index.jsonl"
+        (root / index).write_text('{"episode_index":17,"window":[4,69]}\n')
+        cfg["sources"][i].update(roots=[str(path)], episode_window_index=index)
+    built = build_dataset(load_dataset_config(write_grouped_config(tmp_path, cfg)), tokenize)
+    subsets = dataset_subsets(built)
+    assert [len(ds) for ds in subsets] == [65, 65, 109]
+    assert subsets[-1].anchor_stops is None
+    samples = list(islice(built, 24))
+    assert {s["source_name"] for s in samples} == {"robot", "ego"}
+    for sample in samples:
+        w = sample["window"]
+        lo, hi = (4, 69) if sample["source_name"] == "robot" else (0, 109)
+        assert (w.window_start, w.window_stop) == (lo, hi)
+        assert lo <= w.anchor - w.past <= w.anchor <= w.anchor + w.future < hi

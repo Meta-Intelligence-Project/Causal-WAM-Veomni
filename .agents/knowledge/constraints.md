@@ -290,7 +290,17 @@ Core files:
   Action/Video read_sample and the same block geometry/max_blocks as training.
   Dataset constructors have no past_frames/future_frames parameters. Legacy frame_window/segmented configuration and sampling stay intact,
   including mixed sources where max_blocks applies only to frame_anchor.
-- Training enumerates all strided anchors in episodes capable of at least one
+- Optional source-level `episode_window_index` applies only to `frame_anchor`.
+  Join at most one JSONL window per selected episode ID. Start the stride
+  at lo and bound split eligibility, block expansion, probes, action targets
+  and validation to [lo, hi). Preserve physical offsets and timestamps.
+  Unconfigured sources use whole episodes without probing for an index.
+  A missing configured file warns and falls back to full selected episodes
+  for that root. Clip bounds to the episode, treating empty, reversed or
+  disjoint windows as zero length. Missing records in an existing index
+  use the full range only for those selected episodes, with a summary warning.
+  Duplicate records for selected episodes remain errors.
+- Training enumerates all strided anchors in ranges capable of at least one
   complete block plus endpoint, accounting for action target_offset. Keep split
   eligibility consistent. Collect blocks in SWAM order t, t-S, t+S, ...; stop each
   side at an episode boundary or a different raw task at its block start.

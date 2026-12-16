@@ -10,6 +10,7 @@ import pyarrow.parquet as pq
 import pytest
 import torch
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from veomni.data.causal_cosmos3 import ActionColumns, Geometry, plan_window, read_metadata, read_rows, read_window
 from veomni.data.causal_cosmos3.readers.video import decode_into
 
@@ -176,7 +177,7 @@ def test_video_matching_uses_same_fps_tolerance(root, monkeypatch, fps, toleranc
         fps=fps,
         height=2,
         width=2,
-        cameras=(SimpleNamespace(top=0, left=0, height=2, width=2),),
+        cameras=(SimpleNamespace(key="cam", top=0, left=0, height=2, width=2),),
         video_paths=("unused.mp4",),
         video_offsets=(0.0,),
     )
@@ -325,3 +326,84 @@ def test_optional_null_metadata_falls_back(root):
     _, episodes = read_metadata(root)
     assert episodes["source_fps"][0] == 25 and np.isnan(episodes["source_fps"][1])
     assert episodes["data/file_from_offset"].tolist() == [0, 9]
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_missing_episode_window_index_warns_and_keeps_full_metadata(root, monkeypatch):
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+
+    warnings = []
+    monkeypatch.setattr(reader.logger, "warning_rank0", warnings.append)
+    _, expected = read_metadata(root)
+    assert not warnings
+    index = "meta/unified_train_index.jsonl"
+    _, actual = read_metadata(root, episode_window_index=index, selected_episodes=[99])
+    np.testing.assert_equal(actual, expected)
+    assert len(warnings) == 1 and str(root / index) in warnings[0]
+    (root / index).mkdir()
+    with pytest.raises(IsADirectoryError):
+        read_metadata(root, episode_window_index=index)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_episode_window_index_joins_selected_ids_without_changing_storage(root, monkeypatch):
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+
+    warnings = []
+    monkeypatch.setattr(reader.logger, "warning_rank0", warnings.append)
+    index = "meta/unified_train_index.jsonl"
+    (root / index).write_text('{"episode_index":99,"window":[2,9],"views":[]}\n')
+    _, ep = read_metadata(root, episode_window_index=index, selected_episodes=[99])
+    assert not warnings
+    np.testing.assert_array_equal(ep["window_start"], [0, 2])
+    np.testing.assert_array_equal(ep["window_stop"], [9, 9])
+    np.testing.assert_array_equal(ep["data/file_from_offset"], [0, 9])
+    np.testing.assert_array_equal(ep["dataset_from_index"], [100, 109])
+    assert "window_start" not in read_metadata(root)[1]
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("partial", [True, False])
+def test_episode_window_index_falls_back_only_for_missing_records(root, monkeypatch, partial):
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+
+    warnings = []
+    monkeypatch.setattr(reader.logger, "warning_rank0", warnings.append)
+    index = "meta/unified_train_index.jsonl"
+    (root / index).write_text(
+        '{"episode_index":42,"window":[-1,6]}\n{"episode_index":88,"window":[0,3]}\n' if partial else ""
+    )
+    _, ep = read_metadata(root, episode_window_index=index, selected_episodes=[42, 99])
+    np.testing.assert_array_equal(ep["window_start"], [0, 0])
+    np.testing.assert_array_equal(ep["window_stop"], [6 if partial else 9, 9])
+    missing = 1 if partial else 2
+    assert len(warnings) == 1 and f"{root / index}: {missing} selected episodes missing windows" in warnings[0]
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize(
+    "window,expected",
+    [
+        ([-1, 6], (0, 6)),
+        ([1, 10], (1, 9)),
+        ([-2, 10], (0, 9)),
+        ([-4, -2], (0, 0)),
+        ([10, 12], (9, 9)),
+        ([3, 3], (3, 3)),
+        ([4, 3], (4, 4)),
+    ],
+)
+def test_episode_window_index_clips_to_episode(root, window, expected):
+    index = "meta/unified_train_index.jsonl"
+    (root / index).write_text(json.dumps(dict(episode_index=42, window=window)))
+    _, ep = read_metadata(root, episode_window_index=index, selected_episodes=[42])
+    assert (ep["window_start"][0], ep["window_stop"][0]) == expected
+    assert (ep["window_start"][1], ep["window_stop"][1]) == (0, 9)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_episode_window_index_rejects_duplicate_after_clipping(root):
+    index = "meta/unified_train_index.jsonl"
+    (root / index).write_text('{"episode_index":42,"window":[-1,0]}\n' * 2)
+    with pytest.raises(ValueError, match="unified_train_index.jsonl:2: duplicate window"):
+        read_metadata(root, episode_window_index=index, selected_episodes=[42])

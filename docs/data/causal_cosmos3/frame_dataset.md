@@ -32,13 +32,40 @@ cameras:
 
 - `candidates` 统一配置 `mode=frame_anchor`、候选间隔 `anchor_stride` 和两侧合计的块数上限 `max_blocks`。max_blocks 默认 4，必须是正整数。Action/Video 共用这些默认值和校验。Dataset 不再提供 past_frames/future_frames 或单独的固定帧窗配置。
 - Action 的块跨度 S=`actions_per_block`；Video 的 S=`最终 video_stride × temporal_compression × latent_block_size`。S 由各自 geometry 推导，最多采集 K 个真实完整块，不再把帧数预算换算为块数。
-- 能容纳至少一个完整块及末端观测的 episode，按 `0, anchor_stride, … < L` 枚举所有起点，包括末帧。Action 同时考虑 target_offset 的可用范围；过短 episode 不产生候选。自动 split 使用相同的最小块要求。
+- 在能容纳至少一个完整块及末端观测的范围 `[lo, hi)` 内，枚举 `lo + k × anchor_stride < hi`，步长为 1 时包括末帧。Action 同时考虑 target_offset 的可用范围；过短 episode 不产生候选。自动 split 使用相同的最小块要求。
 - 从原始 t 开始，依次尝试 `t、t-S、t+S、t-2S、t+2S…`；某侧越界或块起点的原始 task 与 t 不同，就停止该侧。三种 subtask_mode 均只使用原始 task 选窗，允许跨 subtask；subtask 标签只用于窗口采好后的文本选择。
 - 原始起点不是有效窗口的保证。`read_sample/make_sample` 对无效起点抛出 EmptyTemporalSampleError；`dataset[index]` 对 EmptyTemporalSampleError 静默跳过，其他错误打印样本位置和异常后跳过。循环按顺序尝试下一候选，越过末尾时回到 0，不随机重采样；最多遍历一轮数据集，全部失败时抛出 RuntimeError。
 
 迁移旧 `frame_anchor` 配置时，删除 candidates 中的 past_frames/future_frames，改设 candidates.max_blocks。Action 的 `future_frames=128, actions_per_block=32` 对应 `max_blocks=4`；Video 需按原来的 S 换算 `ceil(128/S)`，S=8/16 时分别为 16/8 块。固定块数后，改变 video_stride 会改变时间跨度，不改变块数上限。非 `frame_anchor` 的 frame_window/segmented 配置与采样逻辑保持原样；混合数据源分别配置各自的 candidates，max_blocks 只用于 frame_anchor；source.candidates.max_blocks 可以覆盖公共上限。
 
 候选数与旧 forward 路径不同。有限 epoch 遍历的是请求的候选槽位；跳过无效起点可能重复某个实际窗口，不承诺每个原始起点对应唯一有效窗口。返回的 candidate_index 是实际采用的候选。
+
+### 限定每集的可用帧
+
+`frame_anchor` 支持在 source 顶层配置 `episode_window_index: meta/unified_train_index.jsonl`，与 `roots` 同级。路径相对每个 LeRobot root。JSON 清单先选 episode，JSONL 再按 `episode_index` 关联窗口。例如 `{"episode_index":0,"window":[31,1148]}` 允许帧 31 到 1147。
+
+- 省略字段或设为 null 时，使用入选 episode 的全部帧，不探测索引文件。
+- 配置了索引但文件不存在时，记录包含路径的警告，仅该 root 回退到入选 episode 的全部帧。清单中的 episode 选择保持不变。
+- 文件存在但缺少部分入选 ID 的记录时，仅这些 episode 使用整集，其余 episode 仍按各自窗口采样。每次读取按文件汇总缺失数量并告警。要完全排除某集，应从 JSON 清单移除其 ID。
+- 上游提供两个整数帧号。读取器将窗口裁到本集的有效帧范围内。例如长度为 1000 时，`[10, 1050)` 裁为 `[10, 1000)`。无交集、空窗口和反向窗口按零长度处理，按索引文件汇总告警，训练和自动划分均排除这些 episode。入选 ID 的窗口记录重复或文件读取权限错误仍会报错。
+
+索引和采样遵循以下规则。
+
+
+- 自动划分和各 Dataset 构建时分别逐行扫描索引。临时 ID 映射和 JSON 记录用完释放。候选数为 `ceil((hi-lo)/anchor_stride)`，过短窗口计为 0。首帧存入已有的 `anchor_starts`，启用索引时每个保留的 episode 多存一个 int64 终点，共增加 8 字节。
+- 二分查找仍返回元数据行号和原始帧号。训练仅投影窗口内所需的行。双向选块用 `t-lo` 和 `hi-lo` 判断边界，视频末帧、标签、state 和偏移后的动作目标都落在同一窗口内。Parquet 行偏移、时间戳及视频文件起始时间保持原值。
+- 验证每次只保留当前 episode 的可用范围。拟合统计量时使用划分后的训练 ID、同一索引和 geometry，关闭视频，调用 `read_sample` 和 `ActionProcessor(None)`，按 mask 统计块首 state 和块内编码后的 action。切换窗口后重新拟合。
+
+用以下命令核对 AgiBot 的首、中、末候选。这里关闭 subtask，匹配预训练的 `subtask_mode: task`。
+
+```bash
+PYTHONPATH=. python scripts/causal_cosmos3/validate_frame_dataset.py \
+  --root /mnt/obs/egodata/Pretrain/AgiBot/standard_v3/task_352 \
+  --source agibot --viewpoint concat_view --episodes '[0,5]' \
+  --episode-window-index meta/unified_train_index.jsonl \
+  --labels '{"subtask_column":null}' --workers 0 --benchmark-samples 1 \
+  --report /tmp/agibot_windows.json
+```
 
 ## 直接读取与样本处理
 
@@ -68,20 +95,20 @@ Action/Video frame 数据类都支持 `color_jitter`，训练配置放在 `data.
 
 | 接口 | 输入输出及调用方 |
 | --- | --- |
-| [`LeRobotFrameDataset._candidate_ranges(episode_lengths)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L168) | 计算每个 episode 的首 anchor 和数量，由初始化调用。基类计算步进起点；action/video 子类过滤不足一个完整块的 episode，其余按帧枚举。 |
-| [`locate(index)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L210) | 返回元数据行号和 t，不读取 payload；由读取计划及异常上下文调用。 |
-| [`plan_read_window(index)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L221) | 子类必须实现，返回含块 geometry 和 max_blocks 的 FrameWindow。可调用基类实现取得存储计划，FrameWindow 允许直接修改字段；Action 设置动作块的 block_span 和 max_blocks，Video 按源 FPS 选择 stride 并推导 block_span。由 read_sample 调用，具体窗口由 reader 选定。 |
-| [`_concat_subtask_caption(task_id, subtask_ids, block_span)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L296) | 框架提供，由 read_sample 在 subtask_mode=subtask_concat 时调用。block_span 单位为原始帧间隔，subtask_ids 包含末端观测标签或为 None；返回 caption、整数 task ID、按时序保留的 subtask ID 列表和 caption_kind。没有可用 subtask 时返回 task 文本及空列表。 |
-| [`read_validation_episode(index)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L248) | 验证 worker 每个 episode 调用一次；index 是该 episode 的候选编号，返回必要列的 NumPy 数组，供 validate_candidate 复用，任务结束释放。 |
-| [`validate_candidate(index, episode_data)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L259) | 框架提供的完整块候选校验入口，由验证 worker 调用，Action/Video 共用；episode_data 是同一 episode 经 read_validation_episode 读取的 NumPy 列数组。成功返回 None；无法成块抛 EmptyTemporalSampleError，其他数据错误传播。不构造 caption 或样本张量。 |
-| [`read_sample(index, *, video=None)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L325) | Action/Video 共用的原始 payload 接口，返回与训练相同的完整块、时间 mask、时间戳和窗口 caption。默认遵循实例 video 设置，也可显式跳过解码；不单独配置检查窗口。 |
-| [`prepare_sample(sample)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L389) | 只生成 prompt 并按需 tokenize；元数据已由 read_sample 一次写入。由基类及两个子类的 make_sample 调用。 |
-| [`_decode_sample_video(sample, real_intervals)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L379) | 基类提供处理后视频解码。子类传入实际窗口时间轴和有效帧间隔数，查询按 window.video_stride 抽取，写回 sample.video。由两个子类的 make_sample 调用。 |
-| [`select_history(num_latents, *, explicit=None, rng=None)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L435) | 基类提供 latent 帧单位的 history 选择。显式值和 full_history 不抽随机数，否则使用传入 RNG 或按需初始化实例 RNG；由两个子类的 make_sample 调用。 |
-| [`state_dict()` / `load_state_dict(state)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L446) | 基类统一保存、恢复实例 RNG，返回含 rng 的字典；由外层 Dataset wrapper 转发调用。 |
-| [`read_frame_window(window, ..., block_size=None)`](../../../veomni/data/causal_cosmos3/readers/lerobot.py#L503) | 由 read_sample 调用。有 block_span 时，一次读取有界范围的标签和 payload，按原始 task 选块并返回实际数据；底层 reader 仍可检查显式 FrameWindow 的边界 mask，不做动作编码。 |
-| [`ActionFrameDataset.make_sample(index, *, mode=None, history=None)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L548) | 产生 block state/action、prompt/token IDs、conditioning、latent 索引和 token 数。由 `dataset[index]`、数据检查与模型验证调用。 |
-| [`VideoFrameDataset.make_sample(index, *, history=None)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L642) | 产生纯视频 block 对齐样本、history、首 latent 条件、有效 latent 数及 token 数。由 `dataset[index]`、数据检查与模型验证调用。 |
+| [`LeRobotFrameDataset._candidate_counts(episode_lengths)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L183) | 按可用长度和步长计算候选数量，action/video 子类过滤不足一个完整块及末端观测的窗口。 |
+| [`locate(index)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L224) | 返回元数据行号和 t，不读取 payload；由读取计划及异常上下文调用。 |
+| [`plan_read_window(index)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L239) | 子类必须实现，返回含块 geometry 和 max_blocks 的 FrameWindow。可调用基类实现取得存储计划，FrameWindow 允许直接修改字段；Action 设置动作块的 block_span 和 max_blocks，Video 按源 FPS 选择 stride 并推导 block_span。由 read_sample 调用，具体窗口由 reader 选定。 |
+| [`_concat_subtask_caption(task_id, subtask_ids, block_span)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L319) | 框架提供，由 read_sample 在 subtask_mode=subtask_concat 时调用。block_span 单位为原始帧间隔，subtask_ids 包含末端观测标签或为 None；返回 caption、整数 task ID、按时序保留的 subtask ID 列表和 caption_kind。没有可用 subtask 时返回 task 文本及空列表。 |
+| [`read_validation_episode(index)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L269) | 验证 worker 每个 episode 调用一次；index 是该 episode 的候选编号，返回必要列的 NumPy 数组，供 validate_candidate 复用，任务结束释放。 |
+| [`validate_candidate(index, episode_data)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L282) | 框架提供的完整块候选校验入口，由验证 worker 调用，Action/Video 共用；episode_data 是同一 episode 经 read_validation_episode 读取的 NumPy 列数组。成功返回 None；无法成块抛 EmptyTemporalSampleError，其他数据错误传播。不构造 caption 或样本张量。 |
+| [`read_sample(index, *, video=None)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L348) | Action/Video 共用的原始 payload 接口，返回与训练相同的完整块、时间 mask、时间戳和窗口 caption。默认遵循实例 video 设置，也可显式跳过解码；不单独配置检查窗口。 |
+| [`prepare_sample(sample)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L412) | 只生成 prompt 并按需 tokenize；元数据已由 read_sample 一次写入。由基类及两个子类的 make_sample 调用。 |
+| [`_decode_sample_video(sample, real_intervals)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L402) | 基类提供处理后视频解码。子类传入实际窗口时间轴和有效帧间隔数，查询按 window.video_stride 抽取，写回 sample.video。由两个子类的 make_sample 调用。 |
+| [`select_history(num_latents, *, explicit=None, rng=None)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L458) | 基类提供 latent 帧单位的 history 选择。显式值和 full_history 不抽随机数，否则使用传入 RNG 或按需初始化实例 RNG；由两个子类的 make_sample 调用。 |
+| [`state_dict()` / `load_state_dict(state)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L469) | 基类统一保存、恢复实例 RNG，返回含 rng 的字典；由外层 Dataset wrapper 转发调用。 |
+| [`read_frame_window(window, ..., block_size=None)`](../../../veomni/data/causal_cosmos3/readers/lerobot.py#L575) | 由 read_sample 调用。有 block_span 时，一次读取有界范围的标签和 payload，按原始 task 选块并返回实际数据；底层 reader 仍可检查显式 FrameWindow 的边界 mask，不做动作编码。 |
+| [`ActionFrameDataset.make_sample(index, *, mode=None, history=None)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L573) | 产生 block state/action、prompt/token IDs、conditioning、latent 索引和 token 数。由 `dataset[index]`、数据检查与模型验证调用。 |
+| [`VideoFrameDataset.make_sample(index, *, history=None)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L667) | 产生纯视频 block 对齐样本、history、首 latent 条件、有效 latent 数及 token 数。由 `dataset[index]`、数据检查与模型验证调用。 |
 | [`build_validation_indices(dataset)`](../../../veomni/data/causal_cosmos3/datasets/validation.py#L106) | 框架提供，在验证器初始化时调用一次；按 source/root 和原始候选顺序返回 (dataset, index) 列表。frame 候选用 validate_candidate(index, episode_data) 筛选，记录并跳过校验失败的候选，整段读取失败仍抛出异常；旧窗口候选直接保留。没有有效候选时抛 ValueError。不保存样本张量。 |
 | [`iter_frame_samples(dataset, rank, world_size, *, raw=False)`](../../../veomni/data/causal_cosmos3/datasets/validation.py#L88) | 有限枚举样本，raw=True 调用 `read_sample`，否则调用 Dataset；用于数据检查，不是模型验证循环。 |
 
@@ -100,7 +127,7 @@ Action/Video frame 数据类都支持 `color_jitter`，训练配置放在 `data.
 
 验证器初始化时各 rank 调用 build_validation_indices，按相同顺序扫描 frame 候选，以 episode 为任务分配给最多 8 个 CPU worker。worker 调用独立的 validate_candidate，复用训练的读取范围、task 边界、末端回退、target_offset、时间戳、mask 和标签 ID 检查；不调用 read_sample，不构造 state/action 张量、caption 或样本字典，也不解码视频、不消费 Dataset RNG。无法成块的 anchor 直接排除；其他候选校验错误打印 source、root、Parquet 路径、episode、candidate、anchor、异常类型和原因后跳过。episode 整段读取失败或全部候选被过滤时，沿用现有跨 rank 同步报错。旧窗口数据集不进行这次读取筛选。
 
-每个 episode 任务用 read_validation_episode 一次读取必要列，逐候选复用 NumPy 切片，结束后释放数组。数据不保存在 Dataset 上，长期只保存数据集引用和原始有效 index。null/ragged 列在读取 episode 时直接报错；时间戳检查整个左右探查范围，mask 检查最终选中的窗口，标签检查锚点 task 和窗口内所有 subtask（含末端观测，允许 -1）。没有分块缓存或预读重试，单个 worker 的数据内存随当前 episode 大小增长。进度条仍按完成的 episode 更新。
+每个 episode 任务用 read_validation_episode 一次读取可用帧范围内的必要列，逐候选复用 NumPy 切片，结束后释放数组。数据不保存在 Dataset 上，长期只保存数据集引用和原始有效 index。null/ragged 列在读取 episode 时直接报错；时间戳检查整个左右探查范围，mask 检查最终选中的窗口，标签检查锚点 task 和窗口内所有 subtask（含末端观测，允许 -1）。没有分块缓存或预读重试，单个 worker 的数据内存随当前 episode 大小增长。进度条仍按完成的 episode 更新。
 
 CausalCosmos3Validator 缓存这份列表，以有效数量计算 window_count 和每个 mode 的轮数；每次验证共用该列表，不重新筛选。独立调用 iter_validation_batches 时，未提供 indices 才会先构建列表。过滤发生在分片之前，各卡正常验证自己的有效样本，尾部仍沿用重复样本且 weight=0 的补齐规则。
 
@@ -226,7 +253,7 @@ data:
 
 `source.labels` 只配置 task/subtask 的列名和文本表映射。工厂只将 subtask_mode 传给 frame_anchor 类，混用旧窗口数据源时也不会改变旧类的 caption 逻辑。直接构造 ActionFrameDataset 或 VideoFrameDataset 时，传入同名参数。
 
-subtask_single 通过 [`_caption(task_id, subtask_ids, video_offsets)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L275) 选择覆盖最多视频采样点的连续段，并列选最早段；非连续同 ID 不合并，末端观测不计票，选中 -1 回退 task。回退时 caption_kind=task、subtask_index=None、subtask_indices=[]；不使用 concat 的首尾短段过滤。旧 frame_window/segmented 路径保持原样。
+subtask_single 通过 [`_caption(task_id, subtask_ids, video_offsets)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L298) 选择覆盖最多视频采样点的连续段，并列选最早段；非连续同 ID 不合并，末端观测不计票，选中 -1 回退 task。回退时 caption_kind=task、subtask_index=None、subtask_indices=[]；不使用 concat 的首尾短段过滤。旧 frame_window/segmented 路径保持原样。
 
 ## 配置与检查
 
@@ -282,7 +309,7 @@ PYTHONPATH=. python scripts/causal_cosmos3/validate_frame_dataset.py \
 
 ## 独立双向窗口索引采集
 
-[`sample_multi_anchor_indices`](../../../veomni/data/causal_cosmos3/readers/lerobot.py#L651) 是框架提供的确定性索引采集函数，由 read_frame_window 在同一次 payload 读取后调用，也可独立调用。Dataset/训练已通过该 reader 使用双向窗口。
+[`sample_multi_anchor_indices`](../../../veomni/data/causal_cosmos3/readers/lerobot.py#L722) 是框架提供的确定性索引采集函数，由 read_frame_window 在同一次 payload 读取后调用，也可独立调用。Dataset/训练已通过该 reader 使用双向窗口。
 
 选窗循环和末端回退直接改编自 SWAM 的 `sampling_strategy.py::sample_video_indices`，保留其先向前、再向后扩展的结构；适配本框架的每块视频采样点数、绝对帧索引和 action target_offset。action/state 从同一组已选块生成。
 
@@ -314,7 +341,7 @@ assert indices.action_indices.tolist() == list(range(128))
 
 ### 同时匹配块起点的 subtask
 
-[`sample_multi_anchor_indices_with_subtask`](../../../veomni/data/causal_cosmos3/readers/lerobot.py#L761) 是框架提供的并列入口，复用原函数的双向循环、末端处理及 action/state 对齐，只增加候选块起点与原始 t 的 subtask 比较。调用者传入相同的 anchor、length、block_span、video_stride、max_blocks、task_labels、target_offset，另传可按 episode 绝对帧号访问的 subtask_labels；返回相同的 MultiAnchorIndices，无可用块时仍抛 EmptyTemporalSampleError。
+[`sample_multi_anchor_indices_with_subtask`](../../../veomni/data/causal_cosmos3/readers/lerobot.py#L832) 是框架提供的并列入口，复用原函数的双向循环、末端处理及 action/state 对齐，只增加候选块起点与原始 t 的 subtask 比较。调用者传入相同的 anchor、length、block_span、video_stride、max_blocks、task_labels、target_offset，另传可按 episode 绝对帧号访问的 subtask_labels；返回相同的 MultiAnchorIndices，无可用块时仍抛 EmptyTemporalSampleError。
 
 该底层入口保留供显式调用；当前 frame Dataset 的三种 subtask_mode 均不启用 subtask 边界检查。训练读取和验证筛选都仅按 task 选窗，subtask_single 在选窗后按连续段覆盖的视频采样点投票，选中 -1 回退 task。
 

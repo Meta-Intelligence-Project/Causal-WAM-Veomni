@@ -719,6 +719,42 @@ construction does not reread the original manifest. Across training restarts,
 keep the manifest and dataset metadata stable to preserve selection and resume
 ordering, just as for directory-based inputs.
 
+### Per-episode frame windows
+
+With `candidates.mode: frame_anchor`, set `episode_window_index` alongside
+`roots` on each source that uses curated windows. Omit it for full episodes.
+For example, a robot child YAML in a `source_weighted` mixture can contain
+
+```yaml
+sources:
+  - name: agibot
+    roots: [/data/manifests/agibot.json]
+    episode_window_index: meta/unified_train_index.jsonl
+    viewpoint: concat_view
+    statistics: /data/statistics/agibot.json
+    read: {decode_threads: 1}
+```
+
+The reader resolves the path separately for each root. If the file is missing,
+it logs a warning and uses all frames of the selected episodes in that root.
+The manifest controls episode selection. Each JSONL record, for example
+`{"episode_index": 0, "window": [31, 1148]}`, restricts one selected episode.
+If a record is missing, the reader uses the full range for that episode and
+logs the number of missing selected records per file. Other windows still apply.
+To exclude an episode, remove its ID from the manifest.
+Supply two integer frame numbers per window, inclusive on the left and exclusive
+on the right. The reader clips each window to the episode bounds. Empty,
+reversed and disjoint windows produce zero candidates and a summary warning.
+Duplicate records for selected episodes still fail at startup.
+Unselected episodes need no record. Keep the index stable across
+splitting, statistics fitting, training and validation.
+
+Anchor spacing starts at the lower bound. Both directions of block expansion,
+the final observation and every offset target must stay inside the window.
+The reader retains original episode frame numbers and timestamps. Automatic
+splitting and each dataset construction scan the index independently.
+Sampling does no JSONL I/O.
+
 ## Automatic episode split
 
 Configure the held-out episode split in the source YAML at
@@ -745,13 +781,11 @@ Three sources capped at 100 can provide up to 300 held-out episodes. Each
 source with at least two eligible episodes retains training data and supplies
 held-out data. Single-episode sources remain in training; startup fails if no
 source can supply validation episodes. Individual roots can fall entirely on
-either side. An eligible episode must contain at least two frames within its
-readable range. For `stage: action` (the default), this range accounts for
-`target_offset`; for `stage: video`, it is the full episode, independent of
-action columns or statistics. Excluded episodes are listed in the in-memory
-split summary. Splitting, Dataset window construction and Reader planning share
-`episode_frame_bounds()` in `readers/lerobot.py`. This checks episode frame
-bounds only; subtask ranges and candidate enumeration remain Dataset concerns.
+either side. For `frame_anchor`, eligibility requires a complete block plus its
+terminal observation inside the selected range. Action accounts for
+`target_offset`, and video uses the applicable sampling stride. Legacy modes
+require at least two readable frames. Excluded episodes are listed in the
+in-memory split summary.
 
 Selection uses a stable SHA-256 order derived from the seed, resolved root and
 episode ID. Source/root ordering, training seed, source sampling weights, DP

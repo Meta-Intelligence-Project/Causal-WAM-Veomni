@@ -1354,7 +1354,8 @@ def test_action_rng_restores_modes_and_history(long_root):
     assert next(iter_frame_samples(restored, raw=True))["anchor_index"] == 0
 
 
-def test_source_validation_script_checks_block_oracle(long_root, monkeypatch):
+@pytest.mark.parametrize("bounded", [False, True])
+def test_source_validation_script_checks_block_oracle(long_root, monkeypatch, window_index, bounded):
     import veomni.data.causal_cosmos3.readers.lerobot as reader
     from scripts.causal_cosmos3 import validate_frame_dataset as script
 
@@ -1373,13 +1374,18 @@ def test_source_validation_script_checks_block_oracle(long_root, monkeypatch):
         max_blocks=4,
         anchor_stride=1,
         statistics=None,
+        episodes=[7, 99] if bounded else None,
+        episode_window_index=window_index if bounded else None,
         benchmark_samples=2,
         workers=0,
     )
     result = script.validate(args)
     assert result["status"] == "passed" and len(result["checks"]) == 6
     assert result["processing"]["maximum_absolute_error"] == 0
-    assert result["checks"][0]["blocks"] == 4 and result["checks"][-1]["blocks"] == 1
+    assert result["checks"][0]["blocks"] == (3 if bounded else 4)
+    assert result["checks"][-1]["blocks"] == 1
+    assert result["checks"][0]["episode_window"] == ([11, 120] if bounded else [0, 141])
+    assert result["index_bytes"] == (72 if bounded else 56)
 
 
 def video_dataset(root, **kwargs):
@@ -2591,3 +2597,156 @@ def test_weighted_fixed_pack_factory_reads_real_frame_candidates(long_root, monk
         assert len(step) == 2
         assert all(len(pack["samples"]) == 3 for pack in step)
         assert all(("action" in s) == (stage == "action") for pack in step for s in pack["samples"])
+
+
+@pytest.fixture
+def window_index(long_root):
+    path = "meta/unified_train_index.jsonl"
+    (long_root / path).write_text(
+        '{"episode_index":99,"window":[5,46]}\n'
+        '{"episode_index":30,"window":[0,1]}\n'
+        '{"episode_index":7,"window":[11,120]}\n'
+    )
+    return path
+
+
+@pytest.mark.parametrize("offset", [None, 0, 1, -2, 3])
+def test_windowed_anchors_and_validation_use_original_rows(long_root, window_index, offset, monkeypatch):
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+
+    options = dict(episode_window_index=window_index, candidates=FrameCandidateConfig(max_blocks=4, anchor_stride=4))
+    if offset is None:
+        ds = video_dataset(long_root, **options)
+    else:
+        columns = ActionColumns(target="state_unified", target_mask="mask_state", target_offset=offset)
+        ds = action_dataset(long_root, columns=columns, **options)
+    assert [ds.locate(i) for i in range(len(ds))] == [(0, t) for t in range(11, 120, 4)] + [
+        (2, t) for t in range(5, 46, 4)
+    ]
+    assert ds.anchor_stops.tolist() == [120, 46]
+    assert "window_start" not in ds.episodes and "window_stop" not in ds.episodes
+    (long_root / window_index).unlink()  # No JSONL I/O during sampling or validation.
+    original = reader.read_rows
+    calls = []
+
+    def bounded_read(path, start, stop, columns):
+        assert 11 <= start < stop <= 120 or 147 <= start < stop <= 188
+        calls.append((start, stop))
+        return original(path, start, stop, columns)
+
+    monkeypatch.setattr(reader, "read_rows", bounded_read)
+    valid = []
+    for index in range(len(ds)):
+        try:
+            sample = ds.read_sample(index)
+        except EmptyTemporalSampleError:
+            continue
+        valid.append((ds, index))
+        w = sample["window"]
+        lo, hi, base = (11, 120, 0) if w.episode == 7 else (5, 46, 142)
+        first, last = w.anchor - w.past, w.anchor + w.future
+        assert lo <= first <= w.anchor <= last < hi
+        assert w.row_start == base
+        np.testing.assert_array_equal(sample["video_frame_indices"], np.arange(first, last + 1, w.video_stride))
+        np.testing.assert_allclose(sample["timestamps"], np.arange(first, last + 1) / 30)
+        if offset is not None:
+            assert lo <= first + offset <= last - 1 + offset < hi
+            np.testing.assert_array_equal(sample["state"][:, 0], (base + np.arange(first, last + 1)) * 55)
+            np.testing.assert_array_equal(sample["action"][:, 0], (base + np.arange(first, last) + offset) * 55)
+    assert valid and len(calls) == len(ds)
+    if offset in (None, 0, 1):
+        assert valid[0][1] == 0 and valid[-1][1] == len(ds) - 1
+    assert len(ds.read_validation_episode(0)["timestamp"]) == 109
+    assert len(ds.read_validation_episode(len(ds) - 1)["timestamp"]) == 41
+    assert build_validation_indices(ds) == valid
+
+
+@pytest.mark.parametrize("stage", ["action", "video"])
+def test_missing_window_index_keeps_selected_episodes_in_split_and_dataset(long_root, stage):
+    cfg = config(long_root)
+    cfg["stage"] = stage
+    cfg["validation"] = dict(split_ratio=0.5, seed=42)
+    source = cfg["sources"][0]
+    source.update(episodes=[7, 99], statistics=block_statistics())
+    _, _, expected = split_dataset_config(cfg)
+    source["episode_window_index"] = "meta/unified_train_index.jsonl"
+    train, validation, manifest = split_dataset_config(cfg)
+    assert manifest == expected
+    for part in (train, validation):
+        ds = dataset_subsets(build_dataset(part, tokenize))[0]
+        assert ds.anchor_stops is None
+        window = ds.plan_read_window(0)
+        assert [window.episode] == part["sources"][0]["episodes"][str(long_root)]
+        assert window.anchor == window.window_start == 0
+        assert window.window_stop == window.length == len(ds.read_validation_episode(0)["timestamp"])
+
+
+@pytest.mark.parametrize("stage", ["action", "video"])
+def test_partial_window_index_preserves_selection_and_split_ranges(long_root, stage):
+    index = "meta/unified_train_index.jsonl"
+    (long_root / index).write_text('{"episode_index":7,"window":[11,120]}\n')
+    cfg = config(long_root)
+    cfg["stage"] = stage
+    cfg["validation"] = dict(split_ratio=0.5, seed=42)
+    source = cfg["sources"][0]
+    source.update(episodes=[7, 99], episode_window_index=index, statistics=block_statistics())
+    train, validation, manifest = split_dataset_config(cfg)
+    assert manifest["roots"][0]["eligible_episodes"] == [7, 99]
+    for part in (train, validation):
+        ds = dataset_subsets(build_dataset(part, tokenize))[0]
+        sample = ds.read_sample(0)
+        window = sample["window"]
+        lo, hi = {7: (11, 120), 99: (0, 51)}[window.episode]
+        assert (window.window_start, window.window_stop) == (lo, hi)
+        assert sample["video_frame_indices"][0] == lo
+        assert len(ds.read_validation_episode(0)["timestamp"]) == hi - lo
+        assert len(ds) == len(range(lo, hi, 32))
+
+    source["episodes"] = [99]
+    ds = dataset_subsets(build_dataset(cfg, tokenize))[0]
+    assert ds.episode_rows.tolist() == [2]
+    assert ds.locate(0) == (2, 0)
+
+
+@pytest.mark.parametrize("stage", ["action", "video"])
+def test_clipped_windows_filter_empty_episodes_and_keep_original_frames(long_root, stage):
+    index = "meta/unified_train_index.jsonl"
+    (long_root / index).write_text(
+        '{"episode_index":7,"window":[100,200]}\n'
+        '{"episode_index":30,"window":[0,1]}\n'
+        '{"episode_index":99,"window":[40,10]}\n'
+    )
+    cfg = config(long_root)
+    cfg["stage"] = stage
+    cfg["sources"][0].update(episode_window_index=index, statistics=block_statistics())
+    ds = dataset_subsets(build_dataset(cfg, tokenize))[0]
+    assert ds.episode_rows.tolist() == [0]
+    assert [ds.locate(i) for i in range(len(ds))] == [(0, 100), (0, 132)]
+    assert len(ds.read_validation_episode(0)["timestamp"]) == 41
+    for i in range(len(ds)):
+        frames = ds.read_sample(i)["video_frame_indices"]
+        assert 100 <= frames[0] < frames[-1] < 141
+
+
+@pytest.mark.parametrize("stage", ["action", "video"])
+def test_windowed_split_uses_geometry_before_partition(long_root, window_index, stage):
+    cfg = config(long_root)
+    cfg["stage"] = stage
+    cfg["validation"] = dict(split_ratio=0.5, seed=42)
+    source = cfg["sources"][0]
+    source.update(episode_window_index=window_index, statistics=block_statistics())
+    train, validation, manifest = split_dataset_config(cfg)
+    assert manifest["roots"][0]["excluded_episodes"] == [30]
+    subsets = [dataset_subsets(build_dataset(part, tokenize))[0] for part in (train, validation)]
+    assert sorted(ds.anchor_starts.item() for ds in subsets) == [5, 11]
+    # Clipping at frame 51 leaves one frame less than the required 34 (action) or 17 (video).
+    (long_root / window_index).write_text(
+        json.dumps(dict(episode_index=99, window=[18 if stage == "action" else 35, 100])) + "\n"
+        '{"episode_index":7,"window":[11,120]}\n'
+    )
+    source["episodes"] = [7, 99]
+    if stage == "action":
+        source["columns"] = dict(target="state_unified", target_mask="mask_state", target_offset=2)
+    assert dataset_subsets(build_dataset(cfg, tokenize))[0].episode_rows.tolist() == [0]
+    with pytest.raises(ValueError, match="two eligible episodes"):
+        split_dataset_config(cfg)

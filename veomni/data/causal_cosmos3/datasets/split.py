@@ -44,7 +44,7 @@ def split_dataset_config(config):
     and by N-1 to retain training data. Sources with one episode stay in training.
     Individual roots may fall entirely on either side. Recompute from metadata
     on every call without payload reads, split persistence or global RNG draws.
-    Action applies target offsets; video uses the full episode frame range.
+    Frame eligibility uses the selected window and block span. Action also accounts for target offsets.
     """
     stage = config.get("stage", "action")
     if stage not in ("action", "video"):
@@ -78,15 +78,18 @@ def split_dataset_config(config):
             if root in seen:
                 raise ValueError(f"Automatic episode split requires unique roots across sources: {root}")
             seen.add(root)
-            selection = source_read_options(source, root).get("episodes")
-            info, metadata = read_metadata(root)
+            read_options = source_read_options(source, root)
+            selection = read_options.get("episodes")
+            info, metadata = read_metadata(
+                root, episode_window_index=read_options.get("episode_window_index"), selected_episodes=selection
+            )
             spans = np.ones(len(metadata["episode_index"]), dtype=np.int64)
             if frame_anchor:
                 geometry = config.get("geometry", {})
                 if stage == "action":
                     spans[:] = Geometry(**geometry).actions_per_block
                 else:
-                    stride = source_read_options(source, root).get("video_stride", geometry.get("video_stride"))
+                    stride = read_options.get("video_stride", geometry.get("video_stride"))
                     strides = np.where(read_source_fps(root, info, metadata) > 16, 2, 1) if stride is None else stride
                     spans = strides * geometry.get("temporal_compression", 4) * geometry.get("latent_block_size", 2)
                     spans = np.broadcast_to(spans, len(metadata["episode_index"]))
@@ -97,8 +100,8 @@ def split_dataset_config(config):
             eligible, excluded = [], []
             for episode, start, stop, span in zip(
                 metadata["episode_index"],
-                metadata["dataset_from_index"],
-                metadata["dataset_to_index"],
+                metadata.get("window_start", metadata["dataset_from_index"]),
+                metadata.get("window_stop", metadata["dataset_to_index"]),
                 spans,
                 strict=True,
             ):

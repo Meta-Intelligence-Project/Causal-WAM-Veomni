@@ -184,6 +184,8 @@ def resolve_source_roots(source):
 def source_read_options(source, root):
     """Resolve read options for one root of a normalized source."""
     options = dict(source.get("read", {}))
+    if source.get("episode_window_index") is not None:
+        options["episode_window_index"] = source["episode_window_index"]
     if "episodes" in source:
         if "episodes" in options:
             raise ValueError("Specify episodes on the source or in read, not both")

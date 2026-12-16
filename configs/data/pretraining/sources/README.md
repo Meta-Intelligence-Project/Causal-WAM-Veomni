@@ -9,6 +9,27 @@
 `sampling`、分类权重和 `validation`。相机根据每个 root 的 `meta/info.json` 自动识别，
 因此同型号的单相机、双相机、三相机任务仍可放在同一个 source 中。
 
+## 使用 G6 质检窗口
+
+现有通配符配方保持整集行为。使用 G6 清单时，在 robot 子配置中按下例指定已映射到
+`/mnt/obs/egodata/Pretrain` 的 JSON 清单。每个 robot source 都要显式配置索引。
+EgoSuite source 省略该字段，两组共用父配置的 `source_weighted` 采样。
+若某个 root 缺少已配置的索引文件，会打印警告并使用该 root 中入选 episode 的全部帧。
+越界窗口按 episode 边界裁剪，空窗口和反向窗口不产生候选。索引中缺少某个入选 ID 时，仅该集使用全部帧，并汇总告警。入选 ID 重复时仍会报错。
+
+```yaml
+sources:
+  - name: agibot
+    roots: [configs/data/pretraining/g6_ego/manifests/agibot__agibot.json]
+    episode_window_index: meta/unified_train_index.jsonl
+    viewpoint: concat_view
+    statistics: artifacts/statistics/g6_ego/agibot__agibot.json
+    read: {decode_threads: 1}
+```
+
+清单和统计量需另行准备。训练 recipe 使用 `data.candidates.mode: frame_anchor` 和
+`data.sample.subtask_mode: task`。详见[窗口边界与检查命令](../../../../docs/data/causal_cosmos3/frame_dataset.md#限定每集的可用帧)。
+
 ## 型号分组与目录匹配
 
 RoboCoin 直接按任务目录前缀分组；其他数据集依据 `/mnt/obs/egodata/Pretrain` 下

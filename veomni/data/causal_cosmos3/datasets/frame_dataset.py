@@ -93,6 +93,7 @@ class LeRobotFrameDataset(Dataset, ABC):
         decode_threads=1,
         tolerance_s=None,
         episodes=None,
+        episode_window_index=None,
         prompt_formatter=None,
         video=True,
         color_jitter=None,
@@ -132,7 +133,11 @@ class LeRobotFrameDataset(Dataset, ABC):
         self.tolerance_s = 1 / float(self.info["fps"]) if tolerance_s is None else tolerance_s
         self.roles = resolve_camera_roles(self.info["features"], cameras, viewpoint, root=self.root)
         self.info, self.episodes = read_metadata(
-            self.root, [self.roles[role] for role in VIEW_ROLES[viewpoint]], info=self.info
+            self.root,
+            [self.roles[role] for role in VIEW_ROLES[viewpoint]],
+            info=self.info,
+            episode_window_index=episode_window_index,
+            selected_episodes=episodes,
         )
         self.cameras = camera_layout(self.info, self.roles, self.resolution, viewpoint)
         self.episodes["source_fps"] = read_source_fps(self.root, self.info, self.episodes)
@@ -149,10 +154,20 @@ class LeRobotFrameDataset(Dataset, ABC):
             raise ValueError("Episode length must be positive")
         # 找到对应episodes在文件中的行号
         self.episode_rows = np.flatnonzero(np.isin(ids, list(self.selected_episodes)))
-        starts, counts = self._candidate_ranges(episode_lengths[self.episode_rows])
+        if "window_start" not in self.episodes:
+            lengths = episode_lengths[self.episode_rows]
+            starts = np.zeros_like(lengths, dtype=np.int64)
+            stops = None
+        else:
+            # Keep bounds only for sampled rows. Storage offsets stay episode-relative.
+            starts = self.episodes.pop("window_start")[self.episode_rows]
+            stops = self.episodes.pop("window_stop")[self.episode_rows]
+            lengths = stops - starts
+        counts = self._candidate_counts(lengths)
         keep = counts > 0
         self.episode_rows = self.episode_rows[keep]
         self.anchor_starts = starts[keep]
+        self.anchor_stops = None if stops is None else stops[keep]
         counts = counts[keep]
         # 只保留 episode 的候选数量前缀和，不展开每个窗口。
         self.cumulative = np.concatenate((np.zeros(1, dtype=np.int64), np.cumsum(counts, dtype=np.int64)))
@@ -165,10 +180,9 @@ class LeRobotFrameDataset(Dataset, ABC):
         self.task_texts = self._load_texts("task")
         self.subtask_texts = self._load_texts("subtask") if subtask is not None else {}
 
-    def _candidate_ranges(self, episode_lengths):
+    def _candidate_counts(self, episode_lengths):
         """Enumerate strided anchors; concrete datasets filter episodes by block geometry."""
-        counts = (episode_lengths - 1) // self.candidates.anchor_stride + 1
-        return np.zeros(len(episode_lengths), dtype=np.int64), counts
+        return (episode_lengths - 1) // self.candidates.anchor_stride + 1
 
     def _load_texts(self, kind):
         config = self.labels
@@ -209,19 +223,26 @@ class LeRobotFrameDataset(Dataset, ABC):
 
     def locate(self, index):
         """Map a valid sampler index to (metadata row, episode-local t)."""
+        slot, anchor = self._locate_slot(index)
+        return int(self.episode_rows[slot]), anchor
+
+    def _locate_slot(self, index):
         # 二分法找到index这个样本(帧)对应的episode
         slot = int(np.searchsorted(self.cumulative, index, side="right")) - 1
         # 由于anchor_stride(采样间隔)的存在，需要反算到真实帧号
         anchor_frame_index = (
             int(self.anchor_starts[slot]) + int(index - self.cumulative[slot]) * self.candidates.anchor_stride
         )
-        return int(self.episode_rows[slot]), anchor_frame_index
+        return slot, anchor_frame_index
 
     @abstractmethod
     def plan_read_window(self, index, *, columns=None):
         """Subclasses add block geometry and max_blocks to this storage plan."""
-        row, anchor = self.locate(index)
+        slot, anchor = self._locate_slot(index)
+        row = self.episode_rows[slot]
         ep = {name: values[row].item() for name, values in self.episodes.items()}
+        if self.anchor_stops is not None:
+            ep.update(window_start=int(self.anchor_starts[slot]), window_stop=int(self.anchor_stops[slot]))
         return plan_frame_window(
             self.root,
             ep["episode_index"],
@@ -246,7 +267,7 @@ class LeRobotFrameDataset(Dataset, ABC):
         return task_id, subtask_ids
 
     def read_validation_episode(self, index):
-        """Read this candidate's episode once; the worker owns and releases the arrays."""
+        """Read this candidate's allowed episode range once; the worker owns and releases the arrays."""
         window = self.plan_read_window(index)
         columns = ["timestamp", self.labels.task_column]
         if self.subtask_column is not None:
@@ -254,7 +275,9 @@ class LeRobotFrameDataset(Dataset, ABC):
         if window.columns is not None:
             c = window.columns
             columns += [c.state, c.target, c.state_mask, c.target_mask]
-        return read_rows(window.data_path, window.row_start, window.row_start + window.length, columns)
+        return read_rows(
+            window.data_path, window.row_start + window.window_start, window.row_start + window.window_stop, columns
+        )
 
     def validate_candidate(self, index, episode_data):
         """Check one anchor against its episode arrays without constructing a sample."""
@@ -472,6 +495,7 @@ class ActionFrameDataset(LeRobotFrameDataset):
         decode_threads=1,
         tolerance_s=None,
         episodes=None,
+        episode_window_index=None,
         prompt_formatter=None,
         video=True,
         color_jitter=None,
@@ -520,6 +544,7 @@ class ActionFrameDataset(LeRobotFrameDataset):
             decode_threads=decode_threads,
             tolerance_s=tolerance_s,
             episodes=episodes,
+            episode_window_index=episode_window_index,
             prompt_formatter=prompt_formatter,
             video=video,
             color_jitter=color_jitter,
@@ -532,12 +557,12 @@ class ActionFrameDataset(LeRobotFrameDataset):
             subtask_mode=subtask_mode,
         )
 
-    def _candidate_ranges(self, episode_lengths):
+    def _candidate_counts(self, episode_lengths):
         """Keep every frame of episodes that can contain at least one aligned block."""
         offset = self.columns.target_offset
         minimum = max(0, -offset) + self.geometry.actions_per_block + max(1, offset)
-        starts, counts = super()._candidate_ranges(episode_lengths)
-        return starts, np.where(episode_lengths >= minimum, counts, 0)
+        counts = super()._candidate_counts(episode_lengths)
+        return np.where(episode_lengths >= minimum, counts, 0)
 
     def plan_read_window(self, index):
         window = super().plan_read_window(index, columns=self.columns)
@@ -620,15 +645,15 @@ class VideoFrameDataset(LeRobotFrameDataset):
             **kwargs,
         )
 
-    def _candidate_ranges(self, episode_lengths):
+    def _candidate_counts(self, episode_lengths):
         strides = (
             np.where(self.episodes["source_fps"][self.episode_rows] > 16, 2, 1)
             if self.auto_video_stride
             else self.video_stride
         )
         spans = strides * self.temporal_compression * self.latent_block_size
-        starts, counts = super()._candidate_ranges(episode_lengths)
-        return starts, np.where(episode_lengths > spans, counts, 0)
+        counts = super()._candidate_counts(episode_lengths)
+        return np.where(episode_lengths > spans, counts, 0)
 
     def plan_read_window(self, index):
         window = super().plan_read_window(index)

@@ -162,6 +162,8 @@ def validate(args):
     common = dict(
         source=args.source,
         viewpoint=args.viewpoint,
+        episodes=args.episodes,
+        episode_window_index=args.episode_window_index,
         columns=columns,
         candidates=FrameCandidateConfig(max_blocks=args.max_blocks, anchor_stride=args.anchor_stride),
         labels=FrameLabelConfig(**args.labels),
@@ -176,8 +178,15 @@ def validate(args):
         candidates=len(ds),
         episodes=len(ds.episode_rows),
         init_seconds=time.perf_counter() - start,
-        index_bytes=ds.cumulative.nbytes + ds.episode_rows.nbytes + ds.anchor_starts.nbytes,
-        settings=dict(max_blocks=args.max_blocks, anchor_stride=args.anchor_stride, columns=vars(columns)),
+        index_bytes=sum(
+            a.nbytes for a in (ds.cumulative, ds.episode_rows, ds.anchor_starts, ds.anchor_stops) if a is not None
+        ),
+        settings=dict(
+            episode_window_index=args.episode_window_index,
+            max_blocks=args.max_blocks,
+            anchor_stride=args.anchor_stride,
+            columns=vars(columns),
+        ),
         checks=[],
     )
     slots = sorted({0, len(ds.episode_rows) // 2, len(ds.episode_rows) - 1})
@@ -200,6 +209,8 @@ def validate(args):
             real = total = plan.past + plan.future
             state_rows = first + np.arange(0, total, block)
             target_rows = first + np.arange(total) + columns.target_offset
+            assert plan.window_start <= first <= t <= first + real < plan.window_stop
+            assert plan.window_start <= target_rows[0] <= target_rows[-1] < plan.window_stop
             sm = np.asarray(table[columns.state_mask][first].as_py(), dtype=bool)
             am = np.asarray(table[columns.target_mask][int(target_rows[0])].as_py(), dtype=bool)
             encoded, anchors = [], []
@@ -223,6 +234,8 @@ def validate(args):
             np.testing.assert_array_equal(sample["video_frame_indices"], video_rows)
             queries = source_times[video_rows]
             for camera, video_path, offset in zip(plan.cameras, plan.video_paths, plan.video_offsets, strict=True):
+                if camera.key is None:
+                    continue
                 expected_video = reference_video(video_path, queries + offset, camera.height, camera.width)
                 actual_video = sample["video"][
                     :, :, camera.top : camera.top + camera.height, camera.left : camera.left + camera.width
@@ -232,6 +245,7 @@ def validate(args):
                 dict(
                     episode=plan.episode,
                     anchor=t,
+                    episode_window=[plan.window_start, plan.window_stop],
                     window_start=first,
                     candidate_index=sample["candidate_index"],
                     requested_candidate_index=index,
@@ -271,6 +285,8 @@ def main():
     parser.add_argument("--benchmark-samples", type=int, default=18)
     parser.add_argument("--max-blocks", type=int, default=4, help="Maximum total complete blocks across both sides")
     parser.add_argument("--anchor-stride", type=int, default=1)
+    parser.add_argument("--episodes", type=json.loads, help="Selected episode IDs as a JSON list")
+    parser.add_argument("--episode-window-index", help="Root-relative JSONL with episode_index and window")
     parser.add_argument("--columns", type=json.loads, default={}, help="ActionColumns overrides as a JSON object")
     parser.add_argument("--labels", type=json.loads, default={}, help="FrameLabelConfig overrides as a JSON object")
     parser.add_argument("--statistics", help="Optional measured block statistics path")

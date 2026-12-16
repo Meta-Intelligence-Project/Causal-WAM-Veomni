@@ -9,7 +9,12 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import torch
 
+from veomni.utils import logging
+
 from .video import decode_into
+
+
+logger = logging.get_logger(__name__)
 
 
 @dataclass(frozen=True)
@@ -130,8 +135,51 @@ def read_info(root):
     return info
 
 
-def read_metadata(root, cameras=(), *, info=None):
-    """Read numeric episode columns once, retaining no Arrow tables or file handles."""
+def _read_episode_windows(path, episodes, selected_episodes):
+    """Join selected JSONL windows to metadata rows by ID, independent of file order."""
+    ids = episodes["episode_index"]
+    selected = None if selected_episodes is None else set(selected_episodes)
+    # 建立 ID 到行号的映射
+    rows = {int(ep): i for i, ep in enumerate(ids) if selected is None or ep in selected}
+    if selected is not None and (unknown := selected.difference(rows)):
+        raise ValueError(f"Unknown episodes in {path}: {sorted(unknown)}")
+    lengths = episodes["dataset_to_index"] - episodes["dataset_from_index"]
+    # 默认使用整集，只有入选且有窗口记录的 episode 才覆盖边界。
+    starts = np.zeros(len(ids), dtype=np.int64)
+    stops = lengths.astype(np.int64, copy=True)
+    seen = np.zeros(len(ids), dtype=bool)
+    with path.open(encoding="utf-8") as stream:
+        for line_no, line in enumerate(stream, 1):
+            if not line.strip():
+                continue
+            record = json.loads(line)
+            episode = record["episode_index"]
+            row = rows.get(episode)
+            if row is None:
+                continue
+            if seen[row]:
+                raise ValueError(f"{path}:{line_no}: duplicate window for episode {episode}")
+            starts[row], stops[row] = record["window"]
+            seen[row] = True
+    missing = len(rows) - np.count_nonzero(seen)
+    if missing:
+        logger.warning_rank0(f"{path}: {missing} selected episodes missing windows, using full episodes")
+
+    # 将反向窗口截为 [start, start)。
+    np.clip(starts, 0, lengths, out=starts)
+    np.clip(stops, starts, lengths, out=stops)
+    empty = np.count_nonzero(seen & (starts == stops))
+    if empty:
+        logger.warning_rank0(f"{path}: skipping {empty} selected episodes with empty windows after clipping")
+    return starts, stops
+
+
+def read_metadata(root, cameras=(), *, info=None, episode_window_index=None, selected_episodes=None):
+    """Read numeric episode columns and optional root-relative, half-open frame windows.
+
+    Physical offsets always use the full metadata. Missing files or records
+    leave the affected episodes at full length. Callers apply episode selection.
+    """
     root = Path(root)
     if info is None:
         info = read_info(root)
@@ -176,6 +224,14 @@ def read_metadata(root, cameras=(), *, info=None):
             key = (int(episodes["data/chunk_index"][i]), int(episodes["data/file_index"][i]))
             episodes["data/file_from_offset"][i] = episodes["dataset_from_index"][i] - file_starts[key]
     episodes["data/file_from_offset"] = episodes["data/file_from_offset"].astype(np.int64)
+    if episode_window_index is not None:
+        path = root / episode_window_index
+        try:
+            episodes["window_start"], episodes["window_stop"] = _read_episode_windows(
+                path, episodes, selected_episodes
+            )
+        except FileNotFoundError:
+            logger.warning_rank0(f"Missing {path}, using full frame ranges for selected episodes in {root}")
     return info, episodes
 
 
@@ -403,6 +459,16 @@ class FrameWindow:
     future: int = 0
     block_span: int | None = None  # 每个块的时间跨度
     max_blocks: int | None = None  # 两侧合计最多采集的块数
+    window_start: int = 0
+    window_stop: int | None = None
+
+    def __post_init__(self):
+        if self.window_stop is None:
+            self.window_stop = self.length
+        if not 0 <= self.window_start <= self.anchor < self.window_stop <= self.length:
+            raise ValueError(
+                f"Episode {self.episode}: invalid frame bounds [{self.window_start}, {self.window_stop}) for anchor {self.anchor}"
+            )
 
 
 def plan_frame_window(root, episode, anchor, *, info, ep, columns=None, cameras=(), video_stride=1):
@@ -413,6 +479,8 @@ def plan_frame_window(root, episode, anchor, *, info, ep, columns=None, cameras=
         anchor=anchor,
         length=length,
         row_start=int(ep["data/file_from_offset"]),
+        window_start=ep.get("window_start", 0),
+        window_stop=ep.get("window_stop", length),
         video_stride=video_stride,
         **_storage_fields(root, ep, info, columns, cameras),
     )
@@ -424,26 +492,32 @@ def _read_frame_probe(window, label_columns, episode_data=None):
     if w.block_span is None:
         raise ValueError("Frame candidate screening requires a complete-block plan")
     offset = c.target_offset if c is not None else 0
-    start = max(0, w.anchor - w.max_blocks * w.block_span + min(0, offset))
-    stop = min(w.length, w.anchor + w.max_blocks * w.block_span + 1 + max(0, offset))
+    start = max(w.window_start, w.anchor - w.max_blocks * w.block_span + min(0, offset))
+    stop = min(w.window_stop, w.anchor + w.max_blocks * w.block_span + 1 + max(0, offset))
     columns = ["timestamp", *label_columns]
     if c is not None:
         columns += [c.state, c.target, c.state_mask, c.target_mask]
-    values = (
-        read_rows(w.data_path, w.row_start + start, w.row_start + stop, columns)
-        if episode_data is None
-        else {name: episode_data[name][start:stop] for name in dict.fromkeys(columns)}
-    )
+    if episode_data is None:
+        values = read_rows(w.data_path, w.row_start + start, w.row_start + stop, columns)
+    else:
+        # 验证时预加载的数组从原始 episode 的 window_start 帧开始。
+        local_start = start - w.window_start
+        local_stop = stop - w.window_start
+        values = {name: episode_data[name][local_start:local_stop] for name in dict.fromkeys(columns)}
     return values, start
 
 
 def _resolve_block_window(window, values, start, label_columns, subtask_column):
     """Resolve the shared task/subtask boundaries and terminal rollback rules."""
     w, c = window, window.columns
-    frames = range(start, start + len(values[label_columns[0]]))
+    # Only the block sampler uses window-local coordinates. Its relative spans
+    # apply directly to the original episode anchor, including terminal rollback.
+    anchor = w.anchor - w.window_start
+    first = start - w.window_start
+    frames = range(first, first + len(values[label_columns[0]]))
     temporal = sample_multi_anchor_indices(
-        w.anchor,
-        w.length,
+        anchor,
+        w.window_stop - w.window_start,
         block_span=w.block_span,
         video_stride=w.video_stride,
         max_blocks=w.max_blocks,
@@ -451,9 +525,7 @@ def _resolve_block_window(window, values, start, label_columns, subtask_column):
         subtask_labels=dict(zip(frames, values[subtask_column], strict=True)) if subtask_column is not None else None,
         target_offset=c.target_offset if c is not None else None,
     )
-    return replace(
-        w, past=w.anchor - int(temporal.block_starts[0]), future=int(temporal.video_indices[-1]) - w.anchor
-    ), temporal
+    return replace(w, past=anchor - int(temporal.block_starts[0]), future=int(temporal.video_indices[-1]) - anchor)
 
 
 def _validate_timestamps(values, fps, tolerance_s):
@@ -483,7 +555,7 @@ def validate_frame_window(window, episode_data, *, label_columns, subtask_column
     _numpy/read_rows also checks required feature columns for null/ragged values.
     """
     values, start = _read_frame_probe(window, label_columns, episode_data)
-    w, _ = _resolve_block_window(window, values, start, label_columns, subtask_column)
+    w = _resolve_block_window(window, values, start, label_columns, subtask_column)
     _validate_timestamps(values["timestamp"], w.fps, tolerance_s)
     lo, hi = w.anchor - w.past - start, w.anchor + w.future + 1 - start
     c = w.columns
@@ -529,26 +601,25 @@ def read_frame_window(
     tolerance_s = 1 / window.fps if tolerance_s is None else tolerance_s
     w, c = window, window.columns
     values = None
-    temporal = None
     if w.block_span is not None:
         values, values_start = _read_frame_probe(w, label_columns)
-        w, temporal = _resolve_block_window(w, values, values_start, label_columns, subtask_column)
+        w = _resolve_block_window(w, values, values_start, label_columns, subtask_column)
         block_size = None  # 只保留真实完整块，无需沿用 forward 路径的尾部补齐。
-    last_state = w.length - 1
+    last_state = w.window_stop - 1
     if block_size is not None:
-        real = min(w.future, w.length - w.anchor - 1, w.length - w.anchor - c.target_offset)
+        real = min(w.future, w.window_stop - w.anchor - 1, w.window_stop - w.anchor - c.target_offset)
         total = ((real + block_size - 1) // block_size) * block_size
         w = replace(w, future=total)
         last_state = w.anchor + real
     # 请求索引保留越界值；读取索引截到有效观测终点，直接补齐最终窗口。
     state_frame_indices = np.arange(w.anchor - w.past, w.anchor + w.future + 1, dtype=np.int64)
-    state_read_indices = state_frame_indices.clip(0, last_state)
-    state_valid_steps = (state_frame_indices >= 0) & (state_frame_indices <= last_state)
+    state_read_indices = state_frame_indices.clip(w.window_start, last_state)
+    state_valid_steps = (state_frame_indices >= w.window_start) & (state_frame_indices <= last_state)
 
     # video 直接从 t-k 开始取帧；Dataset 保证 anchor 落在抽帧网格上。
     video_frame_indices = np.arange(w.anchor - w.past, w.anchor + w.future + 1, w.video_stride, dtype=np.int64)
-    video_read_indices = video_frame_indices.clip(0, last_state)
-    video_valid_steps = (video_frame_indices >= 0) & (video_frame_indices <= last_state)
+    video_read_indices = video_frame_indices.clip(w.window_start, last_state)
+    video_valid_steps = (video_frame_indices >= w.window_start) & (video_frame_indices <= last_state)
 
     # 读取对应action
     read_start, read_stop = int(state_read_indices.min()), int(state_read_indices.max()) + 1
@@ -557,13 +628,13 @@ def read_frame_window(
         # action 对应 [t-k, t+a)；只有来自 state 的动作目标才允许非零偏移。
         action_step_indices = np.arange(w.anchor - w.past, w.anchor + w.future, dtype=np.int64)
         action_frame_indices = action_step_indices + c.target_offset
-        last_target = w.length - 1 if block_size is None else last_state - 1 + c.target_offset
-        action_read_indices = action_frame_indices.clip(0, last_target)
+        last_target = w.window_stop - 1 if block_size is None else last_state - 1 + c.target_offset
+        action_read_indices = action_frame_indices.clip(w.window_start, last_target)
         action_valid_steps = (
-            (action_step_indices >= 0)
+            (action_step_indices >= w.window_start)
             & (action_step_indices + 1 <= last_state)
-            & (action_frame_indices >= 0)
-            & (action_frame_indices < w.length)
+            & (action_frame_indices >= w.window_start)
+            & (action_frame_indices < w.window_stop)
         )
         if len(action_read_indices):
             read_start = min(read_start, int(action_read_indices.min()))
@@ -615,7 +686,7 @@ def read_frame_window(
         )
         if block_size is not None:
             result["real_action_steps"] = real
-        elif temporal is not None:
+        elif w.block_span is not None:
             result["real_action_steps"] = len(action_frame_indices)
     if video and w.cameras:
         result["video"] = decode_window_video(
