@@ -163,7 +163,14 @@ class RoboTwinDevice:
 
 
 def rollout(
-    env, client, *, state_source="command", pose_converter=None, output=None, video_fps=30, enable_active_failure=False
+    env,
+    client,
+    *,
+    state_source="command",
+    pose_converter=None,
+    output=None,
+    video_fps=30,
+    enable_active_failure=False,
 ):
     """Run the generic episode loop with RoboTwin-specific observation and execution."""
     device = RoboTwinDevice(

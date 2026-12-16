@@ -4,7 +4,7 @@
 `cosmos_framework/inference/causal_action/`，保留其
 `cosmos-causal-action-v2` WebSocket + MessagePack/NumPy 协议、原生 joint/EEF
 字典、完整 block 反馈和客户端坐标转换，模型端使用 VeOmni 的
-[CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference.py#L124)。
+[CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference.py#L129)。
 运行时不依赖 Cosmos Framework checkout。
 
 服务端使用通用 unified55 状态/动作协议，不加载 RoboTwin 环境或资产。
@@ -14,11 +14,11 @@
 
 在线 client/server 代码统一放在 `tasks/client_server/`，共享通信协议和依赖列表位于该目录根部。
 
-- [通用客户端](../../tasks/client_server/client/runtime.py#L166)负责 WebSocket 请求；通用 episode 循环统一处理计时、动作校验和文件记录。
+- [通用客户端](../../tasks/client_server/client/runtime.py#L167)负责 WebSocket 请求；通用 episode 循环统一处理计时、动作校验和文件记录。
   设备接入约定见 [RobotDevice 接口](causal_policy_client.md)。
 - [RoboTwin 适配](../../tasks/client_server/client/robotwin/simulator.py#L137)提供 `RoboTwinDevice`，封装观测、动作执行、EEF 坐标转换和结束判断；runner 负责环境、任务与评测组织。
   从仓库根目录运行 `python -m tasks.client_server.client.robotwin`；在独立仿真环境中也可按下文的绝对路径启动。
-- [服务端](../../tasks/client_server/server/server.py#L19)负责连接和模型会话，模型推理仍由 `CausalInferenceSession` 执行。
+- [服务端](../../tasks/client_server/server/server.py#L20)负责连接和模型会话，模型推理仍由 `CausalInferenceSession` 执行。
 - [推理会话](../../tasks/client_server/server/session.py#L60)管理真实观测历史、VAE/KV 缓存和 Causal Cosmos3 采样。
 - [Unified55 适配](../../tasks/client_server/server/adapter.py#L11)将协议字典映射到 55 维状态/动作通道。
 - [通信协议](../../tasks/client_server/wire.py#L31)由 client 和 server 共用，不依赖 VeOmni/Torch。
@@ -39,7 +39,7 @@ uv pip install -r tasks/client_server/requirements.txt
 client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命令行程序，
 用于保存真实观测视频。server 使用 VeOmni 原有的 PyAV 编码依赖。
 
-1. 编辑 [配置模板](../../configs/server/causal_cosmos3_server.yaml)，填写
+1. 编辑 [配置模板](../../configs/server/causal_cosmos3_server_robotwin.yaml)，填写
    `tokenizer`、`vae`、`statistics`。DCP 和 safetensors 都从传给 `--checkpoint`
    的目录读取 `config.json`；用户须将对应训练的 `model_assets/config.json`
    复制到该目录，推理 YAML 不再支持 `model_config`。例如：
@@ -56,13 +56,14 @@ client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命�
 
    ```bash
    python -m tasks.client_server.server.server \
-     --config configs/server/causal_cosmos3_server.yaml \
+     --config configs/server/causal_cosmos3_server_robotwin.yaml \
      --checkpoint /path/to/global_step_N/model/ckpt \
      --device npu:0 --host 0.0.0.0 --port 8000
    ```
 
-   等待 `Causal inference listening`。支持 `--statistics`、`--adapter-config`、
-   `--fps`、`--steps`、`--history`、`--seed` 覆盖；`--history` 与 VeOmni 原生
+   等待 `Causal inference listening`。与离线推理共用[配置覆盖参数](causal_cosmos3_inference.md#shared-offline-and-server-cli-configuration)，
+   包括 `--dtype`、`--attention-backend`、`--guidance` 等；
+   服务端另支持 `--adapter-config`。`--history` 与 VeOmni 原生
    推理一致，单位是 latent 帧。默认 32 actions/block、10 步采样、guidance=1，
    每轮执行完整 32 步。`sampling.kv_cache: true` 默认开启跨请求缓存，也可显式传 `--kv-cache`。无需分布式初始化。
    默认开启 [residual reuse](../design/causal_cosmos3_kv_cache.md#optional-residual-reuse)，
@@ -83,7 +84,7 @@ client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命�
    对默认 30 FPS 数据，可明确选择配置或补充 `--fps 30`：
 
    ```bash
-   INFER_CONFIG=configs/server/causal_cosmos3_server.yaml \
+   INFER_CONFIG=configs/server/causal_cosmos3_server_robotwin.yaml \
      bash scripts/causal_cosmos3/server_scripts/server.sh
    # 复用缺少 fps 的离线配置时，显式指定与训练数据一致的 action/control FPS：
    bash scripts/causal_cosmos3/server_scripts/server.sh --fps 30
@@ -169,17 +170,39 @@ server 的独立 I/O 线程每 20 秒发送 ping，20 秒未收到 pong 时关�
 
 1. `reset` 请求包含 `prompt`、`control_mode` 和可选的 `record_video`。
 2. 第一轮请求包含三路原始 RGB `obs`、原生 `state`、`observation_step=0`。
-3. 客户端执行完整 block，逐动作采集图像。下一请求包含新的 32 帧图像、最后状态、
+3. 客户端执行完整 block，逐动作采集图像。下一请求包含新的反馈图像、最后状态、
    `executed_steps=32`、`observation_step=32`，依此类推。
-4. server 抽取第 4、8、…、32 帧，逐相机按训练的 resolution bucket、画布矩形和
+4. 客户端默认根据服务端 `video_stride` 在传输前抽取第 4、8、…、32 帧，
+   附带 `observation_stride=4`。
+   服务端逐相机按训练的 resolution bucket、画布矩形和
    PyAV BICUBIC 预处理，再用真实观测历史和最新状态采样下一块。
 5. 重复/乱序请求、不完整反馈、mask 注入、未 reset 的 prompt/mode 变更被拒绝。
    模型执行失败会丢弃会话状态并返回 `reset_required=true`，客户端需重新 reset。
 
+### 在动作执行期间提前编码观测
+
+客户端根据服务端 metadata 中的 `observation_mode` 自动选择反馈方式。
+`sampling.observation_mode: streaming` 时，将完整反馈拆成 VAE 时间组，
+在后台线程发送并提前编码；`window` 时，执行完整 block 后统一反馈。
+无需客户端开关，KV 缓存仍可独立配置。
+首帧正常推理，streaming 模式下之后默认每 16 个控制步上传一次
+三路观测，新客户端只上传其中第 4、8、12、16 帧，服务端直接提前编码。
+相机像素数据减少 75%，控制步计数不变。32 步执行结束后，等待最后一组上传完成，
+只提交最终 state、`executed_steps=32`、`observation_step` 进行下一次推理。
+
+这复现了 [Long-WAM 的 StreamingVAE 调度思路](https://github.com/NVlabs/LongLive/blob/31c70d9071cd7851d82939806dc9fac645fcabe5/Long-WAM/src/longwam/runtime/streaming_vae.py)：
+在观测到达时计算，减少规划边界上的等待。这里继续使用本分支已有的 episode 级
+VAE 状态，不采用 Long-WAM 的规划窗口 reset，也不改变 4 帧卷积调用顺序、采样步数、
+KV 更新位置或动作执行长度。提前提交只推进 VAE；完整反馈到齐后才更新模型 KV。
+
+收益取决于控制执行时间是否足以覆盖图像发送、预处理及编码。最后一组包含第 32 步
+观测，仍需在该帧到达后处理；不能把单独的 `server_timing.infer_ms` 当成完整等待时间。
+通用 API、失败/reset 行为及计时边界见[客户端提前提交接口](causal_policy_client.md#观测提前提交接口)。
+
 推理响应包含 `action`、`execute_steps`、`observation_step`、`revision` 和
 `server_timing.infer_ms`；首个响应还包含完整的 `structured_prompt`。
 协议客户端也可以直接导入
-[InferenceClient](../../tasks/client_server/client/runtime.py#L166)。
+[InferenceClient](../../tasks/client_server/client/runtime.py#L167)。
 
 客户端还会将每次动作预测请求的 `client_round_trip_ms` 写入 `requests.json`，单位为毫秒。
 计时从调用 `client.infer(request)` 前开始，到包含 actions 的响应接收并解包后结束，

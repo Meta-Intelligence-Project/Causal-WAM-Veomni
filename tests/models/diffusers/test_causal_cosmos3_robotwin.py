@@ -54,7 +54,7 @@ def test_server_startup_uses_yaml_fps_or_cli_override(monkeypatch, caplog, fps_o
 
     from tasks.client_server.server import server as server_module
 
-    config = Path(__file__).resolve().parents[3] / "configs/server/causal_cosmos3_server.yaml"
+    config = Path(__file__).resolve().parents[3] / "configs/server/causal_cosmos3_server_robotwin.yaml"
     args = ["server", "--config", str(config), "--checkpoint", "unused", "--device", "cpu"]
     args.extend(["--task", task])
     expected_fps = 30 if fps_override is None else fps_override
@@ -174,6 +174,153 @@ def observation(step=0):
     )
 
 
+@pytest.mark.parametrize("cached", [False, True])
+@pytest.mark.parametrize("task", ["policy"])
+@pytest.mark.parametrize("sampled", [False, True])
+def test_preencoded_observations_preserve_actions_and_episode_state(cached, task, sampled):
+    policy = policy_fixture(cached=cached, task=task, observation_mode="streaming", real_model=True)
+    actions = []
+    for preencode in (False, True):
+        policy.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
+        result = [policy.infer(observation())["action"]["joint"]]
+        for step in (32, 64, 96):
+            feedback = observation(step)
+            if preencode:
+                for start in (0, 16):
+                    ack = policy.infer(
+                        dict(
+                            observe_only=True,
+                            obs=(
+                                feedback["obs"][start + 3 : start + 16 : 4]
+                                if sampled
+                                else feedback["obs"][start : start + 16]
+                            ),
+                            observation_stride=4 if sampled else 1,
+                            observation_step=step - 32 + start + 16,
+                        )
+                    )
+                    assert ack["observed"] and ack["pending_steps"] == start + 16
+                    assert policy.revision == step // 32
+                    assert policy.observations.revision == step // 32
+                    assert policy.observation_step == step - 32
+                    frame = policy.pending_frame
+                    assert frame.shape[1] == 1
+                    assert frame.untyped_storage().nbytes() == frame.numel() * frame.element_size()
+                    assert frame[0, 0, 0, 0].item() == step - 32 + 4
+                feedback.pop("obs")
+            result.append(policy.infer(feedback)["action"]["joint"])
+            assert policy.pending_frame is None and not policy.pending_latents and policy.pending_steps == 0
+            assert policy.history is None
+        actions.append(np.concatenate(result))
+    np.testing.assert_array_equal(*actions)
+    policy.reset()
+    assert not policy.pending_latents and policy.pending_steps == 0
+
+
+@pytest.mark.parametrize("camera_arrays", [False, True])
+@pytest.mark.parametrize("stride", [1, 2, 4])
+def test_client_samples_before_serialization_using_video_stride(camera_arrays, stride):
+    from tasks.client_server.client.runtime import InferenceClient
+    from tasks.client_server.wire import packb, unpackb
+
+    client = InferenceClient.__new__(InferenceClient)
+    client.metadata = dict(video_stride=stride)
+    sent = []
+    client.connection = SimpleNamespace(send=sent.append, recv=lambda: packb({}))
+    frames = observation(32)["obs"]
+    obs = {key: np.stack([frame[key] for frame in frames]) for key in frames[0]} if camera_arrays else frames
+    request = dict(obs=obs, observation_step=32, executed_steps=32)
+    client.infer(request)
+    received = unpackb(sent.pop())
+    assert "observation_stride" not in request
+    assert received.get("observation_stride", 1) == stride
+    expected = np.arange(stride, 33, stride)
+    for key in frames[0]:
+        actual = received["obs"][key] if camera_arrays else np.stack([frame[key] for frame in received["obs"]])
+        np.testing.assert_array_equal(actual[:, 0, 0, 0], expected)
+    # The independent first frame is never sampled, including reset+obs requests.
+    for reset in (False, True):
+        client.infer(dict(observation(), reset=reset))
+        assert "observation_stride" not in unpackb(sent.pop())
+    if stride > 1:
+        with pytest.raises(ValueError, match="complete video_stride"):
+            client.infer(dict(request, obs=frames[:17]))
+        assert not sent
+
+
+@pytest.mark.parametrize("stride", [0, 2, 8, True, 4.0, "4"])
+def test_sampled_feedback_rejects_invalid_stride_without_advancing(stride):
+    policy = policy_fixture(cached=True)
+    policy.infer(dict(reset=True, prompt="Move."))
+    policy.infer(observation())
+    with pytest.raises(ValueError, match="observation_stride"):
+        policy.infer(
+            dict(observe_only=True, obs=observation(32)["obs"][3:16:4], observation_step=16, observation_stride=stride)
+        )
+    assert policy.pending_steps == 0 and policy.revision == 1 and not policy.needs_reset
+
+
+@pytest.mark.parametrize("observation_mode", ["streaming", "window"])
+def test_sampled_full_block_preserves_pixels_actions_and_rejects_wrong_counts(observation_mode):
+    policy = policy_fixture(observation_mode=observation_mode, real_model=True)
+    results = []
+    for sampled in (False, True):
+        policy.infer(dict(reset=True, prompt="Move."))
+        if sampled:
+            with pytest.raises(ValueError, match="initial frame"):
+                policy.infer(dict(observation(), observation_stride=4))
+        policy.infer(observation())
+        feedback = observation(32)
+        if sampled:
+            with pytest.raises(ValueError, match="8 RGB frames"):
+                policy.infer(dict(feedback, obs=feedback["obs"][3:28:4], observation_stride=4))
+            assert policy.revision == 1 and not policy.needs_reset
+            feedback.update(obs=feedback["obs"][3::4], observation_stride=4)
+        results.append(policy.infer(feedback)["action"]["joint"])
+    np.testing.assert_array_equal(*results)
+
+
+def test_preencoded_observations_reject_duplicates_incomplete_and_mixed_feedback():
+    policy = policy_fixture(cached=True)
+    policy.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
+    feedback = observation(32)
+    request = dict(observe_only=True, obs=feedback["obs"][:16], observation_step=16)
+    with pytest.raises(ValueError, match="initial inference"):
+        policy.infer(request)
+    policy.infer(observation())
+    with pytest.raises(ValueError, match="complete groups"):
+        policy.infer(dict(request, observation_step=15))
+    policy.infer(request)
+    with pytest.raises(ValueError, match="must advance"):
+        policy.infer(request)
+    with pytest.raises(ValueError, match="Do not resend"):
+        policy.infer(feedback)
+    with pytest.raises(ValueError, match="Complete the streamed"):
+        policy.infer({k: v for k, v in feedback.items() if k != "obs"})
+    assert policy.pending_steps == 16 and not policy.needs_reset
+    policy.infer(dict(request, obs=feedback["obs"][16:], observation_step=32))
+    policy.infer({k: v for k, v in feedback.items() if k != "obs"})
+    policy.infer(dict(observe_only=True, obs=observation(64)["obs"][:16], observation_step=48))
+    policy.reset()
+    assert policy.pending_frame is None and not policy.pending_latents and policy.pending_steps == 0
+
+
+def test_failed_preencode_discards_both_vae_and_kv_state(monkeypatch):
+    policy = policy_fixture(cached=True)
+    policy.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
+    policy.infer(observation())
+
+    def fail(video):
+        raise RuntimeError("preencode failed")
+
+    monkeypatch.setattr(policy.observations.encoder, "encode", fail)
+    with pytest.raises(RuntimeError, match="preencode failed"):
+        policy.infer(dict(observe_only=True, obs=observation(32)["obs"][:16], observation_step=16))
+    assert policy.needs_reset and not policy.kv_caches and not policy.pending_latents
+    with pytest.raises(ValueError, match="send reset"):
+        policy.infer(observation())
+
+
 @pytest.mark.parametrize("task", ["policy"])
 def test_cached_server_reuses_text_and_measured_history_across_requests_and_reset(task):
     policy = policy_fixture(history=3, cached=True, guidance=2, task=task)
@@ -198,7 +345,7 @@ def test_cached_server_reuses_text_and_measured_history_across_requests_and_rese
                 pixels[0, :, 0, 0], torch.arange((index - 1) * 32 + 4, index * 32 + 1, 4, dtype=torch.uint8)
             )
         assert all(cache.frame_ids == (4, 5, 6) and cache.next_frame == 7 for cache in caches.values())
-        assert policy.history.shape[1] == 8
+        assert policy.history is None  # Streaming history lives in VAE/KV, not RGB.
         policy.infer(dict(finish_video=True))
         policy.infer(observation(128))
         assert text_calls == [2, 1]
@@ -376,6 +523,11 @@ def test_real_websocket_metadata_single_client_errors_and_reconnect(task):
                 with pytest.raises(RuntimeError, match="observation_step=32"):
                     client.infer(observation())
                 assert client.infer(observation(32))["revision"] == 2
+                feedback = observation(64)
+                assert client.observe(feedback["obs"][:16], observation_step=48)["pending_steps"] == 16
+                assert client.observe(feedback["obs"][16:], observation_step=64)["pending_steps"] == 32
+                feedback.pop("obs")
+                assert client.infer(feedback)["revision"] == 3
             with InferenceClient(uri) as client:
                 client.reset(prompt="New episode.")
                 assert client.infer(observation())["revision"] == 1
@@ -497,7 +649,8 @@ def test_server_shutdown_waits_for_inflight_inference(monkeypatch):
     assert stopped.is_set() and policy.history is None
 
 
-def test_simulator_rollout_returns_real_post_action_frames_and_stops_mid_block():
+@pytest.mark.parametrize("observation_mode", ["window", "streaming"])
+def test_simulator_rollout_returns_real_post_action_frames_and_stops_mid_block(observation_mode):
     pytest.importorskip("msgpack")
     from tasks.client_server.client.robotwin import simulator
 
@@ -505,6 +658,7 @@ def test_simulator_rollout_returns_real_post_action_frames_and_stops_mid_block()
         step_lim = 35
         take_action_cnt = 0
         eval_success = False
+        continued = threading.Event()
 
         def get_instruction(self):
             return "Move."
@@ -520,13 +674,29 @@ def test_simulator_rollout_returns_real_post_action_frames_and_stops_mid_block()
         def take_action(self, action, *, action_type):
             assert action_type == "qpos"
             self.take_action_cnt += 1
+            if self.take_action_cnt == 17:
+                self.continued.set()
 
     class Client:
         control_mode = "joint"
-        metadata = dict(actions_per_block=32, execute_steps=32, left_arm_dof=6, right_arm_dof=6)
+        metadata = dict(
+            actions_per_block=32,
+            execute_steps=32,
+            left_arm_dof=6,
+            right_arm_dof=6,
+            observation_mode=observation_mode,
+            observation_streaming=observation_mode == "streaming",
+            observation_chunk_steps=16,
+        )
 
         def __init__(self):
             self.requests = []
+            self.observations = []
+
+        def observe(self, observations, *, observation_step):
+            if observation_step == 16:
+                assert env.continued.wait(timeout=5), "Observation encoding must not block action execution"
+            self.observations.extend(copy.deepcopy(observations))
 
         def reset(self, *, prompt):
             assert prompt == "Move."
@@ -540,11 +710,84 @@ def test_simulator_rollout_returns_real_post_action_frames_and_stops_mid_block()
 
     env, client = Env(), Client()
     result = simulator.rollout(env, client)
+    stream_observations = observation_mode == "streaming"
     assert result["executed_steps"] == 35
     assert [r["observation_step"] for r in client.requests] == [0, 32]
     feedback = client.requests[1]
-    assert [int(frame["cam_high"][0, 0, 0]) for frame in feedback["obs"]] == list(range(1, 33))
+    frames = client.observations if stream_observations else feedback["obs"]
+    assert [int(frame["cam_high"][0, 0, 0]) for frame in frames] == list(range(1, 33))
+    if stream_observations:
+        assert "obs" not in feedback
+    else:
+        assert client.observations == []
     assert feedback["state"]["joint_action"]["left_arm"] == [32] * 6
+
+
+@pytest.mark.parametrize("stop", [16, 17, 32, 48, 64])
+@pytest.mark.parametrize("fail_pending", [False, True])
+def test_episode_stops_before_submitting_terminal_observations_and_drains_pending(stop, fail_pending):
+    from tasks.client_server.client.runtime import run_episode
+
+    done = threading.Event()
+    completed = threading.Event()
+    observed = []
+
+    class Device:
+        step = 0
+
+        def observe(self):
+            return {}, {}
+
+        def execute(self, action):
+            self.step += 1
+            if self.step == stop:
+                done.set()
+
+        def is_done(self):
+            return done.is_set()
+
+        def is_success(self):
+            return self.is_done()
+
+    class Client:
+        control_mode = "joint"
+        metadata = dict(
+            execute_steps=32,
+            actions_per_block=32,
+            left_arm_dof=6,
+            right_arm_dof=6,
+            observation_mode="streaming",
+            observation_streaming=True,
+            observation_chunk_steps=16,
+        )
+
+        def reset(self, **kwargs):
+            pass
+
+        def infer(self, request):
+            return dict(action=dict(joint=np.zeros((32, 14))), execute_steps=32)
+
+        def actions(self, response):
+            return response["action"]["joint"]
+
+        def observe(self, images, *, observation_step):
+            assert observation_step < stop, "Terminal feedback must never be submitted"
+            observed.append(observation_step)
+            if stop in (17, 32):
+                assert done.wait(timeout=5), "The pending request must overlap the remaining actions"
+            completed.set()
+            if fail_pending:
+                raise RuntimeError("pending observation failed")
+
+    if fail_pending and stop > 16:
+        with pytest.raises(RuntimeError, match="pending observation failed"):
+            run_episode(Device(), Client(), prompt="Move.")
+        assert completed.is_set()
+    else:
+        result = run_episode(Device(), Client(), prompt="Move.")
+        assert result["success"] and result["executed_steps"] == stop
+        assert observed == list(range(16, stop, 16))
+        assert completed.is_set() == bool(observed)
 
 
 def test_simulator_eef_conversion_round_trips_translated_rotated_base():

@@ -2,6 +2,7 @@
 # Save the trained config.json inside the checkpoint directory.
 # For another run, match tokenizer, VAE, statistics and source semantics.
 device: npu:0
+task: policy
 dtype: bfloat16
 attention_backend: npu_tnd
 ops_implementation:
