@@ -152,6 +152,17 @@ model:
     # action_expert_init: copy_video_gen  # copy_video_gen | random
 ```
 
+配套启动脚本与跨架构后训练说明：
+
+- Case 1（`full`）：`scripts/causal_cosmos3/training_scripts/train_action_expert_full.sh`
+- Case 2（`strided`）：`scripts/causal_cosmos3/training_scripts/train_action_expert_strided.sh`
+- **从 `shared` WAM 或 Case 1（`full`）WAM 切换到 Case 2（`strided`）做后训练**：post-training YAML 默认全量加载 checkpoint 权重，但 `shared` WAM 的 `action_*/state_*` 头以及 `full` WAM 全部 28 层的 `layers.*.*action*`、`norm_moe_action`、`state_*` 权重宽度为 `2048`，而 Case 2 要求 `1024`，直接加载会报 shape mismatch 或意外参数错。跨架构迁移时请设置 `FROM_SHARED_WAM=1` 或 `FROM_FULL_WAM=1`（或在 `model.model_config.weight_loading` 中同时配置 `skip_patterns: ["audio_*", "*action*", "state_*"]` 与 `initialize_missing_patterns: ["*action*", "state_*"]`），跳过全部 `2048` 维 action/state 权重并按 `1024` 维重初始化 strided action expert，同时严格校验全部 Video GEN 与 UND 权重完整加载；若本身是从 **Case 2 预训练 WAM → Case 2 后训练**，保持默认 `FROM_SHARED_WAM=0` / `FROM_FULL_WAM=0` 即可完整继承全部 `1024` 维 action/state 权重。
+- **后训练增强配方选择（`configs/dit/posttraining/`）**：
+  - RoboTwin ALL 默认配方（256）：`causal_cosmos3_edge_action_frame_robotwin_all_image_augmentation.yaml`（轻度、跨帧一致的 `image_augmentation`，`probability=0.25`，关闭几何裁剪/旋转、模糊、噪声、AdaIN 与 FFT）
+  - RoboTwin ALL 480 升分辨率续训配方：`causal_cosmos3_edge_action_frame_robotwin_all_image_augmentation_480.yaml` / `causal_cosmos3_edge_action_frame_robotwin_all_color_jitter_480.yaml`（基于 256 权重热启动微调：`lr=2e-5`、`samples_per_pack=8`、`grad_accum_iter=1`、`num_train_epochs=2`，配套 `configs/data/posttraining/robotwin_all_480.yaml`）
+  - RoboTwin ALL 备选对照：`causal_cosmos3_edge_action_frame_robotwin_all_color_jitter.yaml`（轻度 `color_jitter`，`brightness/contrast/saturation=0.2, hue=0.03`）
+  - Clean-to-Random（C2R）强增强配方：`causal_cosmos3_edge_action_frame_robotwin_c2r.yaml`（仅用于 Clean 训、Random 测的零样本泛化场景）
+
 ## 4. 启动训练与恢复
 
 当前环境使用 Python 模块启动，避免依赖独立的 `torchrun` 可执行文件。

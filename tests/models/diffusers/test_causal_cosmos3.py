@@ -976,3 +976,100 @@ def test_action_expert_config_validation():
         tiny_config(action_expert_mode="full", action_hidden_size=16, action_expert_init="copy_video_gen")
     with pytest.raises(ValueError, match="num_key_value_heads"):
         tiny_config(num_hidden_layers=4, action_expert_mode="strided", action_num_attention_heads=3)
+
+
+def test_action_expert_case2_strided_from_shared_wam_weight_loading(tmp_path):
+    torch.manual_seed(43)
+    shared = Cosmos3Model(tiny_config(num_hidden_layers=4, action_expert_mode="shared"))
+    shared_dir = tmp_path / "shared_wam_ckpt"
+    shared_dir.mkdir()
+    save_file(shared.state_dict(), shared_dir / "model.safetensors")
+
+    # Without skip_patterns, shared 32-wide action/state heads collide with strided 16-wide heads.
+    unskipped = Cosmos3Model(tiny_config(num_hidden_layers=4, action_expert_mode="strided"))
+    with pytest.raises(ValueError, match="Shape mismatch for"):
+        load_model_weights(unskipped, str(shared_dir), init_device="cpu")
+
+    # Skipping *action* and state_* lets Case 2 inherit Video/UND weights and re-init 16-wide heads.
+    strided = Cosmos3Model(
+        tiny_config(
+            num_hidden_layers=4,
+            action_expert_mode="strided",
+            weight_loading={"skip_patterns": ["audio_*", "*action*", "state_*"], "initialize_missing_patterns": ["*action*", "state_*"]},
+        )
+    )
+    load_model_weights(strided, str(shared_dir), init_device="cpu")
+    report = strided.weight_loading_report
+    assert report["copied_from_video_gen"] == []
+    expected_skipped = {
+        "action_modality_embed",
+        "action_proj_in.weight",
+        "action_proj_in.bias",
+        "action_proj_out.weight",
+        "action_proj_out.bias",
+        "state_modality_embed",
+        "state_proj_in.weight",
+        "state_proj_in.bias",
+    }
+    assert expected_skipped <= set(report["skipped"])
+    assert expected_skipped <= set(report["initialized"])
+    assert "layers.0.mlp_moe_action.up_proj.weight" in report["initialized"]
+    assert strided.action_proj_in.weight.shape == (16, 4)
+    assert strided.state_proj_in.weight.shape == (16, 4)
+    torch.testing.assert_close(strided.proj_in.weight, shared.proj_in.weight, atol=0, rtol=0)
+
+    out = strided.eval()(**fixed_inputs(task="policy"), attention_backend="grouped")
+    assert out.action is not None
+
+
+def test_action_expert_case2_strided_from_full_wam_weight_loading(tmp_path):
+    torch.manual_seed(47)
+    full = Cosmos3Model(tiny_config(num_hidden_layers=4, action_expert_mode="full"))
+    full_dir = tmp_path / "full_wam_ckpt"
+    full_dir.mkdir()
+    save_file(full.state_dict(), full_dir / "model.safetensors")
+
+    # Without skip_patterns, full 32-wide / all-layer action & state weights conflict with strided.
+    unskipped = Cosmos3Model(tiny_config(num_hidden_layers=4, action_expert_mode="strided"))
+    with pytest.raises(ValueError, match=r"(Unexpected Cosmos3 weight|Shape mismatch for)"):
+        load_model_weights(unskipped, str(full_dir), init_device="cpu")
+
+    strided = Cosmos3Model(
+        tiny_config(
+            num_hidden_layers=4,
+            action_expert_mode="strided",
+            weight_loading={
+                "skip_patterns": ["audio_*", "*action*", "state_*"],
+                "initialize_missing_patterns": ["*action*", "state_*"],
+            },
+        )
+    )
+    load_model_weights(strided, str(full_dir), init_device="cpu")
+    report = strided.weight_loading_report
+    assert report["copied_from_video_gen"] == []
+
+    expected_skipped = {
+        "norm_moe_action.weight",
+        "layers.0.mlp_moe_action.up_proj.weight",
+        "layers.1.mlp_moe_action.up_proj.weight",
+        "action_proj_in.weight",
+        "state_proj_in.weight",
+    }
+    assert expected_skipped <= set(report["skipped"])
+
+    expected_initialized = {
+        "norm_moe_action.weight",
+        "layers.0.mlp_moe_action.up_proj.weight",
+        "action_proj_in.weight",
+        "state_proj_in.weight",
+    }
+    assert expected_initialized <= set(report["initialized"])
+    assert all("action" in name or name.startswith("state_") for name in report["initialized"])
+
+    torch.testing.assert_close(strided.proj_in.weight, full.proj_in.weight, atol=0, rtol=0)
+    torch.testing.assert_close(strided.layers[0].mlp_moe_gen.up_proj.weight, full.layers[0].mlp_moe_gen.up_proj.weight, atol=0, rtol=0)
+    torch.testing.assert_close(strided.layers[1].self_attn.add_q_proj.weight, full.layers[1].self_attn.add_q_proj.weight, atol=0, rtol=0)
+    torch.testing.assert_close(strided.embed_tokens.weight, full.embed_tokens.weight, atol=0, rtol=0)
+
+    out = strided.eval()(**fixed_inputs(task="policy"), attention_backend="grouped")
+    assert out.video is not None and out.action is not None

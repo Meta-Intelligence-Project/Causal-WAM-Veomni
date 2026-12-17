@@ -49,6 +49,30 @@ logger = helper.create_logger(__name__)
 MODE_TAGS = {"forward_dynamics": "fd", "inverse_dynamics": "id", "policy": "policy", "video": "video"}
 
 
+def format_dataset_summary(dataset, *, split="train", data_path=None):
+    """Format resolved sources, resolutions, viewpoints, and canvas sizes for startup logging."""
+    groups = {}
+    for subset in dataset_subsets(dataset):
+        cameras = getattr(subset, "cameras", ()) or ()
+        if cameras:
+            height = max(cam.top + cam.height for cam in cameras)
+            width = max(cam.left + cam.width for cam in cameras)
+            canvas = f"{height}x{width}"
+        else:
+            canvas = "none"
+        key = (subset.source, str(subset.resolution), subset.viewpoint, canvas)
+        roots, samples = groups.get(key, (0, 0))
+        groups[key] = (roots + 1, samples + len(subset))
+    header = f"Cosmos3 {split} dataset" + (f" ({data_path})" if data_path else "")
+    if not groups:
+        return f"{header}: empty"
+    details = ", ".join(
+        f"source={source} resolution={resolution} viewpoint={viewpoint} canvas={canvas} roots={roots} samples={samples}"
+        for (source, resolution, viewpoint, canvas), (roots, samples) in groups.items()
+    )
+    return f"{header}: {details}"
+
+
 class CausalCosmos3RestartDataLoader:
     """Forward loading and epoch changes without copying or restoring pack state."""
 
@@ -212,6 +236,11 @@ class CausalCosmos3Trainer(DiTTrainer):
         raise_if_any_rank_failed(
             error, "Cosmos3 dataset construction", group=getattr(get_parallel_state(), "dp_group", None)
         )
+        logger.info_rank0(format_dataset_summary(self.base.train_dataset, split="train", data_path=args.data.train_path))
+        if self.base.validation_dataset is not None:
+            logger.info_rank0(
+                format_dataset_summary(self.base.validation_dataset, split="validation", data_path=args.data.train_path)
+            )
         if split_manifest is not None:
             self.base.episode_split_manifest = split_manifest
         if self.samples_per_pack is not None:

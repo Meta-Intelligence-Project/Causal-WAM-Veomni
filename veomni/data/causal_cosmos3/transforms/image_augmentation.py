@@ -137,9 +137,6 @@ class ImageAugmentation:
     def _appearance(self, frames, rng):
         frames.mul_(rng.uniform(*self.brightness)).clamp_(0, 1)
         contrast = rng.uniform(*self.contrast)
-        if contrast != 1:
-            anchor = vision.rgb_to_grayscale(frames).mean()
-            frames.lerp_(anchor, 1 - contrast).clamp_(0, 1)
         saturation = rng.uniform(*self.saturation)
         hue = rng.uniform(*self.hue_degrees) / 360
         gamma = rng.uniform(*self.gamma)
@@ -151,6 +148,9 @@ class ImageAugmentation:
         # Share even the noise pattern across frames, including repeated tail frames.
         noise = torch.from_numpy(rng.standard_normal(frames.shape[1:], dtype=np.float32)).mul_(self.noise_sigma)
         for chunk in frames.split(4):
+            if contrast != 1:
+                anchor = vision.rgb_to_grayscale(chunk).mean(dim=(1, 2, 3), keepdim=True)
+                chunk.lerp_(anchor, 1 - contrast).clamp_(0, 1)
             if saturation != 1:
                 chunk.lerp_(vision.rgb_to_grayscale(chunk), 1 - saturation).clamp_(0, 1)
             if hue:
@@ -163,17 +163,18 @@ class ImageAugmentation:
                 chunk.copy_(vision.gaussian_blur(chunk, [self.blur_kernel] * 2, [sigma] * 2))
             chunk.add_(noise).clamp_(0, 1)
         if rng.random() < self.adain_probability:
-            mean = frames.mean(dim=(0, 2, 3), keepdim=True)
-            frames.sub_(mean)
-            # Reduce over contiguous spatial planes first to bound the temporary size.
-            norm = torch.linalg.vector_norm(frames, dim=(2, 3), keepdim=True)
-            std = norm.square_().mean(dim=0, keepdim=True).div_(frames.shape[2] * frames.shape[3]).sqrt_()
             target_mean = frames.new_tensor(rng.uniform(*self.adain_target_mean, size=3))[:, None, None]
             target_std = frames.new_tensor(rng.uniform(*self.adain_target_std, size=3))[:, None, None]
             alpha = rng.uniform(*self.adain_blend)
-            # Fuse normalization and the linear blend to avoid a second video buffer.
-            scale = target_std / std.clamp_min_(1e-6)
-            frames.mul_(1 - alpha + alpha * scale).add_(mean.lerp(target_mean, alpha)).clamp_(0, 1)
+            inv_sqrt_hw = 1.0 / math.sqrt(frames.shape[2] * frames.shape[3])
+            for chunk in frames.split(4):
+                mean = chunk.mean(dim=(2, 3), keepdim=True)
+                chunk.sub_(mean)
+                # Compute each frame's spatial std independently to avoid leaking future statistics.
+                std = torch.linalg.vector_norm(chunk, dim=(2, 3), keepdim=True).mul_(inv_sqrt_hw)
+                # Fuse normalization and the linear blend to avoid a second video buffer.
+                scale = target_std / std.clamp_min_(1e-6)
+                chunk.mul_(1 - alpha + alpha * scale).add_(mean.lerp(target_mean, alpha)).clamp_(0, 1)
         if rng.random() < self.fft_probability:
             self._jitter_spectrum(frames, rng)
 

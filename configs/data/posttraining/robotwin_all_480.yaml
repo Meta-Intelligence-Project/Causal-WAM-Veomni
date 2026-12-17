@@ -1,0 +1,13 @@
+# RoboTwin ALL (Clean + Randomized) 480-resolution continuation post-training data template.
+# Replace /path/to/... with your local processed RoboTwin roots and statistics JSON.
+sampling: sample_uniform
+sources:
+  - name: robotwin
+    roots:
+      - /path/to/robotwin_processed/RoboTwin__*/clean
+      - /path/to/robotwin_processed/RoboTwin__*/randomized
+    statistics: "/path/to/causal_action_stats.json"
+    resolution: "480"
+    viewpoint: concat_view
+    read:
+      decode_threads: 1  # One decoder thread per DataLoader worker.

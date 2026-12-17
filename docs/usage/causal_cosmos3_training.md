@@ -98,7 +98,7 @@ framework/DataLoader worker initialization. It owns no separate generator or
 Dataset checkpoint state. The trainer retains the restart semantics below.
 
 The RoboTwin post-training recipe in
-`configs/dit/posttraining/causal_cosmos3_edge_action_frame.yaml` enables
+`configs/dit/posttraining/causal_cosmos3_edge_action_frame_robotwin_c2r.yaml` enables
 `data.image_augmentation` for CloudRobo-WM style RGB augmentation. Other recipes
 default to disabled. Enable only one of `image_augmentation` and `color_jitter`.
 Both use the same training read path. Automatic validation disables both,
@@ -112,9 +112,9 @@ and raw reads, `make_sample()` and inference keep the original pixels.
   rotation (±5°). One bilinear warp operates inside the decoded camera
   rectangle. Out-of-bounds pixels are reset to black. Wrists, empty slots
   and camera boundaries keep their positions.
-* Each camera gets brightness, clip-wide contrast, saturation, hue in degrees,
+* Each camera gets brightness, per-frame contrast, saturation, hue in degrees,
   gamma, exposure in stops, red/blue gain, optional blur and pixel noise.
-  AdaIN varies channel means and standard deviations over the whole clip.
+  AdaIN normalizes each frame's spatial mean and standard deviation toward shared target statistics.
   FFT perturbs spatial amplitudes per channel with conjugate-symmetric gains.
   Blur (0.3), AdaIN (0.5) and FFT (0.5) are independent draws conditional on
   selection. Set their respective probabilities to zero to disable them.
@@ -340,7 +340,7 @@ Copying or linking these directories is sufficient. Point the C2R recipe's
 schedule. The HF export alone does not contain the VAE/tokenizer directories.
 
 For RoboTwin Clean-to-Random post-training, use
-[the C2R recipe](../../configs/dit/posttraining/causal_cosmos3_edge_action_frame.yaml)
+[the C2R recipe](../../configs/dit/posttraining/causal_cosmos3_edge_action_frame_robotwin_c2r.yaml)
 with [its Clean-only sources](../../configs/data/posttraining/robotwin.yaml).
 The source glob selects all 50 tasks and 2,500 Clean demonstrations without an
 episode validation split; Randomized data is reserved for simulator evaluation.
@@ -362,7 +362,7 @@ loaded together with the video backbone. This starts a new post-training schedul
 
 ```bash
 torchrun --standalone --nproc_per_node=8 tasks/train_causal_cosmos3.py \
-  configs/dit/posttraining/causal_cosmos3_edge_action_frame.yaml \
+  configs/dit/posttraining/causal_cosmos3_edge_action_frame_robotwin_c2r.yaml \
   --model.model_path /path/to/pretrained/Cosmos3-WAM
 ```
 
@@ -521,10 +521,15 @@ passes them unchanged to the dataset factory, which validates their fields and
 values. Standard DiT options such as `--data.train_path` and `--train.max_steps`
 still support CLI overrides.
 
+The `256` resolution bucket uses head-view sizes `(256, 256)`, `(320, 256)`,
+`(256, 320)`, `(448, 256)` and `(256, 448)` in `(width, height)` order, selected
+by the closest aspect ratio.
+For `concat_view`, the wrist row adds half the head-view height to the canvas.
+
 The condition model performs VAE encoding, timestep/noise sampling and packing.
 VAE encoding primes the causal cache with the first frame, then uses temporal
-chunks selected from the composed canvas: 32 frames for the 256 tier, 24 for
-the 480 tier, and 8 for higher tiers. The final partial chunk is encoded without
+chunks selected from the composed canvas: 32 frames for both the 256 and
+480 tiers, and 8 for higher tiers. The final partial chunk is encoded without
 extra temporal padding; caches are cleared between samples and on failure.
 Its `stage` setting defaults to `action`. `prepare()` processes the whole video
 batch first, then the whole action batch inside one `has_action` branch,

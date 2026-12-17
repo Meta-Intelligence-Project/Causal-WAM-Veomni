@@ -341,7 +341,7 @@ def test_image_augmentation_robotwin_recipe_and_validation(roots, monkeypatch):
     monkeypatch.setattr(pipeline, "get_parallel_state", lambda: SimpleNamespace(dp_rank=0, sp_size=1))
     _, cfg = parse_causal_cosmos3_args(
         [
-            "configs/dit/posttraining/causal_cosmos3_edge_action_frame.yaml",
+            "configs/dit/posttraining/causal_cosmos3_edge_action_frame_robotwin_c2r.yaml",
             "--model.ops_implementation.rms_norm_implementation",
             "eager",
             "--model.ops_implementation.rotary_pos_emb_implementation",
@@ -397,9 +397,9 @@ def neutral_image_augmentation():
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_image_augmentation_adain_and_fft(neutral_image_augmentation):
-    # Two constant frames have zero per-frame variance but nonzero clip variance.
+    # Each frame normalizes by its own spatial mean/std, never leaking across frames.
     video = torch.zeros((3, 2, 6, 8), dtype=torch.uint8)
-    video[:, 1] = 255
+    video[:, :, :, 4:] = 255
     cameras = [Camera("head", 0, 0, 6, 8)]
     style = replace(
         neutral_image_augmentation,
@@ -409,12 +409,94 @@ def test_image_augmentation_adain_and_fft(neutral_image_augmentation):
         adain_target_std=(0.25, 0.25),
     )
     result = style(video, cameras)
-    assert result[:, 0].eq(64).all() and result[:, 1].eq(191).all()
+    assert result[:, :, :, :4].eq(64).all() and result[:, :, :, 4:].eq(191).all()
+    constant = torch.full((3, 2, 6, 8), 100, dtype=torch.uint8)
+    assert style(constant, cameras).eq(128).all()
     # Uniform spectral gain must scale every spatial frequency, including DC.
     fft = replace(neutral_image_augmentation, fft_probability=1, fft_amplitude=(0.5, 0.5))
     video[:, :, ::2, ::2] = 200
     video[:, 1, 1::2] = 100
     torch.testing.assert_close(fft(video, cameras).float(), video.float() / 2, atol=0.5, rtol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_image_augmentation_is_causal_across_future_frames(monkeypatch):
+    monkeypatch.setattr("random.getrandbits", lambda bits: 12345)
+    cameras = [Camera("head", 0, 0, 12, 18), Camera("left", 12, 0, 6, 9), Camera("right", 12, 9, 6, 9)]
+    prefix = torch.randint(40, 210, (3, 3, 18, 18), dtype=torch.uint8, generator=torch.Generator().manual_seed(7))
+    clip_a = torch.cat([prefix, torch.full((3, 6, 18, 18), 128, dtype=torch.uint8)], dim=1)
+    clip_b = torch.cat([prefix, torch.full((3, 6, 18, 18), 224, dtype=torch.uint8)], dim=1)
+
+    mild_all = ImageAugmentation(
+        enabled=True,
+        probability=1.0,
+        crop_linear_scale=(1.0, 1.0),
+        rotation_degrees=(0.0, 0.0),
+        brightness=(0.85, 1.15),
+        contrast=(0.85, 1.15),
+        saturation=(0.85, 1.15),
+        hue_degrees=(-10.0, 10.0),
+        gamma=(0.9, 1.1),
+        exposure_stops=(-0.2, 0.2),
+        red_blue_gain=(0.95, 1.05),
+        blur_probability=0.0,
+        noise_sigma=0.0,
+        adain_probability=0.0,
+        fft_probability=0.0,
+    )
+    full_c2r = ImageAugmentation(
+        enabled=True,
+        probability=1.0,
+        blur_probability=1.0,
+        adain_probability=1.0,
+        fft_probability=1.0,
+    )
+    for transform in (mild_all, full_c2r):
+        out_a = transform(clip_a, cameras)
+        out_b = transform(clip_b, cameras)
+        out_short = transform(prefix, cameras)
+        assert torch.equal(out_a[:, :3], out_b[:, :3])
+        assert torch.equal(out_a[:, :3], out_short)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_format_dataset_summary(roots):
+    from veomni.trainer.causal_cosmos3 import format_dataset_summary
+
+    root = roots[0]
+    info_path = root / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    cam = dict(dtype="video", shape=[480, 640, 3], names=["height", "width", "channels"])
+    info["features"]["cam"] = cam
+    info_path.write_text(json.dumps(info))
+
+    ds_256 = ActionDataset(
+        root,
+        source="robotwin",
+        processor=ActionProcessor(statistics()),
+        tokenize=tokenize,
+        cameras={"head": "cam", "left": None, "right": None},
+        resolution="256",
+        viewpoint="concat_view",
+        video=False,
+    )
+    summary_256 = format_dataset_summary(ds_256, split="train", data_path="configs/data/posttraining/robotwin_all.yaml")
+    assert "resolution=256" in summary_256 and "canvas=384x320" in summary_256 and "roots=1" in summary_256
+
+    ds_480 = ActionDataset(
+        root,
+        source="robotwin",
+        processor=ActionProcessor(statistics()),
+        tokenize=tokenize,
+        cameras={"head": "cam", "left": None, "right": None},
+        resolution="480",
+        viewpoint="concat_view",
+        video=False,
+    )
+    summary_480 = format_dataset_summary(
+        ds_480, split="train", data_path="configs/data/posttraining/robotwin_all_480.yaml"
+    )
+    assert "resolution=480" in summary_480 and "canvas=720x640" in summary_480 and "roots=1" in summary_480
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
