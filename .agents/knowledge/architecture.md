@@ -193,6 +193,21 @@ errors propagate through the evaluator's existing cross-rank synchronization. Re
 VAE/model loss and gradient parity for frame samples still require verification.
 See `docs/data/causal_cosmos3/frame_dataset.md` for the contract.
 
+Causal Cosmos3 shares GEN by default. Set `"use_action_expert": true` in the model JSON
+for a separate Action/State GEN. This requires `action_hidden_size`,
+`action_intermediate_size` and `action_num_attention_heads`.
+Optional `action_layer_indices` selects zero-based backbone layers, defaulting to all.
+Each decoder layer resolves its `ExpertMode` at construction. `SHARED_ACTION` processes all
+non-text tokens in GEN. `JOINT_ACTION` processes Action/State with separate parameters.
+`SKIP_ACTION` passes Action/State through unchanged and excludes them from video KV.
+The model collects the distinct layer modes in `expert_modes` at construction.
+`prepare_attention` builds the required plans once per forward. `gen_plan` covers GEN queries,
+`action_plan` covers independent Action/State queries, and only models with skipped
+layers need `video_only_plan`.
+The training recipe selects the JSON via `model.config_path`. Only the weight loader consumes
+`model.model_config.weight_loading.action_expert_init`. See
+[the training guide](../../docs/usage/causal_cosmos3_training.md#independent-action-experts).
+
 Causal Cosmos3 inference uses the training source-FPS override from
 `meta/episodes.jsonl` for prompts and mRoPE. Its `ops_implementation` mapping
 must match training as well: switching BF16 RoPE/RMSNorm between eager and

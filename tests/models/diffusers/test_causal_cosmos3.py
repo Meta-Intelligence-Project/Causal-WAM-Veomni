@@ -20,8 +20,24 @@ from veomni.models.diffusers.causal_cosmos3.cosmos3_core.attention import (
 )
 from veomni.models.diffusers.causal_cosmos3.cosmos3_core.layers import Cosmos3Attention, TimeEmbedder
 from veomni.models.diffusers.causal_cosmos3.cosmos3_core.patching import patchify_video, unpatchify_video
+from veomni.models.diffusers.causal_cosmos3.cosmos3_transformer.configuration_cosmos3_transformer import (
+    Cosmos3Config,
+    ExpertMode,
+)
 from veomni.models.diffusers.causal_cosmos3.cosmos3_transformer.modeling_cosmos3_transformer import Cosmos3Model
 from veomni.utils.device import IS_CUDA_AVAILABLE, IS_NPU_AVAILABLE
+
+
+FULL_EXPERT = dict(
+    use_action_expert=True, action_hidden_size=32, action_intermediate_size=64, action_num_attention_heads=4
+)
+SPARSE_EXPERT = dict(
+    use_action_expert=True,
+    action_hidden_size=16,
+    action_intermediate_size=32,
+    action_num_attention_heads=2,
+    action_layer_indices=[0, 2, 3],
+)
 
 
 @pytest.fixture(autouse=True)
@@ -180,8 +196,8 @@ def test_grouped_attention_outputs_and_shared_kv_gradients(task):
     inputs = [
         torch.randn(n, heads, 8, dtype=torch.float64, requires_grad=True) for n, heads in ((20, 4), (24, 2), (24, 2))
     ]
-    reference = generation_attention(*inputs, dense)
-    actual = generation_attention(*inputs, grouped)
+    reference = generation_attention(*inputs, dense.gen_plan)
+    actual = generation_attention(*inputs, grouped.gen_plan)
     torch.testing.assert_close(actual, reference, atol=1e-10, rtol=1e-10)
     grad = torch.randn_like(actual)
     expected_grads = torch.autograd.grad(reference, inputs, grad, retain_graph=True)
@@ -426,6 +442,8 @@ def test_native_weight_loading_and_configured_partial_load(tmp_path):
         True,
         [],
         {"skip": ["action_*"]},
+        {"action_expert_init": "invalid"},
+        {"action_expert_init": "copy_video_gen"},
         {"skip_patterns": "action_*"},
         {"skip_patterns": [7]},
         {"initialize_missing_patterns": [""]},
@@ -664,10 +682,20 @@ def test_und_empty_text():
 
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Ascend packed model checkpointing")
-@pytest.mark.parametrize("variant", ["edge", "nano", "super"])
-def test_npu_packed_model_checkpointing(variant):
+@pytest.mark.parametrize(
+    "variant, overrides",
+    [
+        ("edge", {}),
+        ("nano", {}),
+        ("super", {}),
+        pytest.param("edge", FULL_EXPERT, id="action-all"),
+        pytest.param("edge", dict(num_hidden_layers=4, **SPARSE_EXPERT), id="action-sparse"),
+    ],
+)
+def test_npu_packed_model_checkpointing(variant, overrides):
     torch.manual_seed(31)
-    model = Cosmos3Model(tiny_config(variant, head_dim=128, mrope_section=[24, 20, 20])).to("npu", torch.bfloat16)
+    config = tiny_config(variant, head_dim=128, mrope_section=[24, 20, 20], **overrides)
+    model = Cosmos3Model(config).to("npu", torch.bfloat16)
     checkpointed = copy.deepcopy(model)
     checkpointed.gradient_checkpointing_enable()
     inputs = fixed_inputs(device="npu", dtype=torch.bfloat16)
@@ -678,6 +706,9 @@ def test_npu_packed_model_checkpointing(variant):
     for output in (expected, actual):
         (output.video.float().square().sum() + output.action.float().square().sum()).backward()
     assert model.layers[0].self_attn.to_q.weight.grad.float().norm() > 0
+    for layer in model.layers:
+        if layer.expert_mode is ExpertMode.JOINT_ACTION:
+            assert layer.self_attn.action_q_proj.weight.grad.float().norm() > 0
     for (name, reference), (_, parameter) in zip(
         model.named_parameters(), checkpointed.named_parameters(), strict=True
     ):
@@ -694,8 +725,8 @@ def test_npu_grouped_tnd_forward_backward():
         for n, heads in ((20, 4), (24, 2), (24, 2))
     ]
     oracle_inputs = [x.detach().float().cpu().requires_grad_() for x in inputs]
-    expected = generation_attention(*oracle_inputs, prepare_attention(layout, "cpu", "dense"))
-    actual = generation_attention(*inputs, prepare_attention(layout, "npu", "npu_tnd", max_kv_tokens=13))
+    expected = generation_attention(*oracle_inputs, prepare_attention(layout, "cpu", "dense").gen_plan)
+    actual = generation_attention(*inputs, prepare_attention(layout, "npu", "npu_tnd", max_kv_tokens=13).gen_plan)
     torch.testing.assert_close(actual.float().cpu(), expected, atol=0.002, rtol=0.02)
     grad = torch.randn_like(actual)
     expected_grads = torch.autograd.grad(expected, oracle_inputs, grad.float().cpu())
@@ -729,3 +760,348 @@ def test_npu_edge_rotary_matches_source_fused_formula():
     expected_grad = torch.autograd.grad(expected, (q, k), gradients)
     for output, reference in zip(actual_grad, expected_grad, strict=True):
         torch.testing.assert_close(output.float(), reference.float(), atol=0.03125, rtol=0.02)
+
+
+@pytest.mark.parametrize("task", ["policy", "fd", "id"])
+@pytest.mark.parametrize("backend", ["dense", "grouped"])
+def test_action_expert_copy_init_matches_shared(tmp_path, task, backend):
+    torch.manual_seed(17)
+    shared_config = tiny_config()
+    shared = Cosmos3Model(shared_config).eval()
+    shared.save_pretrained(tmp_path / "shared")
+
+    full_config = tiny_config(**FULL_EXPERT, weight_loading={"action_expert_init": "copy_video_gen"})
+    assert full_config.use_action_expert
+    assert full_config.action_hidden_size == shared_config.hidden_size
+    assert full_config.action_intermediate_size == shared_config.intermediate_size
+    assert full_config.action_num_attention_heads == shared_config.num_attention_heads
+    assert full_config.action_layer_indices is None
+
+    full = Cosmos3Model(full_config).eval()
+    load_model_weights(full, str(tmp_path / "shared"), init_device="cpu")
+    copied = set(full.weight_loading_report["copied_from_video_gen"])
+    assert full.weight_loading_report["initialized"] == []
+    assert "norm_moe_action.weight" in copied
+    assert "action_time_embedder.linear_1.weight" in copied
+    assert "layers.0.mlp_moe_action.up_proj.weight" in copied
+    assert "layers.1.self_attn.action_q_proj.weight" in copied
+
+    inputs = fixed_inputs(task=task)
+    with torch.no_grad():
+        expected = shared(**inputs, attention_backend=backend, output_hidden_states=True)
+        actual = full(**inputs, attention_backend=backend, output_hidden_states=True)
+    torch.testing.assert_close(actual.video, expected.video, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(actual.action, expected.action, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(actual.last_hidden_state, expected.last_hidden_state, atol=1e-6, rtol=1e-5)
+
+
+def test_action_expert_warm_start_freeze_and_gradient_independence(tmp_path):
+    torch.manual_seed(23)
+    source_config = tiny_config(action_interface="domain", num_embodiment_domains=2, state_dim=0)
+    source = Cosmos3Model(source_config)
+    save_file(source.state_dict(), tmp_path / "model.safetensors")
+
+    full_config = tiny_config(
+        **FULL_EXPERT,
+        train_generation_only=True,
+        weight_loading={**action_weight_loading(), "action_expert_init": "copy_video_gen"},
+    )
+    model = Cosmos3Model(full_config)
+    load_model_weights(model, str(tmp_path), init_device="cpu")
+    assert len(model.weight_loading_report["copied_from_video_gen"]) > 0
+    assert len(model.weight_loading_report["initialized"]) == 8
+    assert len(model.weight_loading_report["skipped"]) > 0
+
+    model.freeze_model()
+    for name, param in model.named_parameters():
+        is_und = (
+            name.startswith(("embed_tokens.", "lm_head.", "norm."))
+            or ".mlp." in name
+            or ".input_layernorm." in name
+            or ".post_attention_layernorm." in name
+            or any(f".self_attn.{k}." in name for k in ("to_q", "to_k", "to_v", "to_out", "norm_q", "norm_k"))
+        )
+        assert param.requires_grad == (not is_und), name
+
+    checkpointed = copy.deepcopy(model)
+    checkpointed.gradient_checkpointing_enable()
+    inputs = fixed_inputs(task="policy")
+    out = model(**inputs, attention_backend="grouped")
+    ckpt_out = checkpointed(**inputs, attention_backend="grouped")
+    torch.testing.assert_close(ckpt_out.video, out.video, atol=0, rtol=0)
+    torch.testing.assert_close(ckpt_out.action, out.action, atol=0, rtol=0)
+
+    (out.video.square().sum() + out.action.square().sum()).backward()
+    (ckpt_out.video.square().sum() + ckpt_out.action.square().sum()).backward()
+    assert model.layers[0].self_attn.add_q_proj.weight.grad.abs().sum() > 0
+    assert model.layers[0].self_attn.action_q_proj.weight.grad.abs().sum() > 0
+    assert model.time_embedder.linear_1.weight.grad.abs().sum() > 0
+    assert model.action_time_embedder.linear_1.weight.grad.abs().sum() > 0
+    for (name, ref), (_, param) in zip(model.named_parameters(), checkpointed.named_parameters(), strict=True):
+        if ref.grad is None:
+            assert param.grad is None, name
+        else:
+            torch.testing.assert_close(param.grad, ref.grad, atol=0, rtol=0, msg=name)
+
+
+@pytest.mark.parametrize("task", ["policy", "fd", "id"])
+def test_action_expert_sparse_parity_and_roundtrip(tmp_path, task):
+    torch.manual_seed(37)
+    base_config = tiny_config(num_hidden_layers=4, action_interface="domain", num_embodiment_domains=2, state_dim=0)
+    base = Cosmos3Model(base_config)
+
+    sparse_config = tiny_config(
+        num_hidden_layers=4,
+        **SPARSE_EXPERT,
+        train_generation_only=True,
+        weight_loading={"skip_patterns": ["audio_*", "action_*"], "action_expert_init": "random"},
+    )
+    assert sparse_config.use_action_expert
+    assert sparse_config.action_hidden_size == 16
+    assert sparse_config.action_intermediate_size == 32
+    assert sparse_config.action_num_attention_heads == 2
+    assert sparse_config.action_layer_indices == [0, 2, 3]
+
+    model = Cosmos3Model(sparse_config)
+    for i, layer in enumerate(model.layers):
+        expected_mode = ExpertMode.JOINT_ACTION if i in (0, 2, 3) else ExpertMode.SKIP_ACTION
+        assert layer.expert_mode is layer.self_attn.expert_mode is expected_mode
+        assert hasattr(layer, "mlp_moe_action") == (i in (0, 2, 3))
+        assert hasattr(layer.self_attn, "action_q_proj") == (i in (0, 2, 3))
+
+    # Load from a 2-expert checkpoint into the sparse model (random init for Action GEN).
+    base_dir = tmp_path / "base_ckpt"
+    base_dir.mkdir()
+    save_file(base.state_dict(), base_dir / "model.safetensors")
+    load_model_weights(model, str(base_dir), init_device="cpu")
+    assert model.weight_loading_report["copied_from_video_gen"] == []
+    assert "layers.0.mlp_moe_action.up_proj.weight" in model.weight_loading_report["initialized"]
+    assert "layers.2.self_attn.action_q_proj.weight" in model.weight_loading_report["initialized"]
+    assert "layers.3.self_attn.action_q_proj.weight" in model.weight_loading_report["initialized"]
+    assert "action_time_embedder.linear_1.weight" in model.weight_loading_report["initialized"]
+    assert "norm_moe_action.weight" in model.weight_loading_report["initialized"]
+
+    model.freeze_model()
+    dense_model = copy.deepcopy(model)
+    grouped_model = copy.deepcopy(model)
+    ckpt_model = copy.deepcopy(model)
+    ckpt_model.gradient_checkpointing_enable()
+
+    inputs = fixed_inputs(task=task)
+    dense_out = dense_model(**inputs, attention_backend="dense")
+    grouped_out = grouped_model(**inputs, attention_backend="grouped")
+    ckpt_out = ckpt_model(**inputs, attention_backend="grouped")
+    torch.testing.assert_close(grouped_out.video, dense_out.video, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(grouped_out.action, dense_out.action, atol=1e-6, rtol=1e-5)
+    torch.testing.assert_close(ckpt_out.video, grouped_out.video, atol=0, rtol=0)
+    torch.testing.assert_close(ckpt_out.action, grouped_out.action, atol=0, rtol=0)
+
+    (dense_out.video.square().sum() + dense_out.action.square().sum()).backward()
+    (grouped_out.video.square().sum() + grouped_out.action.square().sum()).backward()
+    (ckpt_out.video.square().sum() + ckpt_out.action.square().sum()).backward()
+    for (name, ref), (_, param) in zip(dense_model.named_parameters(), grouped_model.named_parameters(), strict=True):
+        if ref.grad is None:
+            assert param.grad is None, name
+        else:
+            torch.testing.assert_close(param.grad, ref.grad, atol=1e-5, rtol=1e-4, msg=name)
+    for (name, ref), (_, param) in zip(grouped_model.named_parameters(), ckpt_model.named_parameters(), strict=True):
+        if ref.grad is None:
+            assert param.grad is None, name
+        else:
+            torch.testing.assert_close(param.grad, ref.grad, atol=0, rtol=0, msg=name)
+
+    with pytest.raises(ValueError, match="action_hidden_size == hidden_size"):
+        model.eval()(**inputs, output_hidden_states=True)
+
+    # Save & reload the sparse checkpoint cleanly without missing keys.
+    save_dir = tmp_path / "sparse_ckpt"
+    model.eval().save_pretrained(save_dir)
+    restored = Cosmos3Model(Cosmos3Config.from_pretrained(save_dir)).eval()
+    load_model_weights(restored, str(save_dir), init_device="cpu")
+    assert restored.weight_loading_report["mode"] == "complete"
+    assert restored.weight_loading_report["initialized"] == []
+    assert restored.weight_loading_report["copied_from_video_gen"] == []
+    with torch.no_grad():
+        restored_out = restored(**inputs, attention_backend="grouped")
+    torch.testing.assert_close(restored_out.video, grouped_out.video, atol=0, rtol=0)
+    torch.testing.assert_close(restored_out.action, grouped_out.action, atol=0, rtol=0)
+
+
+@pytest.mark.parametrize("expert", [FULL_EXPERT, SPARSE_EXPERT])
+@pytest.mark.parametrize("backend", ["dense", "grouped"])
+def test_action_expert_pure_video_forward(expert, backend):
+    torch.manual_seed(41)
+    model = Cosmos3Model(tiny_config(num_hidden_layers=4, **expert)).eval()
+    layout = CausalLayout(
+        sample_ids=(0, 0, 0, 0),
+        block_ids=(-1, -1, 0, 1),
+        roles=(-1, 2, 1, 1),
+        modalities=(0, 1, 1, 1),
+        history_blocks=(1,),
+        frame_ids=(-1, 0, 1, 2),
+        block_sizes=(1,),
+    )
+    with torch.no_grad():
+        out = model(
+            input_ids=torch.tensor([1]),
+            video_tokens=torch.randn(3, 8),
+            video_timesteps=torch.tensor([0, 400, 700]),
+            position_ids=torch.tensor([(-1, -1, 0, 1), (0, 1, 2, 3), (0, 0, 0, 0)]),
+            layout=layout,
+            attention_backend=backend,
+        )
+    assert out.video.shape == (3, 8)
+    assert out.action is None
+
+
+def test_action_expert_disabled_uses_shared_gen():
+    config = tiny_config(num_hidden_layers=4)
+    assert config.use_action_expert is False
+    shared = Cosmos3Model(config)
+    raw = tiny_config(num_hidden_layers=4, **SPARSE_EXPERT).to_dict()
+    disabled = Cosmos3Model(Cosmos3Config.from_dict(raw, use_action_expert=False))
+    assert all(layer.expert_mode is ExpertMode.SHARED_ACTION for layer in disabled.layers)
+    assert disabled.expert_modes == {ExpertMode.SHARED_ACTION}
+    disabled.load_state_dict(shared.state_dict())
+    inputs = fixed_inputs()
+    plan = prepare_attention(inputs["layout"], "cpu", expert_modes=disabled.expert_modes)
+    assert plan.action_plan is None
+    assert plan.video_only_plan is None
+    expected = shared(**inputs, attention_backend="grouped")
+    actual = disabled(**inputs, attention_backend="grouped")
+    torch.testing.assert_close(actual.action, expected.action)
+    torch.testing.assert_close(actual.video, expected.video)
+
+
+@pytest.mark.parametrize("backend", ["dense", "grouped"])
+def test_skip_action_preserves_action_state_and_isolates_video(backend):
+    model = Cosmos3Model(tiny_config(**FULL_EXPERT, action_layer_indices=[1]))
+    skip_layer = model.layers[0]
+    assert skip_layer.expert_mode is ExpertMode.SKIP_ACTION
+    inputs = fixed_inputs()
+    layout = inputs["layout"]
+    plan = prepare_attention(layout, "cpu", backend=backend, expert_modes=model.expert_modes)
+    text, video, _, _ = plan.modality_indexes
+    action_state = plan.action_state_indexes
+    und = torch.randn(len(text), model.config.hidden_size)
+    gen = torch.randn(len(video), model.config.hidden_size)
+    act = torch.randn(len(action_state), model.config.action_hidden_size, requires_grad=True)
+    tables = tuple((torch.ones(len(rows), 8), torch.zeros(len(rows), 8)) for rows in (text, video, action_state))
+    _, video_out, action_out = skip_layer(und, gen, tables, plan, act)
+    assert action_out is act
+    assert torch.autograd.grad(video_out.sum(), act, allow_unused=True)[0] is None
+    torch.testing.assert_close(torch.autograd.grad(action_out.sum(), act)[0], torch.ones_like(act))
+
+
+@pytest.mark.parametrize("indices", [None, [0, 1], [1, 3], [0, 1, 3]])
+def test_action_expert_layer_selection(indices, tmp_path):
+    config = tiny_config(num_hidden_layers=4, **FULL_EXPERT, action_layer_indices=indices)
+    config.save_pretrained(tmp_path)
+    restored = build_config(str(tmp_path))
+    assert restored.use_action_expert is True
+    assert restored.action_layer_indices == indices
+    model = Cosmos3Model(restored)
+    active = [i for i, layer in enumerate(model.layers) if layer.expert_mode is ExpertMode.JOINT_ACTION]
+    assert active == (list(range(4)) if indices is None else indices)
+    assert model.expert_modes == {layer.expert_mode for layer in model.layers}
+    inputs = fixed_inputs()
+    plan = prepare_attention(inputs["layout"], "cpu", expert_modes=model.expert_modes)
+    assert plan.action_plan is not None
+    assert (plan.video_only_plan is not None) == (len(active) < 4)
+    dense = model(**inputs, attention_backend="dense")
+    grouped = model(**inputs, attention_backend="grouped")
+    torch.testing.assert_close(dense.action, grouped.action)
+    torch.testing.assert_close(dense.video, grouped.video)
+
+
+@pytest.mark.parametrize("indices", [[], [0, 0], [1, 0], [2], [-1], [1.0], [False], "0"])
+def test_action_expert_rejects_invalid_indices(indices):
+    with pytest.raises(ValueError, match="action_layer_indices"):
+        Cosmos3Config(**FULL_EXPERT, num_hidden_layers=2, num_key_value_heads=2, action_layer_indices=indices)
+
+
+@pytest.mark.parametrize(
+    "overrides, message",
+    [
+        ({**FULL_EXPERT, "action_num_attention_heads": 3}, "num_key_value_heads"),
+        ({**FULL_EXPERT, "action_interface": "none"}, "action_interface"),
+    ],
+)
+def test_action_expert_validates_on_config_init(overrides, message):
+    with pytest.raises(ValueError, match=message):
+        Cosmos3Config(num_key_value_heads=2, **overrides)
+
+
+def test_action_expert_validates_before_hf_overrides():
+    raw = dict(**FULL_EXPERT, num_hidden_layers=2, num_key_value_heads=2, action_layer_indices=[0, 3])
+    with pytest.raises(ValueError, match="action_layer_indices"):
+        Cosmos3Config.from_dict(raw, num_hidden_layers=4)
+
+
+def test_action_expert_copy_policy_and_strict_load(tmp_path):
+    config = tiny_config(**FULL_EXPERT, weight_loading={"action_expert_init": "copy_video_gen"})
+    config.save_pretrained(tmp_path)
+    assert build_config(str(tmp_path)).weight_loading == {}
+    model = Cosmos3Model(config)
+    name = "layers.0.self_attn.action_q_proj.weight"
+    state = model.state_dict()
+    state[name].fill_(0.375)
+    save_file(state, tmp_path / "model.safetensors")
+    load_model_weights(model, str(tmp_path), init_device="cpu")
+    assert model.weight_loading_report["copied_from_video_gen"] == []
+    assert (model.get_parameter(name) == 0.375).all()
+
+    del state[name]
+    save_file(state, tmp_path / "model.safetensors")
+    config.weight_loading = {"initialize_missing_patterns": [], "action_expert_init": "copy_video_gen"}
+    with pytest.raises(ValueError, match=name):
+        load_model_weights(model, str(tmp_path), init_device="cpu")
+
+    narrow = tiny_config(num_hidden_layers=4, **SPARSE_EXPERT, weight_loading={"action_expert_init": "copy_video_gen"})
+    with pytest.raises(ValueError, match="matching shapes"):
+        get_checkpoint_tensor_converter(Cosmos3Model(narrow))
+
+
+@pytest.mark.parametrize("stage", ["pretraining", "posttraining"])
+@pytest.mark.parametrize(
+    "variant, width, ffn, heads, indices, init",
+    [
+        ("28l_2048", 2048, 9216, 16, None, "copy_video_gen"),
+        ("15l_1024", 1024, 4608, 8, [*range(0, 28, 2), 27], "random"),
+    ],
+)
+def test_action_expert_training_recipe(monkeypatch, stage, variant, width, ffn, heads, indices, init):
+    from tasks.train_causal_cosmos3 import parse_causal_cosmos3_args
+
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    recipe = f"causal_cosmos3_edge_action_{variant}"
+    args, dataset = parse_causal_cosmos3_args(
+        [
+            f"configs/dit/{stage}/{recipe}.yaml",
+            "--model.ops_implementation.rms_norm_implementation",
+            "eager",
+            "--model.ops_implementation.rotary_pos_emb_implementation",
+            "eager",
+        ]
+    )
+    assert dataset["stage"] == "action"
+    assert args.train.checkpoint.output_dir.endswith(f"{stage}/{recipe}")
+    config = build_config(args.model.config_path, **args.model.model_config)
+    assert config.use_action_expert is True
+    assert (config.action_hidden_size, config.action_intermediate_size, config.action_num_attention_heads) == (
+        width,
+        ffn,
+        heads,
+    )
+    assert config.action_layer_indices == indices
+    if stage == "pretraining":
+        assert config.weight_loading["action_expert_init"] == init
+    else:
+        assert config.weight_loading == {"initialize_missing_patterns": []}
+    with torch.device("meta"):
+        model = Cosmos3Model(config)
+    assert [i for i, layer in enumerate(model.layers) if layer.expert_mode is ExpertMode.JOINT_ACTION] == (
+        indices or list(range(28))
+    )
+    get_checkpoint_tensor_converter(model)

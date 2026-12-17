@@ -101,7 +101,8 @@ Causal-WAM-Veomni/
 | 所在配置 | 字段 | 当前默认 / 作用 |
 | --- | --- | --- |
 | 训练 YAML | `model.optimizer.lr` | `5e-5` |
-| 训练 YAML | `model.model_config.train_generation_only` | `true`，选择 GEN 相关训练参数 |
+| 训练 YAML | `model.model_config.train_generation_only` | `true`，选择 GEN 相关训练参数（3-Expert 时同时训练 Video GEN 与 Action GEN） |
+| 训练 YAML | `model.config_path` | 选择模型结构 JSON，默认 Edge 的 Video、Action 和 State 共用 GEN |
 | 训练 YAML | `model.accelerator.dp_shard_size` | `8`，每个 FSDP 分片组的卡数；4 卡训练改为 `4` |
 | 训练 YAML | `train.grad_accum_iter` | `2`，每次更新累积的 pack 数 / DP rank |
 | 训练 YAML | `train.max_steps` / `num_train_epochs` | `10000` / `1`；max_steps 为每个 epoch 的优化器更新上限 |
@@ -128,6 +129,33 @@ Causal-WAM-Veomni/
 - `micro_batch_size` 保持 `1`；指定 `grad_accum_iter` 时省略 `global_batch_size`。8 卡、累积 2 次对应 16 个 pack / 更新，pack 内样本数可变。
 - 当前训练使用至少 2 卡、FSDP2、BF16、meta 初始化，SP / CP 保持 `1`。`cast_forward_inputs` 保持 `false`。
 - 单个样本超过 `max_seq_len` 时仍会独立成包；长窗口需同时评估显存。
+
+### 独立 Action Expert
+
+通过训练 YAML 的 `model.config_path` 选择网络结构。原有 Edge 配置继续共用 GEN。
+独立分支处理 Action 和 State，拥有自己的时间嵌入、Attention、MLP 和归一化参数。
+各分支仍遵循任务的因果可见性规则。
+
+| Edge 结构 | 参与交互的层（从 0 开始） | 预训练 | 后训练 |
+| --- | --- | --- | --- |
+| [28 层，宽度 2048](configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_28l_2048.json) | 所有层 | [复制 Video GEN 权重](configs/dit/pretraining/causal_cosmos3_edge_action_28l_2048.yaml) | [完整加载](configs/dit/posttraining/causal_cosmos3_edge_action_28l_2048.yaml) |
+| [15 层，宽度 1024](configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_15l_1024.json) | 偶数层和第 27 层 | [随机初始化](configs/dit/pretraining/causal_cosmos3_edge_action_15l_1024.yaml) | [完整加载](configs/dit/posttraining/causal_cosmos3_edge_action_15l_1024.yaml) |
+
+模型 JSON 中的 `use_action_expert` 默认为 `false`，此时忽略独立分支的维度和层号。
+启用时设置 `"use_action_expert": true`，并填写 `action_hidden_size`、`action_intermediate_size` 和 `action_num_attention_heads`。
+省略 `action_layer_indices` 时每层都参与，也可以显式列出层号。例如仅前 14 层参与时填写
+`[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]`。其余层直接透传 Action 和 State。
+
+配置好数据路径后，可在已安装 `torchrun` 的环境中运行以下命令。
+
+```bash
+bash train.sh tasks/train_causal_cosmos3.py \
+    configs/dit/pretraining/causal_cosmos3_edge_action_15l_1024.yaml \
+    --model.model_path /path/to/Cosmos3-Edge
+```
+
+预训练的 `model.model_config.weight_loading.action_expert_init` 只控制本次缺失权重的初始化。
+后训练需使用相同结构的完整预训练权重，详见[训练文档](docs/usage/causal_cosmos3_training.md#independent-action-experts)。
 
 ## 4. 启动训练与恢复
 

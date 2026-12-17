@@ -425,6 +425,61 @@ For Nano or Super, select the corresponding structure JSON and a complete
 matching pretrained root; changing `variant` alone does not change the model.
 These selections do not imply full-weight validation of those variants.
 
+## Independent Action Experts
+
+Choose the architecture with `model.config_path` in a DiT recipe. By default,
+`use_action_expert` is `false`. Video, action and state share GEN, and the model ignores
+expert dimensions and layer indices. To give action and state their own GEN, set
+`"use_action_expert": true` and supply `action_hidden_size`, `action_intermediate_size`
+and `action_num_attention_heads` as positive integers in the model JSON. Omitting
+`action_intermediate_size` makes the MLP use the backbone intermediate size.
+Keep the layer selection in the same JSON. Overrides passed to `from_dict()` can
+take effect after the constructor checks the layer indices.
+The independent branch shares the backbone head dimension and KV head count. Its query head count must be
+divisible by `num_key_value_heads`. The Action stage still uses `action_interface: shared`
+for its input/output projections. With `train_generation_only: true` both GEN branches train.
+
+| Edge architecture | Pretraining recipe | Post-training recipe |
+| --- | --- | --- |
+| [28 layers, width 2048](../../configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_28l_2048.json) | [Copy from Video GEN](../../configs/dit/pretraining/causal_cosmos3_edge_action_28l_2048.yaml) | [Load all weights](../../configs/dit/posttraining/causal_cosmos3_edge_action_28l_2048.yaml) |
+| [15 layers, width 1024](../../configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_15l_1024.json) | [Random initialization](../../configs/dit/pretraining/causal_cosmos3_edge_action_15l_1024.yaml) | [Load all weights](../../configs/dit/posttraining/causal_cosmos3_edge_action_15l_1024.yaml) |
+
+Omit `action_layer_indices` to connect every layer. An explicit list must be nonempty,
+strictly increasing and within the zero-based backbone layer range. For example, these
+fields connect only the first 14 layers of Edge.
+
+```json
+{
+  "use_action_expert": true,
+  "action_hidden_size": 1024,
+  "action_intermediate_size": 4608,
+  "action_num_attention_heads": 8,
+  "action_layer_indices": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13]
+}
+```
+
+Each selected layer creates one Action block at the corresponding backbone index.
+Other layers pass through action/state hidden states and exclude their keys and
+values from video attention. The selected layers retain the task's visibility rules.
+
+Omit `model.model_config.weight_loading.action_expert_init` when sharing GEN.
+For pretraining with an independent expert, this option defaults to
+`random`. Use `copy_video_gen` to fill missing Action parameters from matching
+Video GEN tensors at the same layers. Shapes must match. Loaded weights take
+precedence over copies. A nonempty `initialize_missing_patterns` restricts the
+remaining random initialization. An empty list requires a complete checkpoint
+even when copying is configured. Post-training recipes use this strict setting.
+The initialization policy is omitted from exported model configs.
+
+Pass the recipe to `train.sh` after the training script. Set the data paths in the
+source YAML or pass `--data.train_path` to select another dataset configuration.
+
+```bash
+bash train.sh tasks/train_causal_cosmos3.py \
+  configs/dit/pretraining/causal_cosmos3_edge_action_28l_2048.yaml \
+  --model.model_path /path/to/Cosmos3-Edge
+```
+
 ## Training parameters
 
 `model.optimizer.eps` controls the AdamW numerical stability epsilon and defaults

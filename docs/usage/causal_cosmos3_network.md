@@ -12,7 +12,7 @@
 | [`cosmos3_transformer`](../../veomni/models/diffusers/causal_cosmos3/cosmos3_transformer/) | `Cosmos3Config`、`Cosmos3Model` 及注册入口；负责 UND/GEN 前向、参数冻结、权重加载审计和 loss |
 | [`cosmos3_core`](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/) | attention、layers、mRoPE、flow matching、packing、patching 和 VAE 等底层实现 |
 
-condition 和 transformer 依赖 core；core 不依赖两者。文本 UND 路径仍属于联合网络，不放入冻结的 condition model。数据读取留在 `veomni/data/causal_cosmos3/`，trainer 留在 `veomni/trainer/causal_cosmos3.py`。
+condition 和 transformer 复用 core 的底层实现。core 中的 attention 和 layers 从 transformer 配置模块导入 `ExpertMode`。文本 UND 路径仍属于联合网络，不放入冻结的 condition model。数据读取留在 `veomni/data/causal_cosmos3/`，trainer 留在 `veomni/trainer/causal_cosmos3.py`。
 
 网络与条件的注册 key 仍为 `cosmos3` 和 `causal_cosmos3_condition`，配置文件及 checkpoint 参数名不变。直接导入 Python 类时使用新的子包路径；通过 `build_config()` / `build_foundation_model()` 构建的代码无需修改。
 
@@ -31,9 +31,31 @@ condition 和 transformer 依赖 core；core 不依赖两者。文本 UND 路径
 | RMS epsilon / RoPE theta | 1e-5 / 1e8 | 1e-6 / 5e6 | 1e-6 / 5e6 |
 | 初始 action 接口 | domain，64 维 | domain，64 维 | none |
 
-三个型号都是双路径 dense MoT，历史参数名 `mlp_moe_gen` 不表示稀疏专家。三者都使用 interleaved mRoPE，section 为 `[24,20,20]`。Super 的 Q/O 投影内部宽度为 8192，不能使用 hidden size 5120 代替。
+三个基础型号都是双路径 dense MoT，历史参数名 `mlp_moe_gen` 不表示稀疏专家。三者都使用 interleaved mRoPE，section 为 `[24,20,20]`。Super 的 Q/O 投影内部宽度为 8192，不能使用 hidden size 5120 代替。
 
 Edge/Nano 配置来自原始 transformer 配置和权重索引；Super 来自 Cosmos 的 Qwen3-VL-32B 配置与 Super SFT 配置。Super 默认关闭 action，与审阅的基线一致；需要 action 时显式选择 shared 接口及维度。当前网络范围不包含视觉编码器、VAE、音频分支。
+
+### 独立 Action Expert
+
+Edge 可选 [28 层同宽](../../configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_28l_2048.json)或 [15 层半宽](../../configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_15l_1024.json)结构。
+模型 JSON 中的 `use_action_expert` 默认为 `false`，Action 和 State 与 Video 共用 GEN。
+设为 `true` 时，需用 `action_hidden_size`、`action_intermediate_size` 和 `action_num_attention_heads` 定义独立分支。
+可选的 `action_layer_indices` 指定主干层号，省略时每层都创建 Action 模块。
+分支宽度可以不同，各分支共享 KV head 数量和 head 维度。
+配置和初始化策略见[训练说明](causal_cosmos3_training.md#independent-action-experts)。
+
+模型初始化时根据这两个配置项为每层确定 `ExpertMode`，无需在 JSON 中额外填写模式。
+
+| 层模式 | 生效条件 | GEN 处理的 Token | Action 和 State 的计算 |
+| --- | --- | --- | --- |
+| `SHARED_ACTION` | 关闭独立专家 | Video、Action、State | 共用 GEN 的 Attention 和 FFN |
+| `JOINT_ACTION` | 启用独立专家且选中当前层 | Video | 使用独立的投影和 FFN，与 Video 按任务可见性规则交互 |
+| `SKIP_ACTION` | 启用独立专家且未选中当前层 | Video | 隐状态原样传到下一层，不参与本层的 Attention 和 FFN |
+
+模型初始化时将各层用到的模式汇总为 `expert_modes`。每次前向进入层循环前，`prepare_attention` 根据该集合按需构建一次 Attention Plan。
+`gen_plan` 的 Query 对应上表中 GEN 处理的 Token。
+`JOINT_ACTION` 层还使用 `action_plan` 计算 Action 和 State 的输出。`SKIP_ACTION` 层使用 `video_only_plan`，
+Video 的 KV 来源限于 Text 和 Video，仍受任务的因果规则和样本边界约束。
 
 ## 加载权重
 
@@ -91,7 +113,7 @@ print(model.weight_loading_report)
 
 这是本次加载的一次性策略，不随模型配置导出。从 domain 切换到 shared 接口时，加载兼容参数、跳过旧 action 参数并显式初始化新增的 action/state 参数；报告记录加载数量、跳过和初始化的参数名称。Nano 的原始音频头也需明确配置跳过。保存后的完整 shared 模型可通过 `initialize_missing_patterns: []` 严格校验恢复。上述两个步骤是网络验证入口；训练的 FSDP 包装、加载顺序由 VeOmni runtime 管理。
 
-新建的 `action_modality_embed` 使用标准差 `hidden_size**-0.5`、边界 ±3σ 的截断正态；`state_modality_embed` 使用相同标准差的普通正态，与 Ascend causal action 基线一致。这同时适用于普通构造和预训练加载后补初始化；完整 checkpoint 中已有的参数值不会重新初始化或截断。
+新建的 `action_modality_embed` 使用标准差 `hidden_size**-0.5`（独立分支使用 `action_hidden_size**-0.5`）、边界 ±3σ 的截断正态；`state_modality_embed` 使用相同标准差的普通正态，与 Ascend causal action 基线一致。这同时适用于普通构造和预训练加载后补初始化；完整 checkpoint 中已有的参数值不会重新初始化或截断。
 
 训练保存/恢复使用 VeOmni 原生 DCP。本实现没有 Cosmos DCP reader，也没有把完整恢复改为预训练初始化。FSDP2 的层边界为 `Cosmos3DecoderLayer`；完整 DCP 恢复跳过 HF 权重初始化。动态 loader 的已有精确重放用例在零 worker 和两个 worker 下均预期失败，DCP 恢复不能直接保证后续样本顺序一致，详见 [训练与 checkpoint 说明](causal_cosmos3_training.md#checkpoints)。
 
@@ -117,7 +139,11 @@ print(model.weight_loading_report)
 
 返回 `Cosmos3Output.video/action`，顺序与各自 payload 一致，包含 clean/condition 位置。只监督 role=1 的位置；action 无效维度输出为零。`output_text_logits=True` 可额外计算文本 logits，`output_hidden_states=True` 返回最后归一化后的 packed hidden states。
 
-Transformer 内部将 UND 文本和 GEN 视频/action/state 两路 hidden 分别跨层传递，RoPE 表在进入层循环前按两路切分。`Cosmos3DecoderLayer.forward(und, gen, tables, plan)` 返回 `(und, gen)`，全层 non-reentrant checkpoint 同样保存这两个输入；完整 packed hidden 仅在请求 `output_hidden_states=True` 时于输出边界恢复。Attention 内部的 K/V 组装、可见性和 FP32 重复 KV 梯度累加规则沿用原实现。模型的 `main_input_name` 为 `video_tokens`，避免 Transformers 的文本主输入 checkpoint hook 强制为冻结 embedding 输出开启梯度。GEN-only 模式下，冻结且输入无需梯度的 UND 主干由 autograd 自然跳过反向；`k_norm_und_for_gen` 继续参与训练。
+`Cosmos3DecoderLayer.forward(und, gen, tables, plan, act=None)` 返回 `(und, gen, act)`，启用 non-reentrant checkpoint 时也使用相同的接口。共用 GEN 时，`und` 处理文本，`gen` 处理 Video、Action 和 State，`act` 为 `None`。模型在进入层循环前按这两路切分 RoPE 表，仅在请求 `output_hidden_states=True` 时还原完整的 packed hidden states。
+
+Attention 内部的 K/V 组装、可见性和 FP32 重复 KV 梯度累加规则沿用原实现。模型的 `main_input_name` 为 `video_tokens`，避免 Transformers 的文本主输入 checkpoint hook 强制为冻结 embedding 输出开启梯度。GEN-only 模式下，冻结且输入无需梯度的 UND 主干由 autograd 自然跳过反向；`k_norm_und_for_gen` 继续参与训练。
+
+启用独立分支时，层间传递 UND、Video 和 Action/State 三路 hidden。选中层的 Video 和 Action 各自计算 Query，读取按原有可见性规则组装的 K/V。其他层直接透传 Action/State，Video 仅能读取文本和视频。两路 GEN 宽度不同时无法合并 packed hidden，此时 `output_hidden_states=True` 会报错。
 
 网络不采样噪声；训练条件模型负责 VAE 编码、加噪和监督信息组装。传入 `targets` 时，网络返回 FP32 video/action loss 字典：逐样本按 active elements 归一化，再对 pack 内样本取平均。clean history 的投影、时间编码和主干计算始终保留梯度。
 

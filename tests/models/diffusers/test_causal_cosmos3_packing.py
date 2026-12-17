@@ -23,6 +23,7 @@ from veomni.models.diffusers.causal_cosmos3.cosmos3_core.packing import (
 )
 from veomni.models.diffusers.causal_cosmos3.cosmos3_core.patching import patchify_video
 from veomni.models.diffusers.causal_cosmos3.cosmos3_transformer import modeling_cosmos3_transformer
+from veomni.models.diffusers.causal_cosmos3.cosmos3_transformer.configuration_cosmos3_transformer import ExpertMode
 from veomni.models.diffusers.causal_cosmos3.cosmos3_transformer.modeling_cosmos3_transformer import Cosmos3Model
 from veomni.utils.device import IS_NPU_AVAILABLE
 
@@ -161,15 +162,48 @@ def test_registered_layout_preserves_causal_and_sample_boundaries():
     state = visible[gen.index(spans[0].state.start)]
     assert state.sum() == 3  # Two text tokens and this block's state.
     assert state[spans[0].state.start]
+    torch.testing.assert_close(_grouped_visibility(plan.gen_plan, visible.shape), visible)
+
+
+def _grouped_visibility(gen_plan, shape):
     # Reconstruct all grouped visibility independently of the dense oracle.
-    grouped = torch.zeros_like(visible)
-    for chunk in plan.chunks:
+    grouped = torch.zeros(shape, dtype=torch.bool)
+    for chunk in gen_plan.chunks:
         qstart = kstart = 0
         for qend, kend in zip(chunk.query_ends, chunk.kv_ends, strict=True):
             qi, ki = chunk.query_indexes[qstart:qend], chunk.kv_indexes[kstart:kend]
             grouped[qi[:, None], ki[None, :]] = True
             qstart, kstart = qend, kend
-    torch.testing.assert_close(grouped, visible)
+    return grouped
+
+
+@pytest.mark.parametrize("backend", ["dense", "grouped"])
+def test_action_expert_plan_visibility(backend):
+    layout, _, _ = build_packed_layout([sample_input(actions=64), sample_input("id")])
+    plan = prepare_attention(
+        layout,
+        "cpu",
+        backend=backend,
+        max_kv_tokens=13,
+        expert_modes={ExpertMode.JOINT_ACTION, ExpertMode.SKIP_ACTION},
+    )
+    full_mask = dense_generation_mask(layout, "cpu")
+    modalities = torch.tensor(layout.modalities)
+    video_rows = modalities[plan.gen_indexes] == 1
+    video_mask = full_mask[video_rows]
+    action_mask = full_mask[~video_rows]
+    assert video_mask[:, plan.action_state_indexes].any()
+    for subplan, expected in (
+        (plan.gen_plan, video_mask),
+        (plan.action_plan, action_mask),
+        (plan.video_only_plan, video_mask & (modalities <= 1)),
+    ):
+        if backend == "dense":
+            assert not subplan.chunks
+            torch.testing.assert_close(subplan.mask, expected)
+        else:
+            assert subplan.mask is None
+            torch.testing.assert_close(_grouped_visibility(subplan, expected.shape), expected)
 
 
 @pytest.mark.parametrize(
@@ -210,7 +244,7 @@ def test_history_selects_exact_latent_frames_including_partial_blocks(
     ]
     assert actual == expected
     grouped = torch.zeros_like(visible)
-    for chunk in plan.chunks:
+    for chunk in plan.gen_plan.chunks:
         qstart = kstart = 0
         for qend, kend in zip(chunk.query_ends, chunk.kv_ends, strict=True):
             qi, ki = chunk.query_indexes[qstart:qend], chunk.kv_indexes[kstart:kend]
@@ -233,8 +267,8 @@ def test_npu_latent_frame_history_forward_and_backward(block_size, history):
         for count, heads in ((len(cpu_plan.gen_indexes), 4), (len(layout.sample_ids), 2), (len(layout.sample_ids), 2))
     ]
     references = [value.detach().float().cpu().requires_grad_() for value in inputs]
-    expected = generation_attention(*references, cpu_plan)
-    actual = generation_attention(*inputs, npu_plan)
+    expected = generation_attention(*references, cpu_plan.gen_plan)
+    actual = generation_attention(*inputs, npu_plan.gen_plan)
     torch.testing.assert_close(actual.float().cpu(), expected, atol=0.002, rtol=0.02)
     gradient = torch.randn_like(actual)
     expected_grads = torch.autograd.grad(expected, references, gradient.float().cpu())

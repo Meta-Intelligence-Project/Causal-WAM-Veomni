@@ -17,6 +17,8 @@ from torch.nn import functional as F
 
 from veomni.utils.import_utils import is_torch_npu_available
 
+from ..cosmos3_transformer.configuration_cosmos3_transformer import ExpertMode
+
 
 @dataclass(frozen=True)
 class CausalLayout:
@@ -82,20 +84,35 @@ class TNDChunk:
     kv_ends: tuple[int, ...]
 
 
-@dataclass
-class AttentionPlan:
-    modality_indexes: tuple[torch.Tensor, ...]
-    gen_indexes: torch.Tensor
-    text_samples: tuple[torch.Tensor, ...]
-    text_indexes: torch.Tensor
-    text_ends: tuple[int, ...]
+@dataclass(frozen=True)
+class GenerationAttentionPlan:
     chunks: tuple[TNDChunk, ...]
     mask: torch.Tensor | None
     backend: str
 
 
-def prepare_attention(layout, device, backend="dense", max_kv_tokens=131072):
-    """Group equal (sample, role, block) queries; never allocate a pair mask for TND."""
+@dataclass
+class AttentionPlan:
+    modality_indexes: tuple[torch.Tensor, ...]
+    gen_indexes: torch.Tensor  # All non-text positions in packed order, including Action and State.
+    text_samples: tuple[torch.Tensor, ...]
+    text_indexes: torch.Tensor
+    text_ends: tuple[int, ...]
+    backend: str
+    gen_plan: GenerationAttentionPlan
+    action_state_indexes: torch.Tensor | None = None
+    action_plan: GenerationAttentionPlan | None = None
+    video_only_plan: GenerationAttentionPlan | None = None
+
+
+def prepare_attention(
+    layout,
+    device,
+    backend="dense",
+    max_kv_tokens=131072,
+    expert_modes=frozenset({ExpertMode.SHARED_ACTION}),
+):
+    """Prepare the attention plans shared by all decoder layers in one forward pass."""
     if backend not in ("dense", "grouped", "npu_tnd"):
         raise ValueError("attention_backend must be dense, grouped, or npu_tnd")
     if backend == "npu_tnd" and (torch.device(device).type != "npu" or not is_torch_npu_available()):
@@ -125,7 +142,28 @@ def prepare_attention(layout, device, backend="dense", max_kv_tokens=131072):
     text_ends = tuple(accumulate(len(ids) for ids in text.values()))
     if backend == "npu_tnd" and (len(text_ends) > 1000 or len(text_indexes) > 1_000_000):
         raise ValueError("UND attention exceeds the NPU TND token/sequence limits")
-    chunks, qi, ki, qe, ke = [], [], [], [], []
+
+    # Video and Action/State use separate query streams when the expert is enabled.
+    action_state_indexes = None
+    if ExpertMode.SHARED_ACTION in expert_modes:
+        # 双专家模式
+        query_streams = {"gen": gen}
+    else:
+        # 三专家
+        video = [pos for pos in gen if layout.modalities[pos] == 1]
+        action_state = [pos for pos in gen if layout.modalities[pos] in (2, 3)]
+        action_state_indexes = indices(action_state)
+        query_streams = {"gen": video, "action": action_state}
+        if ExpertMode.SKIP_ACTION in expert_modes:
+            # 如果三专家里有些层不是全连接的，则单独增加video的层
+            query_streams["video_only"] = video
+
+    plans = {}
+    gen_rows = None
+    if backend == "dense":
+        full_mask = dense_generation_mask(layout, device)
+        if ExpertMode.JOINT_ACTION in expert_modes:
+            gen_rows = {pos: row for row, pos in enumerate(gen)}
 
     def flush():
         if qe:
@@ -139,28 +177,56 @@ def prepare_attention(layout, device, backend="dense", max_kv_tokens=131072):
         i = pair[1]
         return layout.sample_ids[i], layout.roles[i], layout.block_ids[i]
 
-    for (sample, role, block), items in groupby(enumerate(gen), key=signature):
-        queries = [offset for offset, _ in items]
-        keys = list(text[sample])
-        if role != 3:
-            start = max(0, 1 + block * layout.block_sizes[sample])
-            for frame in range(max(0, start - layout.history_blocks[sample]), start):
-                keys.extend(clean_frames[sample, frame])
-        current_roles = {0: (0,), 1: (1, 2, 3), 2: (2, 3), 3: (3,)}[role]
-        for current in current_roles:
-            keys.extend(buckets[sample, current, block])
-        keys.sort()
-        if len(keys) > 1_000_000 or len(queries) > 1_000_000:
-            raise ValueError("One attention group exceeds the NPU TND token limit")
-        if qe and (len(ki) + len(keys) > max_kv_tokens or len(qi) + len(queries) > 1_000_000 or len(qe) == 1000):
-            flush()
-        qi.extend(queries)
-        ki.extend(keys)
-        qe.append(len(qi))
-        ke.append(len(ki))
-    flush()
-    mask = dense_generation_mask(layout, device) if backend == "dense" else None
-    return AttentionPlan(modalities, indices(gen), text_samples, text_indexes, text_ends, tuple(chunks), mask, backend)
+    for name, positions in query_streams.items():
+        if backend == "dense":
+            mask = full_mask
+            if gen_rows is not None:
+                mask = full_mask[[gen_rows[pos] for pos in positions]]
+            if name == "video_only":
+                mask = mask & torch.tensor([m in (0, 1) for m in layout.modalities], device=device)
+            plans[name] = GenerationAttentionPlan(chunks=(), mask=mask, backend=backend)
+            continue
+
+        # Group consecutive queries that share the same visible keys.
+        chunks, qi, ki, qe, ke = [], [], [], [], []
+        for (sample, role, block), items in groupby(enumerate(positions), key=signature):
+            queries = [offset for offset, _ in items]
+            keys = list(text[sample])
+            if role != 3:
+                start = max(0, 1 + block * layout.block_sizes[sample])
+                for frame in range(max(0, start - layout.history_blocks[sample]), start):
+                    keys.extend(clean_frames[sample, frame])
+            current_roles = {0: (0,), 1: (1, 2, 3), 2: (2, 3), 3: (3,)}[role]
+            for current in current_roles:
+                keys.extend(buckets[sample, current, block])
+            if name == "video_only":
+                keys = [pos for pos in keys if layout.modalities[pos] in (0, 1)]
+            keys.sort()
+
+            # Start a new TND chunk before adding a group that exceeds the current budget.
+            if len(keys) > 1_000_000 or len(queries) > 1_000_000:
+                raise ValueError("One attention group exceeds the NPU TND token limit")
+            if qe and (len(ki) + len(keys) > max_kv_tokens or len(qi) + len(queries) > 1_000_000 or len(qe) == 1000):
+                flush()
+            qi.extend(queries)
+            ki.extend(keys)
+            qe.append(len(qi))
+            ke.append(len(ki))
+        flush()
+        plans[name] = GenerationAttentionPlan(chunks=tuple(chunks), mask=None, backend=backend)
+
+    return AttentionPlan(
+        modality_indexes=modalities,
+        gen_indexes=indices(gen),
+        text_samples=text_samples,
+        text_indexes=text_indexes,
+        text_ends=text_ends,
+        backend=backend,
+        gen_plan=plans["gen"],
+        action_state_indexes=action_state_indexes,
+        action_plan=plans.get("action"),
+        video_only_plan=plans.get("video_only"),
+    )
 
 
 def sdpa(query, key, value, mask=None, causal=False):
