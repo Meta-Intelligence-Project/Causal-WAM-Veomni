@@ -23,11 +23,13 @@ def configure_gradient_accumulation(args, grad_accum_iter):
         train._derive_batch_config(accelerator)
 
 
-def parse_causal_cosmos3_args(argv=None):
+def parse_causal_cosmos3_args(argv=None, *, args_cls=VeOmniDiTArguments, extra_parser_fn=None):
     """Assemble dataset settings from YAML and parse standard DiT CLI overrides."""
     parser = argparse.ArgumentParser(allow_abbrev=False)
     parser.add_argument("config_file", nargs="?", help="Path to YAML config file")
-    _add_arguments_recursive(parser, VeOmniDiTArguments)
+    _add_arguments_recursive(parser, args_cls)
+    if extra_parser_fn is not None:
+        extra_parser_fn(parser)
     parsed = vars(parser.parse_args(argv))
     config_file = parsed.pop("config_file")
     config = {}
@@ -57,7 +59,7 @@ def parse_causal_cosmos3_args(argv=None):
     if steps is not None:
         # The explicit accumulation count takes precedence over a saved batch size.
         train_config.pop("global_batch_size", None)
-    args = _instantiate_recursive(VeOmniDiTArguments, config)
+    args = _instantiate_recursive(args_cls, config)
     configure_gradient_accumulation(args, steps)
     dataset_config.update(load_dataset_config(args.data.train_path))
     condition_options = args.model.condition_model_cfg

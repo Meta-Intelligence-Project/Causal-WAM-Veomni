@@ -1,10 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026 NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: OpenMDW-1.1
-"""Cosmos DMD2 fixed-sigma SDE sampling with the local scheduler interface.
+"""Cosmos fixed-sigma SDE/ODE sampling with the local scheduler interface.
 
-The source predicts x0 at each discrete sigma, then adds fresh noise at the
-next sigma. The step interface lets both samplers reuse block conditioning,
-CFG and FP32 state updates. A caller-owned Generator isolates fresh noise.
+In ``sample_type="sde"`` (DMD2), each step predicts x0 at the current sigma and
+adds fresh noise at the next sigma. In ``sample_type="ode"`` (trajectory
+distillation), each step advances deterministically along the predicted
+velocity: ``x_next = x + (sigma_next - sigma) * v``. A caller-owned Generator
+isolates fresh SDE noise.
 """
 
 import math
@@ -22,8 +24,9 @@ class FixedStepSampler:
             self.sigmas.append(0.0)
         if len(self.sigmas) < 2 or any(a <= b for a, b in zip(self.sigmas, self.sigmas[1:])):
             raise ValueError("t_list must be strictly descending to zero")
-        if sample_type != "sde":
-            raise ValueError("FixedStepSampler supports only sample_type='sde'")
+        if sample_type not in ("sde", "ode"):
+            raise ValueError("FixedStepSampler supports only sample_type='sde' or 'ode'")
+        self.sample_type = sample_type
         self.num_train_timesteps = num_train_timesteps
         self.set_timesteps()
 
@@ -36,11 +39,14 @@ class FixedStepSampler:
 
     def step(self, model_output, timestep, sample, *, generator=None, return_dict=False):
         sigma, sigma_next = self.sigmas[self._step_index : self._step_index + 2]
-        x0 = sample.float() - sigma * model_output.float()
-        if sigma_next > 0:
-            noise = torch.randn(x0.shape, device=x0.device, dtype=torch.float32, generator=generator)
-            result = (1.0 - sigma_next) * x0 + sigma_next * noise
+        if self.sample_type == "ode":
+            result = sample.float() + (sigma_next - sigma) * model_output.float()
         else:
-            result = x0
+            x0 = sample.float() - sigma * model_output.float()
+            if sigma_next > 0:
+                noise = torch.randn(x0.shape, device=x0.device, dtype=torch.float32, generator=generator)
+                result = (1.0 - sigma_next) * x0 + sigma_next * noise
+            else:
+                result = x0
         self._step_index += 1
         return SchedulerOutput(prev_sample=result) if return_dict else (result,)

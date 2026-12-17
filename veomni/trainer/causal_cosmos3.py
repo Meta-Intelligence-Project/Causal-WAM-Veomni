@@ -114,12 +114,20 @@ class CausalCosmos3Trainer(DiTTrainer):
         callback = CausalCosmos3GlobalStateCallback(self.base)
         self.base.global_state_callback = callback
         self.base._callbacks[self.base._callbacks.index(previous)] = callback
+        self._init_additional_models()
         if self.base.validation_dataset is not None:
-            self.validator = CausalCosmos3Validator(self.base, self.base.validation_dataset)
+            self.validator = self._build_validator()
             previous = self.base.evaluate_callback
             callback = CausalCosmos3EvaluateCallback(self.base, self.validator)
             self.base.evaluate_callback = callback
             self.base._callbacks[self.base._callbacks.index(previous)] = callback
+
+    def _init_additional_models(self):
+        """Hook for subclasses that own auxiliary models (e.g. a frozen distillation teacher)."""
+
+    def _build_validator(self):
+        """Construct the validation evaluator; subclasses override to customize evaluation."""
+        return CausalCosmos3Validator(self.base, self.base.validation_dataset)
 
     def _setup(self):
         """在模型构建前确定阶段，校验 packing 配置并复用父类初始化。"""
@@ -299,11 +307,9 @@ def validation_state(runtime):
             set_device_rng_state(device_rng)
 
 
-def fixed_validation_inputs(condition, samples, seeds):
-    """Use independent time/video streams and an optional action stream."""
-    time_generator = torch.Generator(device="cpu").manual_seed(seeds["time"])
+def sample_validation_noises(condition, samples, seeds):
+    """Draw deterministic FP32 video/action validation noise from per-modality seeds."""
     video_generator = torch.Generator(device=condition.device).manual_seed(seeds["video"])
-    sigmas = condition.sample_sigmas(samples, generator=time_generator)
     videos = [
         torch.randn(s["video_latents"].shape, dtype=torch.float32, device=condition.device, generator=video_generator)
         for s in samples
@@ -315,6 +321,14 @@ def fixed_validation_inputs(condition, samples, seeds):
             torch.randn(s["action"].shape, dtype=torch.float32, device=condition.device, generator=action_generator)
             for s in samples
         ]
+    return videos, actions
+
+
+def fixed_validation_inputs(condition, samples, seeds):
+    """Use independent time/video streams and an optional action stream."""
+    time_generator = torch.Generator(device="cpu").manual_seed(seeds["time"])
+    sigmas = condition.sample_sigmas(samples, generator=time_generator)
+    videos, actions = sample_validation_noises(condition, samples, seeds)
     inputs, targets = condition.prepare(samples, sigmas=sigmas, epsilon_video=videos, epsilon_action=actions)
     return {**inputs, "targets": targets, "attention_backend": condition.config.attention_backend}
 
@@ -378,6 +392,7 @@ class CausalCosmos3Validator:
                     condition=condition_config,
                     model=self.runtime.model.config.to_dict(),
                     tokenizer_path=trainer.args.model.tokenizer_path,
+                    **self._validation_config_extras(),
                 )
             )
         )
@@ -448,6 +463,21 @@ class CausalCosmos3Validator:
             error = caught
         self._synchronize(error, "Validation logging")
 
+    def _validation_config_extras(self):
+        return {}
+
+    def _prepare_inputs(self, samples, seeds):
+        """Local-only input preparation (no distributed collectives)."""
+        return fixed_validation_inputs(self.runtime.condition_model, samples, seeds)
+
+    def _evaluate_inputs(self, inputs):
+        """Run collective model forward(s) and return ``(loss, supervised)``."""
+        supervised = any(mask.any().item() for mask in inputs["targets"]["loss_masks"].values())
+        with self.trainer.model_fwd_context:
+            outputs = self.runtime(**inputs)
+        loss = sum(outputs.loss[name].float() for name in self.loss_names)
+        return loss, supervised
+
     @torch.no_grad()
     def evaluate(self, state):
         with use_parallel_state(self.parallel), validation_state(self.runtime):
@@ -492,18 +522,13 @@ class CausalCosmos3Validator:
                 try:
                     batch = _to_device(item["batch"], self.trainer.device)
                     encoded = self.runtime.condition_model.get_condition(**batch)
-                    inputs = fixed_validation_inputs(
-                        self.runtime.condition_model, encoded["samples"], item["record"]["seeds"]
-                    )
-                    supervised = any(mask.any().item() for mask in inputs["targets"]["loss_masks"].values())
+                    inputs = self._prepare_inputs(encoded["samples"], item["record"]["seeds"])
                 except Exception as caught:
                     error = caught
                 self._synchronize(error, "Validation input preparation")
-                with self.trainer.model_fwd_context:
-                    outputs = self.runtime(**inputs)
+                loss, supervised = self._evaluate_inputs(inputs)
                 error = None
                 try:
-                    loss = sum(outputs.loss[name].float() for name in self.loss_names)
                     if not torch.isfinite(loss).item():
                         raise ValueError("Validation requires finite losses for the selected stage")
                     if not item["weight"]:
@@ -517,7 +542,7 @@ class CausalCosmos3Validator:
                 except Exception as caught:
                     error = caught
                 self._synchronize(error, "Validation loss collection")
-                del inputs, outputs, batch, encoded, item
+                del inputs, loss, batch, encoded, item
                 last_logged = self._log_progress(state, turn + 1, start, last_logged)
             if dist.is_initialized():
                 all_reduce(sums, op="sum", group=self.parallel.dp_group)

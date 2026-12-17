@@ -1,0 +1,111 @@
+# Causal Cosmos3 4-step ODE trajectory distillation from a post-trained 20-step checkpoint.
+# Teacher runs the full 20-step FlowUniPC (shift=5.0) ODE trajectory from pure noise;
+# Student is supervised on all 4 trajectory segments (amortized 5 teacher forwards per segment).
+# Exported config.json embeds fixed_step_sampler_config (sample_type='ode') with residual reuse disabled.
+model:
+  model_path: /mnt/sfs_turbo/lijianwen/Codes/Causal-WAM-Veomni/outputs/posttrain/pick_up_cable_posttrain_joint_mode_action_prefix/hf_ckpt_step_3036
+  config_path: configs/model_configs/causal_cosmos3/causal_cosmos3_edge.json
+  condition_model_path: configs/model_configs/causal_cosmos3/condition.json
+  model_config:
+    action_interface: shared
+    action_dim: 55
+    state_dim: 55
+    train_generation_only: true
+    video_loss_weight: 10.0
+    action_loss_weight: 10.0
+  condition_model_cfg:
+    attention_backend: npu_tnd
+  ops_implementation:
+    attn_implementation: eager
+    rotary_pos_emb_implementation: torch_npu
+    rms_norm_implementation: torch_npu
+  optimizer:
+    type: adamw
+    lr: 2.0e-5
+    lr_start: 0.0
+    lr_min: 0.0
+    betas: [0.9, 0.99]
+    eps: 1.0e-8
+    weight_decay: 0.05
+    max_grad_norm: 1.0
+    lr_decay_style: cosine
+    lr_decay_ratio: 1.0
+    lr_warmup_ratio: 0.05
+  accelerator:
+    dp_shard_size: 8
+    init_device: meta
+    gradient_checkpointing:
+      enable: true
+    fsdp_config:
+      fsdp_mode: fsdp2
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        reduce_dtype: float32
+        cast_forward_inputs: false
+distill:
+  teacher_steps: 20
+  student_steps: 4
+  shift: 5.0
+  sample_type: ode
+  teacher_model_path: null  # null 表示与 model.model_path 相同（从同一个 post-training checkpoint 启动）
+  teacher_precision: bfloat16
+data:
+  train_path: configs/data/action_datasets.yaml
+  stage: action
+  color_jitter:
+    enabled: true
+    brightness: 0.3
+    contrast: 0.4
+    saturation: 0.5
+    hue: 0.08
+  geometry:
+    actions_per_block: 32
+    video_stride: 4
+    temporal_compression: 4
+    spatial_compression: 16
+    patch_size: 2
+  candidates:
+    mode: frame_anchor
+    max_blocks: 4  # Up to 128 actions and 33 video frames per sample.
+    anchor_stride: 1
+  sample:
+    mode: joint
+    mode_weights: [1, 1, 1]  # 顺序: [forward_dynamics, inverse_dynamics, policy]
+    full_history: true
+    subtask_mode: task
+    action_prefix:  # 仅对 policy 样本生效（FD/ID 样本不受影响）
+      enabled: true
+      prob: 0.5
+      min_steps: 1
+      max_steps: 16
+      noise_std: 0.01
+  samples_per_pack: 8
+  max_seq_len: -1
+  log_sample: false
+  dataloader:
+    type: native
+    num_workers: 8
+    prefetch_factor: 1
+    pin_memory: false
+    use_background_prefetcher: true
+train:
+  gc_steps: 0
+  training_task: online_training
+  micro_batch_size: 1
+  grad_accum_iter: 1
+  max_steps: null
+  num_train_epochs: 4
+  dyn_bsz_runtime: main
+  bsz_warmup_ratio: 0
+  seed: 42
+  eval_steps: 0
+  eval_epochs: 1
+  checkpoint:
+    manager: dcp
+    output_dir: outputs/distill/pick_up_cable_4step_from_step3036
+    save_steps: 200
+    save_epochs: 1
+    save_hf_weights: true
+  wandb:
+    enable: true

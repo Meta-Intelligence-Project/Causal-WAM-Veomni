@@ -457,3 +457,31 @@ def pack_model_inputs(
     loss_masks = {key: inputs.pop(key) for key in ("video_loss_mask", "action_loss_mask") if key in inputs}
     inputs.update(layout=layout, position_ids=positions.to(device=device, non_blocking=True))
     return inputs, spans, loss_masks
+
+
+def validate_pack_samples(samples, *, has_action: bool, **per_sample_lists) -> None:
+    """Validate stage compatibility and optional per-sample tensor list lengths."""
+    if not samples:
+        raise ValueError("A nonempty pack is required")
+    for sample in samples:
+        mode = sample.get("mode")
+        if has_action:
+            if mode == "video" or "action" not in sample:
+                raise ValueError("Action stage requires action samples")
+        elif mode not in (None, "video") or "action" in sample or "states" in sample:
+            raise ValueError("Video stage requires video-only samples")
+    if not has_action and per_sample_lists.get("epsilon_action") is not None:
+        raise ValueError("Video stage does not accept epsilon_action")
+    for name, values in per_sample_lists.items():
+        if values is not None and len(values) != len(samples):
+            raise ValueError(f"One {name} tensor per sample is required")
+
+
+def cast_packed_payload_inputs(inputs: dict, dtype: torch.dtype) -> dict:
+    """Cast packed video/action/state payloads to compute dtype and zero invalid action channels."""
+    for key in ("video_tokens", "action_tokens", "state_tokens"):
+        if key in inputs:
+            inputs[key] = inputs[key].to(dtype=dtype)
+    if "action_tokens" in inputs:
+        inputs["action_tokens"] = inputs["action_tokens"].masked_fill(~inputs["action_mask"], 0)
+    return inputs

@@ -13,7 +13,7 @@ from ..cosmos3_core.flow_matching import (
     TrainTimeSampler,
     build_teacher_forcing_frame_block_ids,
 )
-from ..cosmos3_core.packing import pack_model_inputs
+from ..cosmos3_core.packing import cast_packed_payload_inputs, pack_model_inputs, validate_pack_samples
 from .configuration_cosmos3_condition import CausalCosmos3ConditionConfig
 
 
@@ -144,21 +144,14 @@ class CausalCosmos3ConditionModel(PreTrainedModel):
         Video 不构造动作输入或 target，向 Packing 传 current_actions=None。
         显式将阶段传给 Packing，不根据缺失字段推断阶段。
         """
-        if not samples:
-            raise ValueError("A nonempty pack is required")
         has_action = self.config.stage == "action"
-        for sample in samples:
-            mode = sample.get("mode")
-            if has_action:
-                if mode == "video" or "action" not in sample:
-                    raise ValueError("Action stage requires action samples")
-            elif mode not in (None, "video") or "action" in sample or "states" in sample:
-                raise ValueError("Video stage requires video-only samples")
-        if not has_action and epsilon_action is not None:
-            raise ValueError("Video stage does not accept epsilon_action")
-        for name, values in (("sigmas", sigmas), ("epsilon_video", epsilon_video), ("epsilon_action", epsilon_action)):
-            if values is not None and len(values) != len(samples):
-                raise ValueError(f"One {name} tensor per sample is required")
+        validate_pack_samples(
+            samples,
+            has_action=has_action,
+            sigmas=sigmas,
+            epsilon_video=epsilon_video,
+            epsilon_action=epsilon_action,
+        )
         sigmas = self.sample_sigmas(samples) if sigmas is None else sigmas
         prepared_samples = [
             {**s, "video_latents": s["video_latents"].to(device=self.device, dtype=torch.float32)} for s in samples
@@ -226,12 +219,7 @@ class CausalCosmos3ConditionModel(PreTrainedModel):
             patch_size=self.patch_size,
             **self.position_options,
         )
-        # packing 保留精度；仅转换 payload，坐标、时间与 target 保持 FP32。
-        for key in ("video_tokens", "action_tokens", "state_tokens"):
-            if key in inputs:
-                inputs[key] = inputs[key].to(dtype=self.dtype)
-        # 条件还原之后统一清零无效 action 通道。
-        if "action_tokens" in inputs:
-            inputs["action_tokens"] = inputs["action_tokens"].masked_fill(~inputs["action_mask"], 0)
+        # packing 保留精度；仅转换 payload，坐标、时间与 target 保持 FP32，条件还原后清零无效 action 通道。
+        cast_packed_payload_inputs(inputs, self.dtype)
         targets.update(spans=spans, loss_masks=loss_masks)
         return inputs, targets

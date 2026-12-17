@@ -42,7 +42,7 @@ from .cosmos3_core.inference_cache import (
     PolicyBlockKVCache,
     residual_refresh_steps,
 )
-from .cosmos3_core.packing import pack_model_inputs
+from .cosmos3_core.packing import cast_packed_payload_inputs, pack_model_inputs
 from .cosmos3_core.patching import unpatchify_video
 from .cosmos3_core.unipc import FlowUniPCMultistepScheduler
 from .cosmos3_core.vae import Cosmos3VideoVAE
@@ -480,9 +480,7 @@ def sample_block(
             patch_size=model.config.patch_size,
             **(position_options or {}),
         )
-        for key in ("video_tokens", "action_tokens", "state_tokens"):
-            inputs[key] = inputs[key].to(dtype=dtype)
-        inputs["action_tokens"] = inputs["action_tokens"].masked_fill(~inputs["action_mask"], 0)
+        cast_packed_payload_inputs(inputs, dtype)
         outputs = model(**inputs, attention_backend=attention_backend)
         pred_v = unpatchify_video(outputs.video[spans[0].current_video_rows], video.shape, model.config.patch_size)
         pred_a = outputs.action[spans[0].action_rows].masked_fill(~channels, 0)
