@@ -40,10 +40,10 @@ sources:
 计算脚本的 `--block` 默认为 32，须与训练设置一致。另做验证划分时先从清单中移除留出集。
 
 ```bash
-python scripts/causal_cosmos3/compute_action_stats.py abc_130k_train.json \
+python scripts/causal_cosmos3/stats_scripts/compute_action_stats.py abc_130k_train.json \
     --episode-window-index meta/unified_train_index.jsonl \
     --workers 8 --resume
-python scripts/causal_cosmos3/merge_action_stats.py abc_130k_train.json \
+python scripts/causal_cosmos3/stats_scripts/merge_action_stats.py abc_130k_train.json \
     --output abc_130k_xdof_abc_dual_arm_statistics.json
 ```
 

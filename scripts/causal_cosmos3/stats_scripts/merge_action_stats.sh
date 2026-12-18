@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 运行 bash scripts/causal_cosmos3/merge_action_stats.sh
+# 运行 bash scripts/causal_cosmos3/stats_scripts/merge_action_stats.sh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"

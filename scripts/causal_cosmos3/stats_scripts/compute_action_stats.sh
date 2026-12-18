@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# 修改下面的默认值后，运行 bash scripts/causal_cosmos3/compute_action_stats.sh
+# 修改下面的默认值后，运行 bash scripts/causal_cosmos3/stats_scripts/compute_action_stats.sh
 set -euo pipefail
 
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"

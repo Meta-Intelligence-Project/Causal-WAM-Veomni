@@ -4073,7 +4073,7 @@ def test_standalone_block_stats(tmp_path):
     output = root / "meta/causal_action_stats.json"
     command = [
         sys.executable,
-        str(Path(__file__).parents[2] / "scripts/causal_cosmos3/compute_action_stats.py"),
+        str(Path(__file__).parents[2] / "scripts/causal_cosmos3/stats_scripts/compute_action_stats.py"),
         str(root),
         "--episode-window-index",
         "meta/index.jsonl",
@@ -4113,7 +4113,7 @@ def test_standalone_block_stats(tmp_path):
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_discover_action_stats_roots(tmp_path):
-    from scripts.causal_cosmos3.compute_action_stats import discover_dataset_roots
+    from scripts.causal_cosmos3.stats_scripts.compute_action_stats import discover_dataset_roots
 
     first = tmp_path / "train--a" / "clean"
     second = tmp_path / "train--b" / "nested" / "clean"
@@ -4138,7 +4138,7 @@ def test_parallel_action_stats_launchers(tmp_path):
     import subprocess
     import sys
 
-    scripts = Path(__file__).parents[2] / "scripts/causal_cosmos3"
+    scripts = Path(__file__).parents[2] / "scripts/causal_cosmos3/stats_scripts"
     root = tmp_path / "data set"
     (root / "meta").mkdir(parents=True)
     (root / "data/chunk-000").mkdir(parents=True)
@@ -4194,9 +4194,9 @@ def test_merge_root_action_stats(tmp_path):
     import subprocess
     import sys
 
-    from scripts.causal_cosmos3.merge_action_stats import merge
+    from scripts.causal_cosmos3.stats_scripts.merge_action_stats import merge
 
-    scripts = Path(__file__).parents[2] / "scripts/causal_cosmos3"
+    scripts = Path(__file__).parents[2] / "scripts/causal_cosmos3/stats_scripts"
     manifest = tmp_path / "manifest.json"
     records = []
     for task, length, value in [("a", 33, 2), ("b", 35, 10), ("empty", 32, 100)]:
@@ -4293,7 +4293,7 @@ def test_abc_manifest_matches_standalone_stats(tmp_path):
     import subprocess
     import sys
 
-    scripts = Path(__file__).parents[2] / "scripts/causal_cosmos3"
+    scripts = Path(__file__).parents[2] / "scripts/causal_cosmos3/stats_scripts"
     root = tmp_path / "train--good"
     (root / "meta").mkdir(parents=True)
     (root / "meta/info.json").write_text(json.dumps(dict(total_frames=98, total_episodes=3)))

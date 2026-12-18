@@ -353,8 +353,8 @@ assert indices.action_indices.tolist() == list(range(128))
 
 ### 用 Shell 启动
 
-在 [计算脚本](../../../scripts/causal_cosmos3/compute_action_stats.sh#L7) 和
-[合并脚本](../../../scripts/causal_cosmos3/merge_action_stats.sh#L7) 开头设置相同的 `DEFAULT_INPUT`，
+在 [计算脚本](../../../scripts/causal_cosmos3/stats_scripts/compute_action_stats.sh#L7) 和
+[合并脚本](../../../scripts/causal_cosmos3/stats_scripts/merge_action_stats.sh#L7) 开头设置相同的 `DEFAULT_INPUT`，
 或用环境变量 `INPUT` 指定同一份训练清单或目录。每次只处理一个 source。
 手动修改脚本后无参数运行时，G6 保留默认的 `DEFAULT_WINDOW_INDEX="meta/unified_train_index.jsonl"`，
 整集统计时改为 `""`。使用环境变量或命令行传入数据时，请单独指定窗口索引，省略时统计整集。
@@ -364,8 +364,8 @@ export INPUT=/path/to/abc_130k_train.json
 export EPISODE_WINDOW_INDEX=meta/unified_train_index.jsonl
 export WORKERS=8 QUANTILE_WORKERS=4
 
-bash scripts/causal_cosmos3/compute_action_stats.sh
-bash scripts/causal_cosmos3/merge_action_stats.sh
+bash scripts/causal_cosmos3/stats_scripts/compute_action_stats.sh
+bash scripts/causal_cosmos3/stats_scripts/merge_action_stats.sh
 ```
 
 Shell 默认使用 `BLOCK=32`、`WORKERS=32`、`QUANTILE_WORKERS=4`、`RESUME=1`。
@@ -375,22 +375,22 @@ Shell 默认使用 `BLOCK=32`、`WORKERS=32`、`QUANTILE_WORKERS=4`、`RESUME=1`
 ### 直接用 Python 启动
 
 ```bash
-python scripts/causal_cosmos3/compute_action_stats.py abc_130k_train.json \
+python scripts/causal_cosmos3/stats_scripts/compute_action_stats.py abc_130k_train.json \
     --episode-window-index meta/unified_train_index.jsonl --block 32 --workers 8 --resume
-python scripts/causal_cosmos3/merge_action_stats.py abc_130k_train.json --output abc_statistics.json
+python scripts/causal_cosmos3/stats_scripts/merge_action_stats.py abc_130k_train.json --output abc_statistics.json
 
-python scripts/causal_cosmos3/compute_action_stats.py '/data/robotwin_processed/RoboTwin__*/clean'
-python scripts/causal_cosmos3/merge_action_stats.py '/data/robotwin_processed/RoboTwin__*/clean'
+python scripts/causal_cosmos3/stats_scripts/compute_action_stats.py '/data/robotwin_processed/RoboTwin__*/clean'
+python scripts/causal_cosmos3/stats_scripts/merge_action_stats.py '/data/robotwin_processed/RoboTwin__*/clean'
 ```
 
 ### 按 root 精确计算
 
-[compute_action_stats.py](../../../scripts/causal_cosmos3/compute_action_stats.py) 依赖 NumPy 和 PyArrow。
+[compute_action_stats.py](../../../scripts/causal_cosmos3/stats_scripts/compute_action_stats.py) 依赖 NumPy 和 PyArrow。
 输入可以是 LeRobot v3 根目录、父目录、通配符或含 `lerobot_path`、`episodes` 的 JSON 清单。
 例如，若 `/data/abc/train` 下只包含训练数据，可一次处理其中所有层级的子目录。
 
 ```bash
-python scripts/causal_cosmos3/compute_action_stats.py /data/abc/train --workers 8 --resume
+python scripts/causal_cosmos3/stats_scripts/compute_action_stats.py /data/abc/train --workers 8 --resume
 ```
 
 脚本递归扫描传入的目录及通配符匹配的目录，遇到同时包含 `meta/info.json` 和 `data/` 的目录，
@@ -422,7 +422,7 @@ root 数量限制。内层 `--quantile-workers`（`QUANTILE_WORKERS`）控制每
 
 ### 按 source 合并
 
-[merge_action_stats.py](../../../scripts/causal_cosmos3/merge_action_stats.py) 只依赖 NumPy。
+[merge_action_stats.py](../../../scripts/causal_cosmos3/stats_scripts/merge_action_stats.py) 只依赖 NumPy。
 用与计算阶段相同的清单、目录或通配符定位各 root 的统计文件，也可显式传入多份单 root JSON。
 使用训练清单时还会通过文件元数据和 episode ID 校验统计结果是否匹配，目录模式直接合并已有结果。
 缺失文件、重复的单 root JSON、不同块长、不同窗口索引设置或已合并的统计量会报错。
