@@ -32,6 +32,21 @@ sources:
 清单和统计量需另行准备。训练 recipe 使用 `data.candidates.mode: frame_anchor` 和
 `data.sample.subtask_mode: task`。详见[窗口边界与检查命令](../../../../docs/data/causal_cosmos3/frame_dataset.md#限定每集的可用帧)。
 
+### ABC-130K 训练清单
+
+`standard_v3` 同时含有 train 和 val 目录，部分训练目录没有完整块。
+以下命令使用已有的训练清单 `abc_130k_train.json` 拟合统计量。清单应只包含通过质检的训练 episode。
+将训练清单和最终合并的统计文件分别填入 [abc_130k.yaml](abc_130k.yaml) 的 roots 和 statistics。
+计算脚本的 `--block` 默认为 32，须与训练设置一致。另做验证划分时先从清单中移除留出集。
+
+```bash
+python scripts/causal_cosmos3/compute_action_stats.py abc_130k_train.json \
+    --episode-window-index meta/unified_train_index.jsonl \
+    --workers 8 --resume
+python scripts/causal_cosmos3/merge_action_stats.py abc_130k_train.json \
+    --output abc_130k_xdof_abc_dual_arm_statistics.json
+```
+
 ## 型号分组与目录匹配
 
 RoboCoin 直接按任务目录前缀分组；其他数据集依据 `/mnt/obs/egodata/Pretrain` 下

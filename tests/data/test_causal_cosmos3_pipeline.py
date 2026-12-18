@@ -4039,3 +4039,309 @@ def test_weighted_frame_sources_mix_manifest_windows_and_full_episodes(tmp_path,
         lo, hi = (4, 69) if sample["source_name"] == "robot" else (0, 109)
         assert (w.window_start, w.window_stop) == (lo, hi)
         assert lo <= w.anchor - w.past <= w.anchor <= w.anchor + w.future < hi
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_standalone_block_stats(tmp_path):
+    import subprocess
+    import sys
+
+    root = tmp_path / "root"
+    (root / "meta").mkdir(parents=True)
+    (root / "data/chunk-000").mkdir(parents=True)
+    (root / "meta/info.json").write_text(json.dumps(dict(total_frames=40, total_episodes=1)))
+    (root / "meta/index.jsonl").write_text(json.dumps(dict(episode_index=0, window=[2, 38])))
+    rng = np.random.default_rng(1)
+    x, y = (rng.normal(size=(40, 55)).astype("float32") for _ in range(2))
+    mask = np.tile(np.arange(55) < 51, (40, 1))
+    x[2, 17:21] = 0
+    x[:, 52] = np.nan
+    pq.write_table(
+        pa.table(
+            dict(
+                episode_index=[0] * 40,
+                frame_index=list(range(40)),
+                state_unified=x.tolist(),
+                action_unified=y.tolist(),
+                mask_state=mask.tolist(),
+                mask_action=mask.tolist(),
+            )
+        ),
+        root / "data/chunk-000/file-000.parquet",
+        row_group_size=7,
+    )
+    output = root / "meta/causal_action_stats.json"
+    command = [
+        sys.executable,
+        str(Path(__file__).parents[2] / "scripts/causal_cosmos3/compute_action_stats.py"),
+        str(root),
+        "--episode-window-index",
+        "meta/index.jsonl",
+    ]
+    subprocess.run(command, check=True)
+    stats = json.loads(output.read_text())
+    assert stats["provenance"]["method"] == "exact"
+    assert stats["provenance"]["start_stride"] == 1
+    assert stats["provenance"]["available_blocks"] == 4
+    assert stats["provenance"]["skipped_invalid_blocks"] == 1
+    assert stats["provenance"]["blocks"] == 3
+    ids = np.arange(3, 6)[:, None] + np.arange(32)
+    raw = dict(
+        state=torch.from_numpy(np.vstack([x[ids].reshape(-1, 55), x[37]])),
+        action=torch.from_numpy(y[ids].reshape(-1, 55)),
+        state_mask=torch.from_numpy(mask[0]),
+        action_mask=torch.from_numpy(mask[0]),
+        real_action_steps=96,
+    )
+    encoded = ActionProcessor(None)(
+        raw, SimpleNamespace(actions_per_block=32, actions_per_latent=16, video_stride=4, temporal_compression=4)
+    )
+    ActionProcessor(output)
+    for name, values in (("state", encoded["states"]), ("action", encoded["action"])):
+        result = stats[name]
+        assert result["valid"] == mask[0].tolist()
+        assert result["valid_counts"][0] == len(values)
+        assert result["low"][17:21] == [-1] * 4
+        assert result["high"][24:28] == [1] * 4
+        np.testing.assert_allclose(
+            [result["q01"], result["q99"]], np.quantile(values.numpy(), [0.01, 0.99], axis=0), atol=1e-6
+        )
+    rejected = subprocess.run([*command, "--mode", "fast"], capture_output=True, text=True)
+    assert rejected.returncode == 2
+    assert "--mode" in rejected.stderr
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_discover_action_stats_roots(tmp_path):
+    from scripts.causal_cosmos3.compute_action_stats import discover_dataset_roots
+
+    first = tmp_path / "train--a" / "clean"
+    second = tmp_path / "train--b" / "nested" / "clean"
+    for root in (first, second, first / "data" / "nested", first / "videos" / "nested"):
+        (root / "meta").mkdir(parents=True)
+        (root / "meta/info.json").write_text("{}")
+        (root / "data").mkdir()
+    (tmp_path / "unrelated").mkdir()
+    assert discover_dataset_roots(tmp_path) == [first, second]
+    assert discover_dataset_roots(str(tmp_path / "train--*")) == [first, second]
+    assert discover_dataset_roots(first) == [first]
+    with pytest.raises(ValueError, match="No LeRobot datasets"):
+        discover_dataset_roots(tmp_path / "unrelated")
+    (second / "data").rmdir()
+    with pytest.raises(ValueError, match="Missing data directory"):
+        discover_dataset_roots(tmp_path)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_parallel_action_stats_launchers(tmp_path):
+    import os
+    import subprocess
+    import sys
+
+    scripts = Path(__file__).parents[2] / "scripts/causal_cosmos3"
+    root = tmp_path / "data set"
+    (root / "meta").mkdir(parents=True)
+    (root / "data/chunk-000").mkdir(parents=True)
+    (root / "meta/info.json").write_text(json.dumps(dict(total_frames=101, total_episodes=1)))
+    # Three constant-mask spans. Windows crossing either boundary must be rejected.
+    mask = np.zeros((101, 55), dtype=bool)
+    mask[:, 0] = True
+    mask[33:68, 1] = True
+    state = np.arange(101, dtype=np.float32)[:, None] * mask
+    pq.write_table(
+        pa.table(
+            dict(
+                episode_index=[0] * 101,
+                frame_index=list(range(101)),
+                state_unified=state.tolist(),
+                action_unified=(state + 1).tolist(),
+                mask_state=mask.tolist(),
+                mask_action=mask.tolist(),
+            )
+        ),
+        root / "data/chunk-000/file-000.parquet",
+    )
+    results = []
+    for threads in (1, 4):
+        output = root / "meta/merged_action_stats.json"
+        env = dict(
+            PATH=os.environ["PATH"],
+            PYTHON_BIN=sys.executable,
+            INPUT=str(root),
+            RESUME="0",
+            QUANTILE_WORKERS=str(threads),
+        )
+        subprocess.run(["bash", scripts / "compute_action_stats.sh"], cwd=tmp_path, env=env, check=True)
+        subprocess.run(["bash", scripts / "merge_action_stats.sh"], cwd=tmp_path, env=env, check=True)
+        results.append((output.read_bytes(), (root / "meta/causal_action_stats.json").read_bytes()))
+    assert results[0] == results[1]
+    assert list(tmp_path.iterdir()) == [root]
+    assert {p.name for p in (root / "meta").iterdir()} == {
+        "info.json",
+        "causal_action_stats.json",
+        "merged_action_stats.json",
+    }
+    stats = json.loads(results[0][0])
+    assert stats["provenance"]["skipped_invalid_blocks"] == 64
+    assert stats["state"]["valid_counts"][:2] == [5, 3]
+    assert stats["action"]["valid_counts"][:2] == [160, 96]
+    assert stats["state"]["mean"][0] == np.mean([0, 33, 34, 35, 68])
+    assert stats["action"]["mean"][:2] == [16.5, 16.5]
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_merge_root_action_stats(tmp_path):
+    import subprocess
+    import sys
+
+    from scripts.causal_cosmos3.merge_action_stats import merge
+
+    scripts = Path(__file__).parents[2] / "scripts/causal_cosmos3"
+    manifest = tmp_path / "manifest.json"
+    records = []
+    for task, length, value in [("a", 33, 2), ("b", 35, 10), ("empty", 32, 100)]:
+        root = tmp_path / task / "clean"
+        (root / "meta").mkdir(parents=True)
+        (root / "data/chunk-000").mkdir(parents=True)
+        (root / "meta/info.json").write_text(json.dumps(dict(total_frames=length, total_episodes=1)))
+        state = np.zeros((length, 55), dtype=np.float32)
+        mask = np.zeros_like(state, dtype=bool)
+        mask[:, [0, 17, 18, 19, 20]] = True
+        mask[:, 1] = task == "b"
+        state[:, 20] = 1
+        state[:, 0] = value
+        action = state.copy()
+        action[:, :2] += value
+        action[0, 0] += 1
+        pq.write_table(
+            pa.table(
+                dict(
+                    episode_index=[0] * length,
+                    frame_index=list(range(length)),
+                    state_unified=state.tolist(),
+                    action_unified=action.tolist(),
+                    mask_state=mask.tolist(),
+                    mask_action=mask.tolist(),
+                )
+            ),
+            root / "data/chunk-000/file-000.parquet",
+        )
+        records.append(dict(lerobot_path=str(root), episodes=[0]))
+    manifest.write_text(json.dumps(records))
+    compute = [sys.executable, str(scripts / "compute_action_stats.py"), str(tmp_path)]
+    options = ["--workers", "2"]
+    paths = [Path(record["lerobot_path"]) / "meta/causal_action_stats.json" for record in records]
+    conflict = subprocess.run([*compute, str(manifest), *options], capture_output=True, text=True)
+    assert conflict.returncode == 2
+    assert "both directory and episode manifest" in conflict.stderr
+    assert not any(p.exists() for p in paths)
+    before = set(tmp_path.rglob("*"))
+    subprocess.run([*compute, str(tmp_path / "a" / "clean"), *options], check=True)
+    assert set(tmp_path.rglob("*")) - before == set(paths)
+    assert [json.loads(p.read_text())["provenance"]["blocks"] for p in paths] == [1, 3, 0]
+    originals = [p.read_bytes() for p in paths]
+    paths[0].unlink()
+    with pytest.raises(ValueError, match="Missing root statistics"):
+        merge([tmp_path])
+    paths[1].write_text('{"provenance":')
+    resumed = subprocess.run([*compute, *options, "--resume"], check=True, text=True, capture_output=True)
+    assert resumed.stdout.count("reused ") == 1
+    assert [p.read_bytes() for p in paths] == originals
+
+    merged = tmp_path / "merged_action_stats.json"
+    subprocess.run([sys.executable, str(scripts / "merge_action_stats.py"), str(tmp_path)], check=True)
+    ActionProcessor(merged)
+    result = json.loads(merged.read_text())
+    assert result["provenance"]["method"] == "root_quantile_envelope"
+    assert result["provenance"]["blocks"] == 4
+    assert result["provenance"]["discovered_roots"] == 3
+    assert merge([str(tmp_path / "*" / "clean")]) == result
+    for field, steps in [("state", 1), ("action", 32)]:
+        stats = result[field]
+        assert stats["count"] == [4 * steps]
+        assert stats["valid_counts"][:3] == [4 * steps, 3 * steps, 0]
+        assert stats["valid"][:3] == [True, True, False]
+        assert stats["low"][17:21] == [-1.0] * 4
+        assert stats["high"][17:21] == [1.0] * 4
+        a = np.full(steps, 2.0)
+        b = np.full(3 * steps, 10.0)
+        if field == "action":
+            a[0] += 1
+            b[0] += 1
+            assert stats["low"][1] == stats["high"][1] == 10
+        all_values = np.concatenate([a, b])
+        for key in ("min", "max", "mean", "std"):
+            assert stats[key][0] == pytest.approx(getattr(all_values, key)())
+        assert stats["low"][0] == stats["q01"][0] == pytest.approx(np.quantile(a, 0.01))
+        assert stats["high"][0] == stats["q99"][0] == pytest.approx(np.quantile(b, 0.99))
+
+    with pytest.raises(ValueError, match="Duplicate root"):
+        merge([paths[0], paths[0]])
+    with pytest.raises(ValueError, match="exact unified55"):
+        merge([merged])
+    with pytest.raises(ValueError, match="No valid blocks"):
+        merge([paths[2]])
+    incompatible = json.loads(paths[1].read_text())
+    incompatible["provenance"]["geometry"]["actions_per_block"] = 16
+    paths[1].write_text(json.dumps(incompatible))
+    with pytest.raises(ValueError, match="Incompatible geometry"):
+        merge(paths)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_abc_manifest_matches_standalone_stats(tmp_path):
+    import subprocess
+    import sys
+
+    scripts = Path(__file__).parents[2] / "scripts/causal_cosmos3"
+    root = tmp_path / "train--good"
+    (root / "meta").mkdir(parents=True)
+    (root / "meta/info.json").write_text(json.dumps(dict(total_frames=98, total_episodes=3)))
+    rows = [dict(episode_index=i, window=[0, n]) for i, n in enumerate([33, 33, 32])]
+    (root / "meta/unified_train_index.jsonl").write_text("\n".join(map(json.dumps, rows)))
+    (root / "data/chunk-000").mkdir(parents=True)
+    state = np.zeros((98, 55))
+    state[33:, 0] = 99
+    mask = np.zeros_like(state, dtype=bool)
+    mask[:, 0] = True
+    pq.write_table(
+        pa.table(
+            dict(
+                episode_index=np.repeat([0, 1, 2], [33, 33, 32]),
+                frame_index=[*range(33), *range(33), *range(32)],
+                state_unified=state.tolist(),
+                action_unified=state.tolist(),
+                mask_state=mask.tolist(),
+                mask_action=mask.tolist(),
+            )
+        ),
+        root / "data/chunk-000/file-000.parquet",
+    )
+    manifest = tmp_path / "manifest.json"
+    manifest.write_text(json.dumps([dict(lerobot_path=str(root.resolve()), episodes=[0])]))
+    command = [
+        sys.executable,
+        str(scripts / "compute_action_stats.py"),
+        str(manifest),
+        "--episode-window-index",
+        "meta/unified_train_index.jsonl",
+        "--resume",
+    ]
+    subprocess.run(command, check=True)
+    meta_path = root / "meta/causal_action_stats.json"
+    stats = json.loads(meta_path.read_text())
+    assert stats["state"]["max"][0] == 0
+    assert stats["provenance"]["blocks"] == 1
+    assert stats["provenance"]["frames"] == 33
+
+    merged = tmp_path / "merged.json"
+    merge_command = [sys.executable, str(scripts / "merge_action_stats.py"), str(manifest), "--output", str(merged)]
+    subprocess.run(merge_command, check=True)
+    assert json.loads(merged.read_text())["state"]["max"][0] == 0
+    manifest.write_text(json.dumps([dict(lerobot_path=str(root.resolve()), episodes=[1])]))
+    rejected = subprocess.run(merge_command, text=True, capture_output=True)
+    assert rejected.returncode == 2
+    assert "selected episodes" in rejected.stderr
+    subprocess.run(command, check=True)
+    subprocess.run(merge_command, check=True)
+    assert json.loads(merged.read_text())["state"]["max"][0] == 99

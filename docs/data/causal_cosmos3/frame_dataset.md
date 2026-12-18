@@ -346,3 +346,93 @@ assert indices.action_indices.tolist() == list(range(128))
 该底层入口保留供显式调用；当前 frame Dataset 的三种 subtask_mode 均不启用 subtask 边界检查。训练读取和验证筛选都仅按 task 选窗，subtask_single 在选窗后按连续段覆盖的视频采样点投票，选中 -1 回退 task。
 
 现有 [CPU 测试](../../../tests/data/test_causal_cosmos3_frame_dataset.py) 覆盖扩展顺序、task 边界、末端回退、末帧起点、无效短样本、不同块跨度/stride、state 目标 offset 和纯视频采集。Dataset 测试覆盖实际读取、caption、RNG 恢复、validation 确定性及有限 epoch。
+
+## 离线拟合统一 55 维统计量
+
+每个 source 单独运行两步。先为每个 LeRobot root 计算一份精确统计量，再合并同一 source 的 JSON。
+
+### 用 Shell 启动
+
+在 [计算脚本](../../../scripts/causal_cosmos3/compute_action_stats.sh#L7) 和
+[合并脚本](../../../scripts/causal_cosmos3/merge_action_stats.sh#L7) 开头设置相同的 `DEFAULT_INPUT`，
+或用环境变量 `INPUT` 指定同一份训练清单或目录。每次只处理一个 source。
+手动修改脚本后无参数运行时，G6 保留默认的 `DEFAULT_WINDOW_INDEX="meta/unified_train_index.jsonl"`，
+整集统计时改为 `""`。使用环境变量或命令行传入数据时，请单独指定窗口索引，省略时统计整集。
+
+```bash
+export INPUT=/path/to/abc_130k_train.json
+export EPISODE_WINDOW_INDEX=meta/unified_train_index.jsonl
+export WORKERS=8 QUANTILE_WORKERS=4
+
+bash scripts/causal_cosmos3/compute_action_stats.sh
+bash scripts/causal_cosmos3/merge_action_stats.sh
+```
+
+Shell 默认使用 `BLOCK=32`、`WORKERS=32`、`QUANTILE_WORKERS=4`、`RESUME=1`。
+设 `RESUME=0` 强制重算。可用 `PYTHON_BIN` 指定装有 NumPy 和 PyArrow 的解释器，
+用 `OUTPUT` 指定合并后的单个文件路径。
+
+### 直接用 Python 启动
+
+```bash
+python scripts/causal_cosmos3/compute_action_stats.py abc_130k_train.json \
+    --episode-window-index meta/unified_train_index.jsonl --block 32 --workers 8 --resume
+python scripts/causal_cosmos3/merge_action_stats.py abc_130k_train.json --output abc_statistics.json
+
+python scripts/causal_cosmos3/compute_action_stats.py '/data/robotwin_processed/RoboTwin__*/clean'
+python scripts/causal_cosmos3/merge_action_stats.py '/data/robotwin_processed/RoboTwin__*/clean'
+```
+
+### 按 root 精确计算
+
+[compute_action_stats.py](../../../scripts/causal_cosmos3/compute_action_stats.py) 依赖 NumPy 和 PyArrow。
+输入可以是 LeRobot v3 根目录、父目录、通配符或含 `lerobot_path`、`episodes` 的 JSON 清单。
+例如，若 `/data/abc/train` 下只包含训练数据，可一次处理其中所有层级的子目录。
+
+```bash
+python scripts/causal_cosmos3/compute_action_stats.py /data/abc/train --workers 8 --resume
+```
+
+脚本递归扫描传入的目录及通配符匹配的目录，遇到同时包含 `meta/info.json` 和 `data/` 的目录，
+就将其作为独立 root 并停止向下查找。多个目录命中同一 root 只计算一次。发现 `meta/info.json`
+却缺少 `data/`、整个输入路径或模式下找不到 root、目录和清单选中同一 root 时，脚本会在计算前报错。
+
+目录模式会处理每个 root 的全部 episode，包括验证集。脚本不解析训练 YAML，不自动划分验证集。
+训练和验证数据混放时，请用通配符限定训练目录，或用清单指定训练 episode。使用质检窗口时显式指定
+`--episode-window-index`，每个入选 episode 须有唯一的半开窗口记录。
+每集须位于单个 Parquet 文件，帧号从 0 连续递增。固定读取 `state_unified`、`action_unified`、
+`mask_state`、`mask_action`，目标偏移为 0，不支持从下一帧 state 派生目标。
+
+每个完整单块起点等权，默认 32 步加末端观测。使用其他块长时传入 `--block`。
+跨块重叠按各自锚点重新编码，不模拟多块选窗带来的重复权重。掩码变化、有效维非有限或零四元数的块计入
+`skipped_invalid_blocks`。标量按块首状态求差，手和夹爪保留绝对值，旋转用 xyzw 相对四元数。
+每个 root 独立计算各维有效计数、极值、均值、总体标准差及线性分位数。
+现有两层并行。外层 `--workers`（`WORKERS`）按 root 分配进程，默认最多 32 个，受 CPU 数量和
+root 数量限制。内层 `--quantile-workers`（`QUANTILE_WORKERS`）控制每个进程并行统计的维度数，
+默认按 CPU 数和实际进程数分配 1 至 4 个线程。单 root 的读取与编码在一个进程内完成。
+每个进程在内存中按有效维度累积 float32 样本，直接在对应缓冲区上计算精确分位数。
+每百万个有效块的样本约占 3.7 GB（state 和 action 各 28 个有效维度、每块 32 步）。
+峰值还包括缓冲区扩容、Parquet 表和计算开销。多个 root 并行时内存占用叠加，可调低
+`--workers`。单个超大 root 本身也必须能放入内存。
+
+每个 root 只写入 `<root>/meta/causal_action_stats.json`，要求原始目录可写。
+新的统计结果会覆盖同名文件，原始 `meta/stats.json` 保持不变。训练按 root 读取时可配置
+`statistics: "{root}/meta/causal_action_stats.json"`。中断后可用 `--resume` 重跑，复用入选 ID、
+块长、路径、源文件大小和修改时间均匹配的结果。若修改数据时保留了大小和时间戳，请强制重算。
+
+### 按 source 合并
+
+[merge_action_stats.py](../../../scripts/causal_cosmos3/merge_action_stats.py) 只依赖 NumPy。
+用与计算阶段相同的清单、目录或通配符定位各 root 的统计文件，也可显式传入多份单 root JSON。
+使用训练清单时还会通过文件元数据和 episode ID 校验统计结果是否匹配，目录模式直接合并已有结果。
+缺失文件、重复的单 root JSON、不同块长、不同窗口索引设置或已合并的统计量会报错。
+没有有效块的 root 保留零计数，所有输入都没有有效块时会报错。
+默认将 `merged_action_stats.json` 写到多个 root 的共同父目录，单 root 时写到其 `meta/` 下。
+也可用 `--output` 显式指定合并文件名。
+
+State 和 action 各自按维度合并。无效通道不参与计算，均值和总体方差按每维 `valid_counts`
+加权，并计入各 root 之间的均值差。极值取全局最小值和最大值。
+合并文件的 `q01` 取各有效 root 的最小 q01，`q99` 取最大 q99。
+这两个值描述各 root 的分位数包络，与合并原始数值重算全局分位数的定义不同。
+`provenance.method` 标为 `root_quantile_envelope`。训练读取 `low/high`，有效四元数维固定为
+[-1, 1]，其他有效维使用上述包络。将合并文件填入对应 source 的 `statistics`。
