@@ -224,6 +224,8 @@ data:
 
 默认读取 t 的 `task_index → meta/tasks.parquet(task_index, task)`。info 声明 `subtask_index/subtask_id` 时，查 `meta/subtasks.parquet(subtask_index, subtask)`；没有 subtask 列或显式关闭时使用 task 文本。task_id 和 subtask_ids 直接转换为整数，均在当前数据根目录内按 ID 查表；subtask -1 表示缺失标注，其他未知 ID 报错，0 是有效 ID。`FrameLabelConfig` 支持配置列名和文本表，不再提供 task/subtask 的 episode 作用域配置。
 
+加载 subtask 表时，仅跳过最后一条记录中的空字符串 `""`，兼容 `standard_v3` 的占位符。若逐帧数据引用该占位 ID，仍按未知 ID 报错。中间的空字符串、纯空白文本、重复 ID 和空 task 文本仍会触发校验错误。
+
 JSONL 可以作为 ID→文本定义表，配置 `subtask_records_key` 等字段即可；新类不根据起止区间判断当前 subtask。只有区间标注的旧数据使用旧数据类。
 
 采样和文本统一由 DiT 配置的 `data.sample.subtask_mode` 决定：

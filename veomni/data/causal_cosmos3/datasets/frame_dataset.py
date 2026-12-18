@@ -209,12 +209,18 @@ class LeRobotFrameDataset(Dataset, ABC):
                         yield from batch.to_pylist()
 
         texts = {}
-        for row in records():
+        rows = records()
+        for row in rows:
             label, text = row[id_column], row[text_column]
-            if type(label) is not int or not isinstance(text, str) or not text.strip():
+            if type(label) is not int or not isinstance(text, str):
                 raise ValueError(f"{path}: invalid {kind} ID/text")
             if label in texts:
                 raise ValueError(f"{path}: duplicate {kind} ID {label}")
+            # standard_v3 在 subtask 表末尾追加空字符串，供 iloc[-1] 读取缺失标注。
+            if not text.strip():
+                if kind == "subtask" and text == "" and next(rows, None) is None:
+                    break
+                raise ValueError(f"{path}: invalid {kind} ID/text")
             texts[label] = text
         return texts
 

@@ -460,6 +460,35 @@ def test_one_projected_read_anchor_labels_and_output_ownership(root, monkeypatch
     assert ds.read_sample(2)["state"][8, 0] == 110
 
 
+@pytest.mark.parametrize("texts", [[""], ["first", "second", ""]])
+def test_trailing_empty_subtask_is_not_a_label(root, texts):
+    ids = list(range(len(texts)))
+    pq.write_table(pa.table(dict(subtask_index=ids, subtask=texts)), root / "meta/subtasks.parquet")
+    ds = dataset(root)
+    assert ds.subtask_texts == dict(enumerate(texts[:-1]))
+    assert ds._caption(0, [-1, -1], [0]) == ("full task", 0, None, "task")
+    with pytest.raises(ValueError, match="Unknown subtask ID"):
+        ds._validate_label_ids(0, [ids[-1]])
+
+
+@pytest.mark.parametrize(
+    "kind,ids,texts",
+    [
+        ("subtask", [0, 1, 2], ["first", "", "last"]),
+        ("subtask", [0, 1], ["", ""]),
+        ("subtask", [0, 1], ["first", "  "]),
+        ("subtask", [0, 1], ["first", None]),
+        ("subtask", [0, 0], ["first", ""]),
+        ("task", [0, 1], ["full task", ""]),
+    ],
+)
+def test_invalid_label_table_still_rejected(root, kind, ids, texts):
+    table = pa.table({f"{kind}_index": ids, kind: texts})
+    pq.write_table(table, root / f"meta/{kind}s.parquet", row_group_size=1)
+    with pytest.raises(ValueError, match=f"(invalid|duplicate) {kind} ID"):
+        dataset(root)
+
+
 @pytest.mark.parametrize("subtask_id", [-2, 99])
 def test_unknown_subtask_id(root, subtask_id):
     rewrite_labels(root, [subtask_id] * 11)
