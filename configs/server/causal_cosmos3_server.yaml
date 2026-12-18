@@ -24,7 +24,7 @@ geometry:
   patch_size: 2
 source:
   name: online
-  resolution: '256'
+  resolution: '256'  # '256' (default) or '480'; match training resolution, override via --resolution.
   viewpoint: concat_view
 # If masks differ across statistics sources, supply --adapter-config; never use
 # the union of statistics.valid as the adapter mask. Default arm DOFs are 6/6.
@@ -36,7 +36,7 @@ sampling:
   kv_cache: false
   # Full-window VAE re-encoding over stride-aligned frames from the RGB ring buffer.
   steps: 20
-  shift: 1.0
+  shift: 1.0  # Flow-matching UniPC timestep shift (>0; e.g. 1.0 default, or 3.0/5.0 for 480); override via --shift.
   guidance: 1.0
   guidance_interval: null
   normalize_cfg: false

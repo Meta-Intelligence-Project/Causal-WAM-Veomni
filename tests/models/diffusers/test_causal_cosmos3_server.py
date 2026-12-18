@@ -502,8 +502,72 @@ def test_server_cli_preserves_checkpoint_loader_and_overrides(monkeypatch):
     module.main()
     assert loaded[0][0] == "RUN/checkpoints/global_step_1"
     assert loaded[0][1]["model_config"] == "trained.json"
+    assert loaded[0][1]["source"]["resolution"] == "256"
+    assert loaded[0][1]["sampling"]["shift"] == 1.0
     assert served[0].max_blocks == 2 and served[0].receding_horizon == 16 and served[0].fps == 60
     assert served[0].rgb_buffer_capacity == 33
+
+
+@pytest.mark.parametrize("bad_shift", ["0", "-1", "nan"])
+def test_server_cli_resolution_and_shift_overrides(monkeypatch, bad_shift):
+    from tasks.client_server.server import server as module
+
+    config = Path(__file__).resolve().parents[3] / "configs/server/causal_cosmos3_server.yaml"
+    monkeypatch.delenv("WORLD_SIZE", raising=False)
+    loaded = []
+
+    def load(checkpoint, options):
+        loaded.append((checkpoint, options))
+        return serving_session().pipe
+
+    @contextmanager
+    def server(session, **kwargs):
+        yield SimpleNamespace(
+            socket=SimpleNamespace(getsockname=lambda: ("127.0.0.1", 8000)), serve_forever=lambda: None
+        )
+
+    monkeypatch.setattr(CausalCosmos3Pipeline, "from_pretrained", load)
+    monkeypatch.setattr(module, "create_server", server)
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "server",
+            "--config",
+            str(config),
+            "--checkpoint",
+            "RUN/checkpoints/global_step_1",
+            "--device",
+            "cpu",
+            "--resolution",
+            "480",
+            "--shift",
+            "5.0",
+        ],
+    )
+    module.main()
+    assert loaded[0][1]["source"]["resolution"] == "480"
+    assert loaded[0][1]["sampling"]["shift"] == 5.0
+
+    loaded.clear()
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        [
+            "server",
+            "--config",
+            str(config),
+            "--checkpoint",
+            "RUN/checkpoints/global_step_1",
+            "--device",
+            "cpu",
+            "--shift",
+            bad_shift,
+        ],
+    )
+    with pytest.raises(ValueError, match="shift must be finite and positive"):
+        module.main()
+    assert not loaded
 
 
 def test_websocket_boundary_errors_single_client_and_reconnect(sampled):

@@ -138,6 +138,16 @@ def parser():
         type=int,
         help="Executed action steps per inference call (1..actions_per_block); default actions_per_block",
     )
+    p.add_argument(
+        "--resolution",
+        choices=("256", "480"),
+        help="Input resolution bucket matching training ('256' or '480'); overrides source.resolution",
+    )
+    p.add_argument(
+        "--shift",
+        type=float,
+        help="Positive UniPC flow-matching timestep shift; overrides sampling.shift",
+    )
     p.add_argument("--seed", type=int)
     return p
 
@@ -168,6 +178,12 @@ def main():
     for name in ("device", "dtype", "attention_backend", "statistics", "fps", "model_config"):
         if getattr(args, name) is not None:
             config[name] = getattr(args, name)
+    if args.resolution is not None:
+        config.setdefault("source", {})["resolution"] = args.resolution
+    if args.shift is not None:
+        if not math.isfinite(args.shift) or args.shift <= 0:
+            raise ValueError("shift must be finite and positive")
+        config.setdefault("sampling", {})["shift"] = args.shift
     for name in ("steps", "seed"):
         value = getattr(args, name)
         if value is not None:
@@ -185,10 +201,13 @@ def main():
             "Set fps in this YAML or pass --fps matching the training-aligned action/control rate."
         )
     logger.info(
-        "Inference fps=%s, max_blocks=%s, receding_horizon=%s, sliding-window VAE, non-KV Transformer",
+        "Inference fps=%s, max_blocks=%s, receding_horizon=%s, resolution=%s, shift=%s, "
+        "sliding-window VAE, non-KV Transformer",
         fps,
         max_blocks,
         receding_horizon if receding_horizon is not None else "default",
+        config.get("source", {}).get("resolution", "256"),
+        config.get("sampling", {}).get("shift", 1.0),
     )
     import torch
 

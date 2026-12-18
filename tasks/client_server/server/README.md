@@ -47,7 +47,9 @@ bash scripts/causal_cosmos3/inference_scripts/serve_action.sh \
   --device npu:0 \
   --host 0.0.0.0 \
   --port 8000 \
-  --receding-horizon 16
+  --receding-horizon 16 \
+  --resolution 256 \
+  --shift 1.0  # 480 模型改传 --resolution 480（可对比 --shift 1.0 / 3.0 / 5.0）
 ```
 
 也可直接通过 Python 模块启动（需确保 `PYTHONPATH` 包含仓库根目录）：
@@ -60,7 +62,9 @@ PYTHONPATH=. python -m tasks.client_server.server.server \
   --device npu:0 \
   --host 0.0.0.0 \
   --port 8000 \
-  --receding-horizon 16
+  --receding-horizon 16 \
+  --resolution 256 \
+  --shift 1.0
 ```
 
 当终端打印如下日志时，表示权重加载完毕并开始监听请求：
@@ -88,8 +92,16 @@ Causal inference listening on ws://0.0.0.0:8000
 | `--max-blocks` | 否 | YAML `max_blocks`（`4`） | 滑窗最大块数，需匹配训练时的 `candidates.max_blocks` |
 | `--receding-horizon` | 否 | YAML `receding_horizon`（默认 `actions_per_block=32`） | 每次推理要求客户端执行的步数（`1..actions_per_block`） |
 | `--fps` | 否 | YAML `fps`（`30.0`） | 与训练对齐的控制频率（video subsampling 前） |
+| `--resolution` | 否 | YAML `source.resolution`（`'256'`） | 输入分辨率桶（`'256'` 或 `'480'`），需与训练分辨率一致 |
 | `--steps` | 否 | YAML `sampling.steps`（`20`） | 扩散去噪步数 |
+| `--shift` | 否 | YAML `sampling.shift`（`1.0`） | Flow-Matching UniPC 去噪时间步偏移（须为正数）；`256` 模型默认 `1.0`，`480` 模型（训练 `shift=5`）可先用 `1.0` 或尝试 `3.0` / `5.0` 对比 |
 | `--seed` | 否 | YAML `sampling.seed`（`42`） | 随机种子 |
+
+#### 480 分辨率启动与 `shift` 说明
+
+- **切换到 480 模型**：无需复制 YAML，启动时直接在命令行追加 `--resolution 480` 即可覆盖默认的 `'256'`（或修改 `configs/server/causal_cosmos3_server.yaml` 中的 `source.resolution`）。
+- **`--shift` 设置与作用**：推理端支持直接传 `--shift <值>`（或修改 `causal_cosmos3_server.yaml` 中的 `sampling.shift`）。`shift` 按 $\sigma' = \frac{s \cdot t}{1 + (s - 1)t}$ 重映射 UniPC 采样时间步，`shift > 1` 会把更多去噪步分配到高噪声区间（`480` 训练时噪声偏移为 `5`）；动作策略在 `shift=1.0` 下通常也能稳定执行，建议先测默认 `1.0`，再视需要 A/B 对比 `--shift 3.0` / `--shift 5.0`。
+- **480 并发提示**：`480` 下单进程显存与单次去噪耗时明显增大，910B3（64 GB）建议单卡最多并发 1–2 个 server 进程。
 
 ---
 
@@ -124,6 +136,9 @@ Causal inference listening on ws://0.0.0.0:8000
 ```bash
 CKPT=/path/to/checkpoint_dir
 STATS=/path/to/training_action_stats.json
+RESOLUTION=256   # 256 或 480（需与训练分辨率一致）
+SHIFT=1.0        # 256 默认 1.0；480 可先用 1.0 或尝试 3.0 / 5.0
+RECEDING_HORIZON=16
 BASE_PORT=8000
 LOG_DIR=./server_logs
 STARTUP_TIMEOUT=300
@@ -147,7 +162,9 @@ for i in "${!CARDS[@]}"; do
     --device npu:0 \
     --host 0.0.0.0 \
     --port "$port" \
-    --receding-horizon 16 \
+    --receding-horizon "$RECEDING_HORIZON" \
+    --resolution "$RESOLUTION" \
+    --shift "$SHIFT" \
     > "$log_file" 2>&1 &
   pid=$!
   PORTS+=("$port")
