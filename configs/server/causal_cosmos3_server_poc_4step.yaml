@@ -3,6 +3,7 @@
 # the distilled checkpoint's config.json (or can be overridden here).
 device: cuda:0
 task: policy
+max_blocks: 4  # Match training candidates.max_blocks; 4 x 32 = 128 executed steps per segment.
 dtype: bfloat16
 attention_backend: grouped
 ops_implementation:
@@ -43,7 +44,6 @@ source:
 sampling:
   observation_mode: streaming
   kv_cache: true
-  history: 32
   steps: 4
   residual_reuse_full_steps: null  # Disabled for 4-step distilled inference.
   shift: 5.0

@@ -2,6 +2,7 @@
 # Save the matching trained config.json inside the checkpoint directory for both DCP and HF weights.
 device: cuda:0
 task: policy
+max_blocks: 4  # Match training candidates.max_blocks; 4 x 32 = 128 executed steps per segment.
 dtype: bfloat16
 attention_backend: grouped
 # Portable CUDA ops; BF16 rounding can differ from the Ascend training kernels.
@@ -11,7 +12,7 @@ ops_implementation:
   rms_norm_implementation: eager
 tokenizer: /home/agilex/models/causal-cosmos/ckpts/shared_assets/Cosmos3-Edge/text_tokenizer
 vae: pretrains/Wan2.2-TI2V-5B-Diffusers/vae
-statistics: ckpts/pick_up_cable_finetune_50_percent_frame_window/stats.json
+statistics: ckpts/1230poc_posttrain_joint_mode_action_prefix/stats.json
 # Actual action/control FPS after dataset alignment, before video subsampling.
 fps: 30.0
 base_fps: 24.0
@@ -23,7 +24,7 @@ geometry:
   spatial_compression: 16
   patch_size: 2
 source:
-  name: pick_up_cable
+  name: 1230poc
   resolution: '480'
   viewpoint: concat_view
   npz_robot: piper
@@ -44,7 +45,6 @@ source:
 sampling:
   observation_mode: streaming  # Independent of kv_cache; window re-encodes the input window.
   kv_cache: true  # Session-owned text/video KV persists across real feedback requests.
-  history: 32
   steps: 10
   residual_reuse_full_steps: [0, 3, 6, 9]  # Zero-based decoder refresh steps; null disables reuse.
   shift: 5.0

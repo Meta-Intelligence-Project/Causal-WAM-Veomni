@@ -848,3 +848,50 @@ def test_server_cache_switch_keeps_observations_noise_and_outputs_aligned(task, 
     finally:
         for handle in handles:
             handle.remove()
+
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_segmented_max_blocks_reset_matches_preencoded_and_direct(cached):
+    policy = policy_fixture(history=32, cached=cached, task="policy", observation_mode="streaming", real_model=True)
+    session = CausalInferenceSession(policy.pipe, fps=30, task="policy", max_blocks=2)
+    session._compose = policy._compose
+    assert session.metadata["max_blocks"] == 2
+    assert session.metadata["history_latents"] == 3  # 1 + (2 - 1) * 2
+
+    actions = []
+    for preencode in (False, True):
+        session.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
+        outputs = []
+        r0 = session.infer(observation(0))
+        assert (r0["revision"], r0["segment_block"], r0["segment_start_step"], r0["context_reset"]) == (1, 0, 0, False)
+        outputs.append(r0["action"]["joint"])
+
+        for step, expected in (
+            (32, (2, 1, 0, False)),
+            (64, (3, 0, 64, True)),
+            (96, (4, 1, 64, False)),
+            (128, (5, 0, 128, True)),
+        ):
+            feedback = observation(step)
+            if preencode:
+                for start in (0, 16):
+                    ack = session.infer(
+                        dict(
+                            observe_only=True,
+                            obs=feedback["obs"][start : start + 16],
+                            observation_step=step - 32 + start + 16,
+                        )
+                    )
+                    assert ack["observed"] and ack["pending_steps"] == start + 16
+                if expected[3]:
+                    # Resetting blocks skip VAE preencoding and keep the latest frame.
+                    assert not session.pending_latents
+                    assert session.pending_frame[0, 0, 0, 0].item() == step
+                feedback.pop("obs")
+            res = session.infer(feedback)
+            assert (res["revision"], res["segment_block"], res["segment_start_step"], res["context_reset"]) == expected
+            assert session.observations.revision == expected[1] + 1
+            outputs.append(res["action"]["joint"])
+        actions.append(np.concatenate(outputs))
+    np.testing.assert_array_equal(*actions)
+

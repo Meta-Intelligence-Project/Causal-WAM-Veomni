@@ -2,6 +2,7 @@
 # Save the matching trained config.json inside the checkpoint directory for both DCP and HF weights.
 device: npu:0
 task: policy
+max_blocks: 4  # Match training candidates.max_blocks; 4 x 32 = 128 executed steps per segment.
 dtype: bfloat16
 attention_backend: npu_tnd
 ops_implementation:
@@ -33,10 +34,9 @@ adapter:
 sampling:
   observation_mode: streaming  # Independent of kv_cache; window re-encodes the input window.
   kv_cache: true  # Session-owned text/video KV persists across real feedback requests.
-  history: 32
   steps: 10
   residual_reuse_full_steps: [0, 3, 6, 9]  # Zero-based decoder refresh steps; null disables reuse.
-  shift: 1.0
+  shift: 5.0
   guidance: 1.0
   guidance_interval: null
   normalize_cfg: false

@@ -60,18 +60,23 @@ def build_adapter(pipe):
 class CausalInferenceSession:
     """One session per connection, with full-block real camera/state feedback."""
 
-    def __init__(self, pipe, *, fps, adapter=None, task="policy"):
+    def __init__(self, pipe, *, fps, adapter=None, task="policy", max_blocks=None):
         validate_rollout_task(task)
+        if max_blocks is not None and (type(max_blocks) is not int or max_blocks < 1):
+            raise ValueError("max_blocks must be None or a positive integer matching training candidates.max_blocks")
         self.task = task
         if not math.isfinite(fps) or fps <= 0:
             raise ValueError("Action/control FPS must be finite and positive")
         if pipe.source.get("viewpoint", "concat_view") != "concat_view":
             raise ValueError("Online inference serving requires concat_view")
-        self.pipe, self.fps = pipe, float(fps)
+        self.pipe, self.fps, self.max_blocks = pipe, float(fps), max_blocks
         self.adapter = adapter or build_adapter(pipe)
         self.size = pipe.geometry.actions_per_block
         latent_block = self.size // pipe.geometry.actions_per_latent
-        self.history_limit = 1 + math.ceil(pipe.history / latent_block) * self.size // pipe.geometry.video_stride
+        self.history_latents = (
+            min(pipe.history, 1 + (max_blocks - 1) * latent_block) if max_blocks is not None else pipe.history
+        )
+        self.history_limit = 1 + math.ceil(self.history_latents / latent_block) * self.size // pipe.geometry.video_stride
         self.reset()
 
     @property
@@ -95,14 +100,22 @@ class CausalInferenceSession:
             video_decode_mode="whole_sequence",
             prediction_video_fps=self.fps / self.pipe.geometry.video_stride,
             camera_keys=list(CAMERA_KEYS),
-            history_latents=self.pipe.history,
+            history_latents=self.history_latents,
+            max_blocks=self.max_blocks,
             **self.adapter.metadata,
         )
 
-    def reset(self):
+    def _reset_segment(self, start_step=0):
+        """Reset VAE stream, KV cache, and local RoPE positions while keeping global episode state."""
         self.observations = ObservationSequence(self.pipe) if self.pipe.observation_mode == "streaming" else None
         self.kv_caches = self.observations.caches if self.observations is not None else {}
-        self.prompt = self.control_mode = self.history = self.camera_shapes = None
+        self.history = None
+        self.segment_block = 0
+        self.segment_start_step = start_step
+
+    def reset(self):
+        self._reset_segment(0)
+        self.prompt = self.control_mode = self.camera_shapes = None
         self.revision = self.observation_step = 0
         self.needs_reset = self.record_video = False
         self.video_latents = []
@@ -124,16 +137,21 @@ class CausalInferenceSession:
             raise ValueError(f"Observations require complete groups of {group} control steps")
         cameras, shapes = self._observation_cameras(request, count)
         pixels = self._compose(cameras)
-        try:
-            latent = self.observations.encoder.encode(pixels)
-        except Exception:
-            self.reset()
-            self.needs_reset = True
-            raise
-        if self.pending_frame is None:
-            # Own only one frame for sample geometry; a view would retain the whole RGB group.
-            self.pending_frame = pixels[:, :1].clone()
-        self.pending_latents.append(latent)
+        will_reset = self.max_blocks is not None and self.segment_block >= self.max_blocks
+        if will_reset:
+            # Keep the latest arrived RGB frame so the next segment starts from the current observation.
+            self.pending_frame = pixels[:, -1:].clone()
+        else:
+            try:
+                latent = self.observations.encoder.encode(pixels)
+            except Exception:
+                self.reset()
+                self.needs_reset = True
+                raise
+            if self.pending_frame is None:
+                # Own only one frame for sample geometry; a view would retain the whole RGB group.
+                self.pending_frame = pixels[:, :1].clone()
+            self.pending_latents.append(latent)
         self.pending_steps += count
         self.camera_shapes = shapes
         return dict(observed=True, observation_step=step, pending_steps=self.pending_steps)
@@ -257,6 +275,13 @@ class CausalInferenceSession:
                 request, self.size if self.revision else 1, initial=not self.revision
             )
             pixels = self._compose(cameras)
+        context_reset = bool(self.max_blocks is not None and self.segment_block >= self.max_blocks)
+        if context_reset:
+            # Restart VAE stream, KV cache, and RoPE positions from the latest RGB frame so
+            # temporal context stays strictly within training candidates.max_blocks.
+            self._reset_segment(step)
+            pixels = pixels[:, -1:].contiguous()
+            self.pending_latents.clear()
         state = torch.from_numpy(self.adapter.assemble_state(request.get("state")))
         state = self.pipe.processor.template.sanitize(state, self.adapter.state_mask)
         # Streaming keeps history in VAE/KV; one RGB frame suffices to build the sample.
@@ -290,7 +315,7 @@ class CausalInferenceSession:
             )
             if self.observations is not None:
                 observed = torch.cat(self.pending_latents, dim=1) if self.pending_latents else None
-                encoded, block = self.observations.prepare(sample, pixels, self.revision, observed=observed)
+                encoded, block = self.observations.prepare(sample, pixels, self.segment_block, observed=observed)
                 generated = sample_rollout_block(
                     self.pipe,
                     encoded,
@@ -323,6 +348,7 @@ class CausalInferenceSession:
         self.history = history if self.observations is None else None
         self.camera_shapes = shapes
         self.prompt, self.control_mode, self.observation_step = prompt, mode, step
+        self.segment_block += 1
         self.revision += 1
         self.pending_frame = None
         self.pending_latents.clear()
@@ -333,6 +359,9 @@ class CausalInferenceSession:
             execute_steps=self.size,
             observation_step=step,
             revision=self.revision,
+            segment_start_step=self.segment_start_step,
+            segment_block=self.segment_block - 1,
+            context_reset=context_reset,
         )
         if self.revision == 1:
             response["structured_prompt"] = json.loads(sample["prompt"])
