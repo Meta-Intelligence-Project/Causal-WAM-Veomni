@@ -3,7 +3,7 @@
 # Student is supervised on all 4 trajectory segments (amortized 5 teacher forwards per segment).
 # Exported config.json embeds fixed_step_sampler_config (sample_type='ode') with residual reuse disabled.
 model:
-  model_path: /mnt/sfs_turbo/lijianwen/Codes/Causal-WAM-Veomni/outputs/posttrain/pick_up_cable_posttrain_joint_mode_action_prefix/hf_ckpt_step_3036
+  model_path: /mnt/sfs_turbo/lijianwen/Codes/Causal-WAM-Veomni/outputs/posttrain/1230poc_posttrain_joint_mode_action_prefix/hf_ckpt_step_2847
   config_path: configs/model_configs/causal_cosmos3/causal_cosmos3_edge.json
   condition_model_path: configs/model_configs/causal_cosmos3/condition.json
   model_config:
@@ -95,7 +95,7 @@ train:
   micro_batch_size: 1
   grad_accum_iter: 1
   max_steps: null
-  num_train_epochs: 4
+  num_train_epochs: 2
   dyn_bsz_runtime: main
   bsz_warmup_ratio: 0
   seed: 42
@@ -103,7 +103,7 @@ train:
   eval_epochs: 1
   checkpoint:
     manager: dcp
-    output_dir: outputs/distill/pick_up_cable_4step_from_step3036
+    output_dir: outputs/distill/1230poc_4step_from_step2847
     save_steps: 200
     save_epochs: 1
     save_hf_weights: true

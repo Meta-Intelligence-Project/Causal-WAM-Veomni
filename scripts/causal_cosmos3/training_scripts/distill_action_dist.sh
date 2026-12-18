@@ -25,9 +25,9 @@ export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:Tru
 export WANDB_MODE=offline
 
 TRAIN_CONFIG="${TRAIN_CONFIG:-configs/dit/posttraining/causal_cosmos3_edge_action_frame_distill_4step.yaml}"
-MODEL_PATH="${MODEL_PATH:-$REPO_ROOT/outputs/posttrain/pick_up_cable_posttrain_joint_mode_action_prefix/hf_ckpt_step_3036}"
+MODEL_PATH="${MODEL_PATH:-$REPO_ROOT/outputs/posttrain/1230poc_posttrain_joint_mode_action_prefix/hf_ckpt_step_2847}"
 DATA_CONFIG="${DATA_CONFIG:-configs/data/action_datasets.yaml}"
-OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/outputs/distill/pick_up_cable_4step_from_step3036}"
+OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/outputs/distill/1230poc_4step_from_step2847}"
 
 # 当 MODEL_PATH 为独立 hf_ckpt 目录（不含 text_tokenizer/ 和 vae/）时，可通过以下变量指定基础资源路径。
 EXTRA_ARGS=()
