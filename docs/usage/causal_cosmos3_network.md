@@ -37,7 +37,8 @@ Edge/Nano 配置来自原始 transformer 配置和权重索引；Super 来自 Co
 
 ### 独立 Action Expert
 
-Edge 可选 [28 层同宽](../../configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_28l_2048.json)或 [15 层半宽](../../configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_15l_1024.json)结构。
+Edge 可选 [28 层同宽](../../configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_28l_2048.json)、[28 层半宽](../../configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_28l_1024.json)或 [15 层半宽](../../configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_15l_1024.json)结构。
+28 层半宽配置仅将 Action 分支的隐藏维度和 FFN 中间维度减半至 1024 和 4608，保留 16 个 Q 头和 8 个 KV 头。
 模型 JSON 中的 `use_action_expert` 默认为 `false`，Action 和 State 与 Video 共用 GEN。
 设为 `true` 时，需用 `action_hidden_size`、`action_intermediate_size` 和 `action_num_attention_heads` 定义独立分支。
 可选的 `action_layer_indices` 指定主干层号，省略时每层都创建 Action 模块。

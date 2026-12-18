@@ -139,6 +139,7 @@ Causal-WAM-Veomni/
 | Edge 结构 | 参与交互的层（从 0 开始） | 预训练 | 后训练 |
 | --- | --- | --- | --- |
 | [28 层，宽度 2048](configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_28l_2048.json) | 所有层 | [复制 Video GEN 权重](configs/dit/pretraining/causal_cosmos3_edge_action_28l_2048.yaml) | [完整加载](configs/dit/posttraining/causal_cosmos3_edge_action_28l_2048.yaml) |
+| [28 层，宽度 1024](configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_28l_1024.json) | 所有层 | [随机初始化](configs/dit/pretraining/causal_cosmos3_edge_action_28l_1024.yaml) | [完整加载](configs/dit/posttraining/causal_cosmos3_edge_action_28l_1024.yaml) |
 | [15 层，宽度 1024](configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_15l_1024.json) | 偶数层和第 27 层 | [随机初始化](configs/dit/pretraining/causal_cosmos3_edge_action_15l_1024.yaml) | [完整加载](configs/dit/posttraining/causal_cosmos3_edge_action_15l_1024.yaml) |
 
 模型 JSON 中的 `use_action_expert` 默认为 `false`，此时忽略独立分支的维度和层号。

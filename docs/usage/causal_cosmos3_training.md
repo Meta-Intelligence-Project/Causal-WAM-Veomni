@@ -442,6 +442,7 @@ for its input/output projections. With `train_generation_only: true` both GEN br
 | Edge architecture | Pretraining recipe | Post-training recipe |
 | --- | --- | --- |
 | [28 layers, width 2048](../../configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_28l_2048.json) | [Copy from Video GEN](../../configs/dit/pretraining/causal_cosmos3_edge_action_28l_2048.yaml) | [Load all weights](../../configs/dit/posttraining/causal_cosmos3_edge_action_28l_2048.yaml) |
+| [28 layers, width 1024](../../configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_28l_1024.json) | [Random initialization](../../configs/dit/pretraining/causal_cosmos3_edge_action_28l_1024.yaml) | [Load all weights](../../configs/dit/posttraining/causal_cosmos3_edge_action_28l_1024.yaml) |
 | [15 layers, width 1024](../../configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_15l_1024.json) | [Random initialization](../../configs/dit/pretraining/causal_cosmos3_edge_action_15l_1024.yaml) | [Load all weights](../../configs/dit/posttraining/causal_cosmos3_edge_action_15l_1024.yaml) |
 
 Omit `action_layer_indices` to connect every layer. An explicit list must be nonempty,

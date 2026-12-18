@@ -1101,6 +1101,7 @@ def test_action_expert_copy_policy_and_strict_load(tmp_path):
     "variant, width, ffn, heads, indices, init",
     [
         ("28l_2048", 2048, 9216, 16, None, "copy_video_gen"),
+        ("28l_1024", 1024, 4608, 16, None, "random"),
         ("15l_1024", 1024, 4608, 8, [*range(0, 28, 2), 27], "random"),
     ],
 )
