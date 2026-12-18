@@ -100,6 +100,7 @@ class AttentionPlan:
     text_ends: tuple[int, ...]
     backend: str
     gen_plan: GenerationAttentionPlan
+    domain_order_kv: bool = False
     action_state_indexes: torch.Tensor | None = None
     action_plan: GenerationAttentionPlan | None = None
     video_only_plan: GenerationAttentionPlan | None = None
@@ -111,6 +112,8 @@ def prepare_attention(
     backend="dense",
     max_kv_tokens=131072,
     expert_modes=frozenset({ExpertMode.SHARED_ACTION}),
+    *,
+    domain_order_kv=False,
 ):
     """Prepare the attention plans shared by all decoder layers in one forward pass."""
     if backend not in ("dense", "grouped", "npu_tnd"):
@@ -158,6 +161,17 @@ def prepare_attention(
             # 如果三专家里有些层不是全连接的，则单独增加video的层
             query_streams["video_only"] = video
 
+    # Remap after visibility and packed key ordering have been resolved. Skip
+    # layers omit the action suffix, so text and video offsets stay unchanged.
+    kv_rows = None
+    if domain_order_kv:
+        if backend == "dense":
+            raise ValueError("Dense attention requires packed K/V")
+        kv_rows = [0] * len(layout.roles)
+        order = [*text_offsets, *query_streams["gen"], *query_streams.get("action", ())]
+        for row, pos in enumerate(order):
+            kv_rows[pos] = row
+
     plans = {}
     gen_rows = None
     if backend == "dense":
@@ -167,7 +181,8 @@ def prepare_attention(
 
     def flush():
         if qe:
-            chunks.append(TNDChunk(indices(qi), indices(ki), tuple(qe), tuple(ke)))
+            keys = ki if kv_rows is None else [kv_rows[pos] for pos in ki]
+            chunks.append(TNDChunk(indices(qi), indices(keys), tuple(qe), tuple(ke)))
             qi.clear()
             ki.clear()
             qe.clear()
@@ -223,6 +238,7 @@ def prepare_attention(
         text_ends=text_ends,
         backend=backend,
         gen_plan=plans["gen"],
+        domain_order_kv=domain_order_kv,
         action_state_indexes=action_state_indexes,
         action_plan=plans.get("action"),
         video_only_plan=plans.get("video_only"),
@@ -301,8 +317,12 @@ class _NPUTeacherForcing(torch.autograd.Function):
         import torch_npu
 
         outputs, statistics, rng = [], [], []
+        offset = 0
         for chunk in chunks:
-            q = query.index_select(0, chunk.query_indexes)
+            # Each expert stream is partitioned into consecutive query ranges.
+            end = offset + chunk.query_ends[-1]
+            q = query[offset:end].contiguous()
+            offset = end
             k = key.index_select(0, chunk.kv_indexes)
             v = value.index_select(0, chunk.kv_indexes)
             result = torch_npu.npu_fusion_attention(
@@ -320,7 +340,7 @@ class _NPUTeacherForcing(torch.autograd.Function):
             outputs.append(result[0])
             statistics.extend(result[1:3])
             rng.append(result[4:7])
-        output = torch.cat(outputs)
+        output = outputs[0] if len(outputs) == 1 else torch.cat(outputs)
         ctx.save_for_backward(query, key, value, output, *statistics)
         ctx.chunks, ctx.rng = chunks, rng
         return output
@@ -329,12 +349,12 @@ class _NPUTeacherForcing(torch.autograd.Function):
     @torch.autograd.function.once_differentiable
     def backward(ctx, grad_output):
         query, key, value, output, *statistics = ctx.saved_tensors
-        dq = torch.empty_like(query)
+        query_gradients = []
         dk, dv = torch.zeros_like(key, dtype=torch.float32), torch.zeros_like(value, dtype=torch.float32)
         offset = 0
         for i, chunk in enumerate(ctx.chunks):
             end = offset + chunk.query_ends[-1]
-            q = query.index_select(0, chunk.query_indexes)
+            q = query[offset:end].contiguous()
             k = key.index_select(0, chunk.kv_indexes)
             v = value.index_select(0, chunk.kv_indexes)
             seed, rng_offset, numels = ctx.rng[i]
@@ -358,10 +378,11 @@ class _NPUTeacherForcing(torch.autograd.Function):
                 actual_seq_qlen=chunk.query_ends,
                 actual_seq_kvlen=chunk.kv_ends,
             )
-            dq.index_copy_(0, chunk.query_indexes, gradients[0])
+            query_gradients.append(gradients[0])
             dk.index_add_(0, chunk.kv_indexes, gradients[1].float())
             dv.index_add_(0, chunk.kv_indexes, gradients[2].float())
             offset = end
+        dq = query_gradients[0] if len(query_gradients) == 1 else torch.cat(query_gradients)
         return dq, dk.to(key.dtype), dv.to(value.dtype), None
 
 

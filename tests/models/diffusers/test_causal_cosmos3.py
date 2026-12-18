@@ -8,6 +8,7 @@ import pytest
 import torch
 from safetensors.torch import save_file
 
+from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tests.models.compare import eager_ops_config, ops_config_scope
 from veomni.models import build_config, build_foundation_model
 from veomni.models.checkpoint.convert import get_checkpoint_tensor_converter
@@ -717,16 +718,49 @@ def test_npu_packed_model_checkpointing(variant, overrides):
 
 
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="Ascend TND validation")
-def test_npu_grouped_tnd_forward_backward():
+@pytest.mark.parametrize(
+    "mode, stream, domain_order_kv",
+    [
+        (ExpertMode.SHARED_ACTION, "gen_plan", False),
+        (ExpertMode.SHARED_ACTION, "gen_plan", True),
+        (ExpertMode.JOINT_ACTION, "gen_plan", True),
+        (ExpertMode.JOINT_ACTION, "action_plan", True),
+        (ExpertMode.SKIP_ACTION, "video_only_plan", True),
+    ],
+)
+def test_npu_grouped_tnd_forward_backward(mode, stream, domain_order_kv):
     torch.manual_seed(19)
     layout = fixed_inputs()["layout"]
+    modes = {mode} if mode is ExpertMode.SHARED_ACTION else {ExpertMode.JOINT_ACTION, ExpertMode.SKIP_ACTION}
+    dense = getattr(prepare_attention(layout, "cpu", "dense", expert_modes=modes), stream)
+    plan = prepare_attention(
+        layout, "npu", "npu_tnd", max_kv_tokens=13, expert_modes=modes, domain_order_kv=domain_order_kv
+    )
+    chunks = getattr(plan, stream).chunks
+    assert len(chunks) > 1
+    # TND slices Q and concatenates dQ in chunk order, including on skipped action layers.
+    offset = 0
+    for chunk in chunks:
+        end = offset + chunk.query_ends[-1]
+        torch.testing.assert_close(chunk.query_indexes.cpu(), torch.arange(offset, end))
+        offset = end
+    nq, nk = dense.mask.shape
+    assert offset == nq
     inputs = [
         (torch.randn(n, heads, 128) * 0.2).to("npu", torch.bfloat16).requires_grad_()
-        for n, heads in ((20, 4), (24, 2), (24, 2))
+        for n, heads in ((nq, 4), (nk, 2), (nk, 2))
     ]
     oracle_inputs = [x.detach().float().cpu().requires_grad_() for x in inputs]
-    expected = generation_attention(*oracle_inputs, prepare_attention(layout, "cpu", "dense").gen_plan)
-    actual = generation_attention(*inputs, prepare_attention(layout, "npu", "npu_tnd", max_kv_tokens=13).gen_plan)
+    expected = generation_attention(*oracle_inputs, dense)
+    query, key, value = inputs
+    if domain_order_kv:
+        text, video = plan.modality_indexes[:2]
+        rows = [text, plan.gen_indexes if mode is ExpertMode.SHARED_ACTION else video]
+        if mode is ExpertMode.JOINT_ACTION:
+            rows.append(plan.action_state_indexes)
+        order = torch.cat(rows)
+        key, value = key[order], value[order]
+    actual = generation_attention(query, key, value, getattr(plan, stream))
     torch.testing.assert_close(actual.float().cpu(), expected, atol=0.002, rtol=0.02)
     grad = torch.randn_like(actual)
     expected_grads = torch.autograd.grad(expected, oracle_inputs, grad.float().cpu())
@@ -1105,3 +1139,42 @@ def test_action_expert_training_recipe(monkeypatch, stage, variant, width, ffn, 
         indices or list(range(28))
     )
     get_checkpoint_tensor_converter(model)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("mode", list(ExpertMode))
+@pytest.mark.parametrize("task", ["policy", "fd", "id"])
+def test_domain_order_kv_preserves_attention_and_gradients(mode, task):
+    torch.manual_seed(51)
+    layout = fixed_inputs(task)["layout"]
+    modes = {mode} if mode is ExpertMode.SHARED_ACTION else {ExpertMode.JOINT_ACTION, ExpertMode.SKIP_ACTION}
+    attention = Cosmos3Attention(tiny_config(**FULL_EXPERT), mode)
+
+    def plan_for(domain_order):
+        return prepare_attention(
+            layout, "cpu", "grouped", max_kv_tokens=13, expert_modes=modes, domain_order_kv=domain_order
+        )
+
+    packed = plan_for(False)
+    ordered = plan_for(True)
+    assert len(ordered.gen_plan.chunks) > 1
+    streams = [packed.modality_indexes[0]]
+    if mode is ExpertMode.SHARED_ACTION:
+        streams.append(packed.gen_indexes)
+    else:
+        streams.append(packed.modality_indexes[1])
+        if mode is ExpertMode.JOINT_ACTION:
+            streams.append(packed.action_state_indexes)
+    inputs = [torch.randn(len(rows), 32, requires_grad=True) for rows in streams]
+    tables = [(torch.ones(len(rows), 8), torch.zeros(len(rows), 8)) for rows in streams]
+    if len(tables) == 2:
+        tables.append(None)
+
+    def run(plan):
+        outputs = attention(*inputs[:2], tables, plan, *inputs[2:])
+        tensors = [out for out in outputs if out is not None]
+        grads = torch.autograd.grad(sum(out.square().sum() for out in tensors), [*inputs, *attention.parameters()])
+        return (*tensors, *grads)
+
+    for a, b in zip(run(ordered), run(packed), strict=True):
+        torch.testing.assert_close(a, b, atol=1e-6, rtol=1e-5)

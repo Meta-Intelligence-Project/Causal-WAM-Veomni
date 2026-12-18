@@ -141,7 +141,7 @@ print(model.weight_loading_report)
 
 `Cosmos3DecoderLayer.forward(und, gen, tables, plan, act=None)` 返回 `(und, gen, act)`，启用 non-reentrant checkpoint 时也使用相同的接口。共用 GEN 时，`und` 处理文本，`gen` 处理 Video、Action 和 State，`act` 为 `None`。模型在进入层循环前按这两路切分 RoPE 表，仅在请求 `output_hidden_states=True` 时还原完整的 packed hidden states。
 
-Attention 内部的 K/V 组装、可见性和 FP32 重复 KV 梯度累加规则沿用原实现。模型的 `main_input_name` 为 `video_tokens`，避免 Transformers 的文本主输入 checkpoint hook 强制为冻结 embedding 输出开启梯度。GEN-only 模式下，冻结且输入无需梯度的 UND 主干由 autograd 自然跳过反向；`k_norm_und_for_gen` 继续参与训练。
+共用 GEN 时，`npu_tnd` 按 UND、GEN 顺序拼接 K/V，保留原有的可见性规则和重复 KV 梯度的 FP32 累加方式。模型的 `main_input_name` 为 `video_tokens`，避免 Transformers 的文本主输入 checkpoint hook 强制为冻结 embedding 输出开启梯度。GEN-only 模式下，冻结且输入无需梯度的 UND 主干由 autograd 自然跳过反向；`k_norm_und_for_gen` 继续参与训练。
 
 启用独立分支时，层间传递 UND、Video 和 Action/State 三路 hidden。选中层的 Video 和 Action 各自计算 Query，读取按原有可见性规则组装的 K/V。其他层直接透传 Action/State，Video 仅能读取文本和视频。两路 GEN 宽度不同时无法合并 packed hidden，此时 `output_hidden_states=True` 会报错。
 
@@ -189,3 +189,8 @@ pytest tests/models/base/test_auto_registry.py -k cosmos3 -q
 `dense` 是小规模 pair-mask reference；`grouped` 是 PyTorch 分组 reference。这两个参考后端的文本 UND 使用逐样本 causal SDPA。
 
 `npu_tnd` 同时选择 UND 和 GEN 的 Ascend 实现：UND 将各样本的文本打包为一次 TND causal attention，使用原生 GQA、累计序列长度和 `sparse_mode=2` 的固定 2048×2048 压缩 causal mask（支持更长的文本序列）；GEN 使用无 mask 分组 attention，重复 KV 的梯度先 FP32 累加再转换回输入精度。每个 batch 的索引和序列长度只在层循环外构建一次。UND 一次调用最多支持 1000 个非空文本序列、合计 1,000,000 个文本 token。
+
+三专家的 NPU 训练按文本、视频、动作与状态三个投影流拼接 K/V，动作和状态在第三个流内保留原顺序。
+规划器先按原始 packed 顺序确定可见键，再一次性映射到拼接后的行号。
+跳过动作专家的层只读文本和视频前缀。每个流的查询分块连续切片，反向按相同顺序拼接梯度。
+`dense` 保留原始 packed 布局作为对照。

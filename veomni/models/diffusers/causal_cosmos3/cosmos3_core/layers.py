@@ -160,10 +160,6 @@ class Cosmos3Attention(nn.Module):
         if self.k_norm_und_for_gen is not None:
             cross_ku = self.k_norm_und_for_gen(raw_ku)
             _, cross_ku = self.apply_rope(cross_ku, cross_ku, cu, su)
-        # Keep all packed KV positions, including skipped Action and State tokens.
-        n = len(ui) + len(plan.gen_indexes)
-        k = kg.new_zeros(n, self.num_kv_heads, self.head_dim).index_copy(0, ui, cross_ku).index_copy(0, gi, kg)
-        v = vg.new_zeros(n, self.num_kv_heads, self.head_dim).index_copy(0, ui, vu).index_copy(0, gi, vg)
         ou = understanding_attention(qu, ku, vu, plan)
 
         action_out = None
@@ -173,8 +169,22 @@ class Cosmos3Attention(nn.Module):
             va = self.action_v_proj(act).view(-1, self.num_kv_heads, self.head_dim)
             if len(act):
                 qa, ka = self.apply_rope(qa, ka, *action_rope)
+
+        if plan.domain_order_kv:
+            if self.expert_mode is ExpertMode.JOINT_ACTION and len(act):
+                k, v = torch.cat((cross_ku, kg, ka)), torch.cat((vu, vg, va))
+            else:
+                k, v = torch.cat((cross_ku, kg)), torch.cat((vu, vg))
+        else:
+            # The dense oracle indexes the original packed positions.
+            n = len(ui) + len(plan.gen_indexes)
+            k = kg.new_zeros(n, self.num_kv_heads, self.head_dim).index_copy(0, ui, cross_ku).index_copy(0, gi, kg)
+            v = vg.new_zeros(n, self.num_kv_heads, self.head_dim).index_copy(0, ui, vu).index_copy(0, gi, vg)
+            if self.expert_mode is ExpertMode.JOINT_ACTION and len(act):
                 k = k.index_copy(0, plan.action_state_indexes, ka)
                 v = v.index_copy(0, plan.action_state_indexes, va)
+
+        if self.expert_mode is ExpertMode.JOINT_ACTION:
             og = generation_attention(qg, k, v, plan.gen_plan)
             oa = generation_attention(qa, k, v, plan.action_plan)
             action_out = self.to_action_out(oa.flatten(1))

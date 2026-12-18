@@ -375,6 +375,7 @@ class Cosmos3Model(PreTrainedModel):
             video_tokens.device,
             backend=attention_backend,
             expert_modes=self.expert_modes,
+            domain_order_kv=attention_backend == "npu_tnd",
         )
         ti, vi, ai, si = plan.modality_indexes
         if (
