@@ -125,6 +125,11 @@ def parser():
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--adapter-config", help="JSON with canonical unified55 masks and optional arm DOFs")
     p.add_argument("--task", choices=("policy",), help="Override YAML task (default: policy)")
+    p.add_argument(
+        "--max-blocks",
+        type=int,
+        help="Blocks per segment before resetting VAE/KV/RoPE context (match training candidates.max_blocks)",
+    )
     add_inference_arguments(p)
     return p
 
@@ -153,7 +158,16 @@ def main():
             "Set fps in this YAML or pass --fps matching the training-aligned action/control rate. "
             "The launcher reads INFER_CONFIG, which may select an offline inference YAML without fps."
         )
-    logger.info("Inference fps=%s, task=%s, kv_cache=%s", fps, task, config.get("sampling", {}).get("kv_cache", True))
+    max_blocks = args.max_blocks if args.max_blocks is not None else config.get("max_blocks")
+    if max_blocks is not None and (type(max_blocks) is not int or max_blocks < 1):
+        raise ValueError("max_blocks must be None or a positive integer matching training candidates.max_blocks")
+    logger.info(
+        "Inference fps=%s, task=%s, kv_cache=%s, max_blocks=%s",
+        fps,
+        task,
+        config.get("sampling", {}).get("kv_cache", True),
+        max_blocks,
+    )
     import torch
 
     if str(config["device"]).split(":")[0] == "npu":
@@ -166,7 +180,7 @@ def main():
     from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeline
 
     pipe = CausalCosmos3Pipeline.from_pretrained(args.checkpoint, config)
-    session = CausalInferenceSession(pipe, fps=fps, task=task)
+    session = CausalInferenceSession(pipe, fps=fps, task=task, max_blocks=max_blocks)
     with create_server(session, host=args.host, port=args.port) as server:
         logger.info("Causal inference listening on ws://%s:%s", args.host, server.socket.getsockname()[1])
         server.serve_forever()
