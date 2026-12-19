@@ -1815,3 +1815,148 @@ def test_validation_restores_state_after_persistence_failure(validation_loss_har
     assert validator.runtime.model.training
     assert torch.equal(before_cpu, torch.get_rng_state())
     assert all(torch.equal(value, condition.rng_state_dict()[key]) for key, value in before_condition.items())
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_repa_dinov3_views_temporal_mean_and_padding(monkeypatch):
+    from veomni.models.diffusers.causal_cosmos3.cosmos3_condition.repa import DinoRepaTeacher, DINOv3ViTModel
+
+    class PatchEncoder(torch.nn.Module):
+        config = SimpleNamespace(patch_size=16, num_register_tokens=4)
+        dtype = torch.float32
+
+        def forward(self, pixel_values):
+            assert not self.training and not torch.is_grad_enabled() and len(pixel_values) <= 5
+            assert pixel_values.shape[1:] == (3, 224, 224)
+            patches = torch.nn.functional.avg_pool2d(pixel_values, 16).flatten(2).transpose(1, 2)
+            return SimpleNamespace(
+                last_hidden_state=torch.cat([patches.new_full((len(patches), 5, 3), 99), patches], 1)
+            )
+
+    monkeypatch.setattr(DINOv3ViTModel, "from_pretrained", lambda *a, **kw: PatchEncoder())
+    teacher = DinoRepaTeacher("local", device="cpu", dtype=torch.float32, batch_size=5)
+    video = torch.randint(256, (3, 13, 384, 320), dtype=torch.uint8)
+    video[:, 0] = 255
+    video[:, 7:] = 0
+    sample = dict(
+        video=video,
+        viewpoint="concat_view",
+        camera_presence=(True, True, True),
+        video_valid_steps=torch.arange(13) < 7,
+    )
+    features, valid = teacher(sample)
+    assert features.shape == (3, 120, 3) and valid.tolist() == [True, True, False]
+    assert not features[2].count_nonzero()
+    for index, frames in enumerate([video[:, 1:5], video[:, 5:7]]):
+        # Reference each camera separately, including when a microbatch straddles two cameras.
+        def reference(view, size):
+            pixels = torch.nn.functional.interpolate(
+                view.float().mean(1).unsqueeze(0) / 255, (224, 224), mode="bilinear", align_corners=False
+            )
+            patches = torch.nn.functional.avg_pool2d((pixels - teacher.mean) / teacher.std, 16)
+            return torch.nn.functional.adaptive_avg_pool2d(patches, size)[0].permute(1, 2, 0)
+
+        grid = features[index].reshape(12, 10, 3)
+        torch.testing.assert_close(grid[:8], reference(frames[:, :, :256], (8, 10)))
+        torch.testing.assert_close(grid[8:, :5], reference(frames[:, :, 256:, :160], (4, 5)))
+        torch.testing.assert_close(grid[8:, 5:], reference(frames[:, :, 256:, 160:], (4, 5)))
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_repa_intermediate_generation_gradients_and_checkpoint(tmp_path):
+    base = training_model()
+    assert not hasattr(base, "repa_projector")
+    save_file(base.state_dict(), tmp_path / "model.safetensors")
+    model = training_model(
+        repa_layer=1,
+        repa_loss_weight=0.7,
+        repa_dim=6,
+        train_generation_only=True,
+        weight_loading={"initialize_missing_patterns": ["repa_projector.*"]},
+    )
+    load_model_weights(model, str(tmp_path), init_device="cpu")
+    assert set(model.weight_loading_report["initialized"]) == {
+        f"repa_projector.{k}" for k in model.repa_projector.state_dict()
+    }
+    model.freeze_model()
+    model.gradient_checkpointing = True
+    samples = [training_sample(), training_sample(actions=64), training_sample("id")]
+    for sample in samples:
+        count = sample["video_latents"].shape[1] - 1
+        sample["repa_target"] = (torch.randn(count, 1, 6), torch.ones(count, dtype=torch.bool))
+    samples[1]["repa_target"][1][1] = False
+    condition = CausalCosmos3ConditionModel(device="cpu", dtype=torch.float32)
+    inputs, targets = condition.prepare(samples)
+    hidden = []
+    handle = model.layers[0].register_forward_hook(lambda module, args, output: hidden.append(output[1]))
+    with ops_config_scope(eager_ops_config()):
+        output = model(**inputs, targets=targets)
+        handle.remove()
+        reference = base(**inputs)
+    torch.testing.assert_close(output.video, reference.video)
+    torch.testing.assert_close(output.action, reference.action)
+    assert set(output.loss) == {"action_loss", "video_loss", "repa_loss"}
+    # One patch per frame. Reference rows come from the packed layout independently of the loss code.
+    gen_rows = [i for i, modality in enumerate(inputs["layout"].modalities) if modality != 0]
+    losses = []
+    expected_grad_rows = []
+    for span, (teacher, _), selected in zip(targets["spans"], targets["repa"], [[0], [0, 2], []], strict=True):
+        rows = [gen_rows.index(span.current_video.start + 1 + i) for i in selected]
+        expected_grad_rows.extend(rows)
+        if rows:
+            projected = model.repa_projector(hidden[0][rows])
+            losses.append(1 - torch.nn.functional.cosine_similarity(projected, teacher[selected, 0]).mean())
+    torch.testing.assert_close(output.loss["repa_loss"], sum(losses) * 0.7 / len(samples))
+    hidden[0].retain_grad()
+    output.loss["repa_loss"].backward()
+    assert hidden[0].grad.abs().sum(1).nonzero().flatten().tolist() == sorted(expected_grad_rows)
+    assert model.proj_in.weight.grad.norm() > 0
+    assert all(p.grad is not None and p.grad.isfinite().all() for p in model.repa_projector.parameters())
+    assert all(p.grad is None for p in model.layers[1].parameters())
+    del targets["repa"]
+    with pytest.raises(ValueError, match="DINOv3 targets"):
+        model(**inputs, targets=targets)
+    model.eval()
+    with torch.no_grad(), ops_config_scope(eager_ops_config()):
+        assert set(model(**inputs, targets=targets).loss) == {"action_loss", "video_loss"}
+        torch.testing.assert_close(model(**inputs).action, reference.action)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_repa_online_condition_uses_frozen_local_teacher(tmp_path):
+    from transformers import DINOv3ViTConfig, DINOv3ViTModel
+
+    config = DINOv3ViTConfig(
+        hidden_size=32,
+        num_attention_heads=4,
+        num_hidden_layers=1,
+        intermediate_size=64,
+        num_register_tokens=4,
+        patch_size=16,
+    )
+    DINOv3ViTModel(config).save_pretrained(tmp_path)
+    condition = CausalCosmos3ConditionModel(device="cpu", dtype=torch.float32, repa_teacher_path=str(tmp_path))
+    sample = training_sample(height=6, width=4)
+    video = torch.randint(256, (3, 9, 96, 64), dtype=torch.uint8)
+    sample.update(
+        video=video,
+        video_valid_steps=torch.ones(9, dtype=torch.bool),
+        viewpoint="concat_view",
+        camera_presence=(True,) * 3,
+    )
+    # Reuse the synthetic latents while exercising the real online condition API.
+    condition.video_vae = SimpleNamespace(encode_pack=lambda samples: [dict(s) for s in samples])
+    condition.eval()
+    assert "repa" not in condition.process_condition(**condition.get_condition([sample]))["targets"]
+    assert condition.repa_teacher is None
+    condition.train()
+    inputs = condition.process_condition(**condition.get_condition([sample]))
+    features, valid = inputs["targets"]["repa"][0]
+    assert features.shape == (2, 6, 32) and valid.all()
+    assert not features.requires_grad and not condition.repa_teacher.encoder.training
+    assert not any(p.requires_grad for p in condition.repa_teacher.parameters())
+    with ops_config_scope(eager_ops_config()):
+        model = training_model(repa_loss_weight=1.0, repa_layer=1, repa_dim=32)
+        losses = model(**inputs).loss
+        sum(losses.values()).backward()
+    assert torch.isfinite(losses["repa_loss"]) and model.repa_projector[0].weight.grad.norm() > 0

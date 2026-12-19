@@ -20,12 +20,16 @@ class CausalCosmos3ConditionConfig(PretrainedConfig):
         temporal_modality_margin=15000,
         attention_backend="dense",
         stage="action",
+        repa_teacher_path=None,
+        repa_batch_size=16,
         **kwargs,
     ):
         super().__init__(**kwargs)
         if stage not in ("action", "video"):
             raise ValueError("stage must be action or video")
         self.stage = stage
+        self.repa_teacher_path = repa_teacher_path
+        self.repa_batch_size = repa_batch_size
         payload_dtype = str(payload_dtype).removeprefix("torch.")
         if payload_dtype not in ("float32", "bfloat16", "float16"):
             raise ValueError("payload_dtype must be float32, bfloat16 or float16")

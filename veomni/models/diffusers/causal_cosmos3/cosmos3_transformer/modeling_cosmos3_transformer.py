@@ -195,6 +195,10 @@ class Cosmos3Model(PreTrainedModel):
         if config.state_dim:
             self.state_proj_in = nn.Linear(config.state_dim, h)
             self.state_modality_embed = nn.Parameter(torch.empty(h))
+        if config.repa_loss_weight > 0:
+            if not 1 <= config.repa_layer <= len(self.layers):
+                raise ValueError("repa_layer is a one-based decoder block number")
+            self.repa_projector = nn.Sequential(nn.Linear(h, h), nn.SiLU(), nn.Linear(h, config.repa_dim))
         self.gradient_checkpointing = False
         self.weight_loading_report = None
         self.post_init()
@@ -204,6 +208,7 @@ class Cosmos3Model(PreTrainedModel):
         if not self.config.train_generation_only:
             return
         selected = (
+            "repa_projector",
             "moe_gen",
             "add_q_proj",
             "add_k_proj",
@@ -339,11 +344,17 @@ class Cosmos3Model(PreTrainedModel):
             gen = gen.index_copy(0, state_rows, state)
         cos, sin = rotary_tables(position_ids, self.config, gen.dtype)
         tables = ((cos[ti], sin[ti]), (cos[plan.gen_indexes], sin[plan.gen_indexes]))
-        for layer in self.layers:
+        align = self.training and targets is not None and self.config.repa_loss_weight > 0
+        if align and "repa" not in targets:
+            raise ValueError("REPA training requires DINOv3 targets from the condition model")
+        repa_loss = None
+        for depth, layer in enumerate(self.layers, start=1):
             if self.gradient_checkpointing and self.training:
                 und, gen = checkpoint(layer, und, gen, tables, plan, use_reentrant=False)
             else:
                 und, gen = layer(und, gen, tables, plan)
+            if align and depth == self.config.repa_layer:
+                repa_loss = self._repa_loss(gen, video_rows, targets)
         und, gen = self.norm(und), self.norm_moe_gen(gen)
         action_prediction = None
         if len(ai):
@@ -366,7 +377,35 @@ class Cosmos3Model(PreTrainedModel):
         )
         if targets is not None:
             outputs["loss"] = self.loss(outputs, targets)
+            if repa_loss is not None:
+                outputs.loss["repa_loss"] = repa_loss * self.config.repa_loss_weight
         return outputs
+
+    def _repa_loss(self, gen, video_rows, targets):
+        """Align only current future video tokens. Give each sample the same weight as in flow matching."""
+        rows, teachers, masks = [], [], []
+        for span, video, (teacher, valid) in zip(targets["spans"], targets["video"], targets["repa"], strict=True):
+            # 通过循环，取出对应feature video 的token
+            current = span.current_video_rows
+            frames = video.shape[1]
+            patches = (current.stop - current.start) // frames
+            if teacher.shape != (frames - 1, patches, self.config.repa_dim) or valid.shape != (frames - 1,):
+                raise ValueError("REPA targets must match future video timesteps, spatial patches and repa_dim")
+            # The clean history has a separate span. Skip the standalone condition frame in this one.
+            future = slice(current.start + patches, current.stop)
+            rows.append(video_rows[future])
+            teachers.append(teacher.flatten(0, 1))
+            masks.append(targets["loss_masks"]["video_loss_mask"][future] & valid.repeat_interleave(patches))
+
+        projected = self.repa_projector(gen.index_select(0, torch.cat(rows)))
+        distance = 1 - nn.functional.cosine_similarity(projected.float(), torch.cat(teachers).float(), dim=-1)
+        parts = distance.split([len(mask) for mask in masks])
+        return torch.stack(
+            [
+                part.masked_fill(~mask, 0).sum() / mask.sum().clamp_min(1)
+                for part, mask in zip(parts, masks, strict=True)
+            ]
+        ).mean()
 
     def loss(self, outputs, targets):
         """用 packing 登记的模态输出切片计算 FP32 video/action loss。

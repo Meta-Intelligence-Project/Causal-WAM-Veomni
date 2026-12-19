@@ -59,6 +59,7 @@ class CausalCosmos3ConditionModel(PreTrainedModel):
         # meta_init is the offline runtime's convention; neither mode loads VAE
         # weights until raw video encoding is actually requested.
         self.video_vae = None
+        self.repa_teacher = None
 
     @property
     def device(self):
@@ -80,7 +81,20 @@ class CausalCosmos3ConditionModel(PreTrainedModel):
                 raise ValueError("get_condition requires condition config vae_path")
             self.video_vae = Cosmos3VideoVAE(self.config.vae_path, device=self.device, dtype=self.dtype)
             self.video_vae.eval().requires_grad_(False)
-        return {"samples": self.video_vae.encode_pack(samples)}
+        encoded = self.video_vae.encode_pack(samples)
+        if self.training and self.config.repa_teacher_path:
+            if self.repa_teacher is None:
+                from .repa import DinoRepaTeacher
+
+                self.repa_teacher = DinoRepaTeacher(
+                    self.config.repa_teacher_path,
+                    device=self.device,
+                    dtype=self.dtype,
+                    batch_size=self.config.repa_batch_size,
+                )
+            for raw, item in zip(samples, encoded, strict=True):
+                item["repa_target"] = self.repa_teacher(raw)
+        return {"samples": encoded}
 
     @torch.no_grad()
     def process_condition(self, samples):
@@ -234,4 +248,6 @@ class CausalCosmos3ConditionModel(PreTrainedModel):
         if "action_tokens" in inputs:
             inputs["action_tokens"] = inputs["action_tokens"].masked_fill(~inputs["action_mask"], 0)
         targets.update(spans=spans, loss_masks=loss_masks)
+        if "repa_target" in samples[0]:
+            targets["repa"] = [sample["repa_target"] for sample in samples]
         return inputs, targets

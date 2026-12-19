@@ -341,6 +341,46 @@ torchrun --standalone --nproc_per_node=8 tasks/train_causal_cosmos3.py \
   --model.model_path /path/to/pretrained/Cosmos3-WAM
 ```
 
+#### Optional DINOv3 REPA for RoboTwin C2R
+
+The [REPA recipe](../../configs/dit/posttraining/causal_cosmos3_edge_action_frame_repa.yaml)
+starts from the same WAM and Clean data. Set the WAM root and dataset paths as
+above and set `model.condition_model_cfg.repa_teacher_path` to a local HF
+DINOv3 ViT-L/16 directory containing `config.json` and `model.safetensors`.
+The recipe allows only `repa_projector.*` to be missing from the initial WAM.
+
+```bash
+torchrun --standalone --nproc_per_node=8 tasks/train_causal_cosmos3.py \
+  configs/dit/posttraining/causal_cosmos3_edge_action_frame_repa.yaml
+```
+
+* The frozen teacher uses the same RGB frames and color jitter as the VAE.
+  It splits the RoboTwin canvas into the 256×320 head image and two 128×160
+  wrist images, resizes each independently to 224×224 with bilinear interpolation
+  and applies ImageNet normalization. All three cameras share the same batch.
+  `repa_batch_size` limits camera images per teacher forward (default 16).
+* After removing CLS and registers, each camera has a 14×14 DINO patch grid.
+  Adaptive average pooling produces an 8×10 head grid and two 4×5 wrist grids.
+  The two wrists sit side by side below the head. Flattening the 12×10 grid
+  matches the DiT patch order.
+  The condition frame is skipped. Frames 1–4, 5–8, etc. are averaged in groups
+  of four sampled frames, ignoring padded frames.
+* `model.model_config.repa_layer` selects the one-based decoder block (8 here).
+  Its generation hidden states for current future video tokens pass through a
+  two-layer SiLU MLP to `repa_dim` (1024 for ViT-L). The policy uses its usual
+  noisy inputs and a single backbone forward. Only positions with both a valid
+  teacher group and an active video loss mask contribute.
+* The trainer logs `repa_loss` as `repa_loss_weight` times the mean FP32
+  cosine distance, first averaged over valid tokens per sample and then over
+  samples per pack. A fully masked sample contributes zero. The recipe adds
+  this term at weight 5 to the video and action terms at weight 10 each.
+  Teacher execution is included in the VAE phase when timing is enabled.
+
+The projector travels with the transformer checkpoint. The teacher is loaded
+only for training and stays outside the transformer. Validation and inference
+skip alignment. Use the original frame recipe for the baseline, with
+`repa_loss_weight` defaulting to zero and no teacher path.
+
 The Bash wrapper `scripts/causal_cosmos3/training_scripts/train_video.sh` reuses the root `train.sh`
 launcher with `configs/data/video_datasets.yaml` sources. Set `DATA_CONFIG`
 to use another source YAML.
