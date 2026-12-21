@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import torch
 from torch import nn
+from torch.nn import functional as F
 from torch.utils.checkpoint import checkpoint
 from transformers import PreTrainedModel
 from transformers.utils import ModelOutput
@@ -75,6 +76,23 @@ def _action_from_video_gen_source(name: str) -> str | None:
     return None
 
 
+def _interpolate_video_weight(source, target_shape):
+    """Resize the differing axes of a GEN vector or Linear weight using FastWAM's interpolation."""
+    value = source.float()
+    for axis, size in enumerate(target_shape):
+        if value.shape[axis] == size:
+            continue
+        rows = value.movedim(axis, -1)
+        flat = rows.reshape(-1, 1, rows.shape[-1])
+        resized = F.interpolate(flat, size=size, mode="linear", align_corners=True)
+        value = resized.reshape(*rows.shape[:-1], size).movedim(-1, axis)
+    # FastWAM casts the resized weight back to source precision before applying alpha.
+    value = value.to(source.dtype)
+    if source.ndim >= 2 and source.shape[-1] != target_shape[-1]:
+        value = (value.float() * (source.shape[-1] / target_shape[-1]) ** 0.5).to(source.dtype)
+    return value.contiguous()
+
+
 class _WeightAudit:
     """按本次配置筛选并校验参数；缺失参数默认补初始化，也可显式限制范围。"""
 
@@ -94,17 +112,27 @@ class _WeightAudit:
             if not isinstance(patterns, (list, tuple)) or any(not isinstance(p, str) or not p for p in patterns):
                 raise ValueError(f"weight_loading.{key} must be a list of nonempty string patterns")
         init = policy.get("action_expert_init", "random")
-        if init not in ("random", "copy_video_gen"):
-            raise ValueError("weight_loading.action_expert_init must be random or copy_video_gen")
+        if init not in ("random", "copy_video_gen", "interpolate_video_gen"):
+            raise ValueError(
+                "weight_loading.action_expert_init must be random, copy_video_gen or interpolate_video_gen"
+            )
         if "action_expert_init" in policy and not model.config.use_action_expert:
             raise ValueError("weight_loading.action_expert_init requires an independent action expert")
-        if init == "copy_video_gen":
+        self._resized_targets = set()
+        if (
+            init == "interpolate_video_gen"
+            and model.config.action_num_attention_heads != model.config.num_attention_heads
+        ):
+            raise ValueError("interpolate_video_gen requires matching Video and Action query head counts")
+        if init != "random":
             for target, shape in self.expected.items():
                 source = _action_from_video_gen_source(target)
                 if source is None:
                     continue
-                if self.expected.get(source) != shape:
-                    raise ValueError(f"copy_video_gen requires matching shapes for {source} and {target}")
+                if self.expected[source] != shape:
+                    if init == "copy_video_gen":
+                        raise ValueError(f"copy_video_gen requires matching shapes for {source} and {target}")
+                    self._resized_targets.add(target)
                 self._source_to_action_targets.setdefault(source, []).append(target)
         self.skip_patterns = tuple(policy.get("skip_patterns", ()))
         # 不配置时自动初始化全部缺失参数；显式空列表则要求参数齐全。
@@ -144,17 +172,22 @@ class _WeightAudit:
             raise ValueError(f"Duplicate Cosmos3 weight: {name}")
         self.loaded.add(name)
         if name in self._source_to_action_targets:
-            cached = tensor.detach().cpu().clone()
+            source = tensor.detach().cpu()
             for target in self._source_to_action_targets[name]:
-                self._copy_cache[target] = cached
+                if target in self._resized_targets:
+                    self._copy_cache[target] = _interpolate_video_weight(source, self.expected[target])
+                else:
+                    self._copy_cache[target] = source.clone()
         return ConvertedCheckpointTensor(name, tensor)
 
     def finalize(self):
         missing = set(self.expected) - self.loaded
         if missing and self.initialize_missing_patterns == ():
             raise ValueError(f"Missing Cosmos3 weights: {sorted(missing)}")
-        copied_candidates = missing.intersection(self._copy_cache)
-        unloaded_missing = missing - copied_candidates
+        transferred = missing.intersection(self._copy_cache)
+        interpolated = transferred & self._resized_targets
+        copied_candidates = transferred - interpolated
+        unloaded_missing = missing - transferred
         if self.initialize_missing_patterns is not None:
             allowed = {
                 name
@@ -171,6 +204,9 @@ class _WeightAudit:
             "skipped": sorted(self.skipped),
         }
         initialized = []
+        if self._resized_targets:
+            self.model.weight_loading_report["interpolated_from_video_gen"] = sorted(interpolated)
+            logger.info_rank0("Interpolated %d independent Action GEN parameter(s) from Video GEN.", len(interpolated))
         action_hidden_size = (
             self.model.config.action_hidden_size
             if self.model.config.use_action_expert

@@ -1096,13 +1096,60 @@ def test_action_expert_copy_policy_and_strict_load(tmp_path):
         get_checkpoint_tensor_converter(Cosmos3Model(narrow))
 
 
+def test_action_expert_interpolation_from_nano(tmp_path):
+    config = tiny_config("nano", action_interface="none", action_dim=0, state_dim=0)
+    source = Cosmos3Model(config).state_dict()
+    layer = "layers.0."
+    q = layer + "self_attn.add_q_proj.weight"
+    o = layer + "self_attn.to_add_out.weight"
+    gate = layer + "mlp_moe_gen.gate_proj.weight"
+    for name in (q, o, gate):
+        rows, cols = source[name].shape
+        source[name] = torch.arange(rows * cols, dtype=torch.float32).reshape(rows, cols)
+    # Simulate an already-trained Action parameter in an otherwise Video-only checkpoint.
+    existing = layer + "self_attn.action_v_proj.weight"
+    source[existing] = torch.full((16, 16), 0.375)
+    save_file(source, tmp_path / "model.safetensors")
+    config = tiny_config("nano", **(FULL_EXPERT | dict(action_hidden_size=16, action_intermediate_size=24)))
+    config.weight_loading = {"action_expert_init": "interpolate_video_gen"}
+    model = Cosmos3Model(config)
+    load_model_weights(model, str(tmp_path), init_device="cpu")
+
+    report = model.weight_loading_report
+    for src, dst in (
+        (q, layer + "self_attn.action_q_proj.weight"),
+        (o, layer + "self_attn.to_action_out.weight"),
+        (gate, layer + "mlp_moe_action.gate_proj.weight"),
+    ):
+        source_rows, source_cols = source[src].shape
+        weight = model.get_parameter(dst)
+        rows, cols = weight.shape
+        # A linear ramp has a closed form under endpoint-aligned interpolation.
+        expected = torch.linspace(0, source_rows - 1, rows)[:, None] * source_cols
+        expected = (expected + torch.linspace(0, source_cols - 1, cols)) * math.sqrt(source_cols / cols)
+        torch.testing.assert_close(weight, expected)
+        assert dst in report["interpolated_from_video_gen"]
+    norm = layer + "self_attn.norm_action_q.weight"
+    assert norm in report["copied_from_video_gen"]
+    torch.testing.assert_close(model.get_parameter(norm), source[layer + "self_attn.norm_added_q.weight"])
+    torch.testing.assert_close(model.get_parameter(existing), source[existing])
+    assert existing not in report["interpolated_from_video_gen"]
+    assert "action_proj_in.weight" in report["initialized"]
+
+    invalid = tiny_config("nano", **(FULL_EXPERT | dict(action_num_attention_heads=2)))
+    invalid.weight_loading = {"action_expert_init": "interpolate_video_gen"}
+    with pytest.raises(ValueError, match="query head counts"):
+        get_checkpoint_tensor_converter(Cosmos3Model(invalid))
+
+
 @pytest.mark.parametrize("stage", ["pretraining", "posttraining"])
 @pytest.mark.parametrize(
     "variant, width, ffn, heads, indices, init",
     [
-        ("28l_2048", 2048, 9216, 16, None, "copy_video_gen"),
-        ("28l_1024", 1024, 4608, 16, None, "random"),
-        ("15l_1024", 1024, 4608, 8, [*range(0, 28, 2), 27], "random"),
+        ("edge_action_28l_2048", 2048, 9216, 16, None, "copy_video_gen"),
+        ("edge_action_28l_1024", 1024, 4608, 16, None, "random"),
+        ("edge_action_15l_1024", 1024, 4608, 8, [*range(0, 28, 2), 27], "random"),
+        ("nano_action_36l_1024", 1024, 4608, 32, None, "interpolate_video_gen"),
     ],
 )
 def test_action_expert_training_recipe(monkeypatch, stage, variant, width, ffn, heads, indices, init):
@@ -1110,7 +1157,7 @@ def test_action_expert_training_recipe(monkeypatch, stage, variant, width, ffn, 
 
     monkeypatch.setenv("WORLD_SIZE", "8")
     monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
-    recipe = f"causal_cosmos3_edge_action_{variant}"
+    recipe = f"causal_cosmos3_{variant}"
     args, dataset = parse_causal_cosmos3_args(
         [
             f"configs/dit/{stage}/{recipe}.yaml",
@@ -1137,7 +1184,7 @@ def test_action_expert_training_recipe(monkeypatch, stage, variant, width, ffn, 
     with torch.device("meta"):
         model = Cosmos3Model(config)
     assert [i for i, layer in enumerate(model.layers) if layer.expert_mode is ExpertMode.JOINT_ACTION] == (
-        indices or list(range(28))
+        indices or list(range(config.num_hidden_layers))
     )
     get_checkpoint_tensor_converter(model)
 
