@@ -115,7 +115,7 @@ sequenceDiagram
     A->>P: reset，开始一个 episode
     loop episode 中的每个预测块
         A->>P: predict_next_block(BlockInput)
-        P->>P: 编码新增观测，更新观测 KV 和 VAE 状态，推进 next_frame
+        P->>P: 编码新增观测，更新观测 KV 和 VAE 状态，推进 next_latent_index
         loop 采样阶段（Policy 为 video_action，IDM 依次为 video、action）
             P->>S: _sample_stage 调用 sample_block
             loop 当前阶段的每个去噪时间步
@@ -136,7 +136,7 @@ sequenceDiagram
 
 | 生命周期 | 保留或更新的状态 |
 | --- | --- |
-| 跨块观测历史 | 每个 `CachedInference` 分支复用文本 KV，保留最近 `history` 个观测 latent 帧的 KV。VAE 保留观测编解码状态。只有新观测提交成功，Pipeline 才推进 `next_frame`。 |
+| 跨块观测历史 | 每个 `CachedInference` 分支复用文本 KV，保留最近 `history` 个观测 latent 帧的 KV。VAE 保留观测编解码状态。只有新观测提交成功，Pipeline 才推进 `next_latent_index`。 |
 | IDM 动作阶段 | 刚生成的视频 KV 临时供本阶段的所有去噪步读取。动作阶段结束时恢复原来的观测 KV。 |
 | 单个去噪步 | `CachedInference` 子类读取本分支 KV，计算当前时间步的速度预测。Sampler 按需合并 CFG 分支，用 `scheduler.step()` 更新带噪样本，再进入下一步。 |
 
@@ -149,7 +149,7 @@ sequenceDiagram
 | `InferenceServer` | 监听、封解包、准入锁、连接生命周期、请求计时和传输层错误返回 | 图像预处理、动作语义、KV、采样 |
 | `CausalCosmos3ServerSession` | prompt/control_mode、observation_step/executed_steps 校验，协议图像与 unified55 适配，响应、reset、累计视频读取与 MP4 封装 | 去噪循环、直接操作 KV、观测编码编排 |
 | `CausalCosmos3OfflineRunner` | 读取 episode/NPZ、horizon、任务循环、反馈来源、GT 对照、有效尾块与时间戳、汇总结果 | WebSocket、机器人执行、独立复制采样算法 |
-| `CausalCosmos3Pipeline` | 管理模型资源、各 CFG 分支的生命周期和流式 VAE。每块提交观测并推进 `next_frame`，安排 Policy / IDM 的采样阶段及 IDM 临时视频 KV 的使用范围，最后还原物理动作、解码并累计预测 RGB。处理计算失败和 episode 重置 | 网络消息、数据集路径选择、完整 episode 循环、写输出目录、选择反馈来源 |
+| `CausalCosmos3Pipeline` | 管理模型资源、各 CFG 分支的生命周期和流式 VAE。每块提交观测并推进 `next_latent_index`，安排 Policy / IDM 的采样阶段及 IDM 临时视频 KV 的使用范围，最后还原物理动作、解码并累计预测 RGB。处理计算失败和 episode 重置 | 网络消息、数据集路径选择、完整 episode 循环、写输出目录、选择反馈来源 |
 | [CachedInference](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/inference_cache.py#L24) 及其子类 | 每个实例维护一个 CFG 分支的文本和观测视频 KV。Policy / IDM 子类复用这些 KV，在给定时间步执行一次模型前向，返回视频或动作的速度预测。IDM 子类还提供临时挂载和恢复生成视频 KV 的接口 | 遍历去噪时间步、合并 CFG 分支、选择采样阶段 |
 | Sampler（[sampling.sample_block](../../veomni/models/diffusers/causal_cosmos3/inference/sampling.py#L18)） | 执行一个采样阶段。初始化噪声，遍历调度器的时间步，调用对应的 `CachedInference` 子类计算速度，按需合并 CFG 分支，再以 `scheduler.step()` 更新样本。返回该阶段的结果和随机种子 | 决定 Policy / IDM 的阶段顺序、维护跨块观测 KV、推进 episode |
 
@@ -185,7 +185,7 @@ Session 仍负责把客户端的每步多相机观测转成训练布局的 RGB �
 | --- | --- | --- |
 | `vae` 内的 `_enc_feat_map` / `_feat_map` | 新 RGB 推进编码缓存；已提交观测 latent 推进解码缓存，当前预测在临时解码分支中处理 | 调用 `vae.reset_stream()` 清空两套缓存，不重载权重 |
 | `kv_caches` | `update_und_cache` 初始化 cond/uncond 文本 KV；`update_video_cache` 提交视频历史；IDM 动作阶段临时追加生成视频 KV，结束后恢复 | 丢弃全部缓存对象及其文本、视频 KV 和位置 |
-| `next_frame` | Pipeline 唯一可变时间游标，表示下一段尚未提交为观测的绝对 latent 起始索引；encoder、全部 CFG 历史 KV 和观测 decoder 更新成功后增加本次 latent 数；预测不推进 | 归零，等待初始 latent 0 |
+| `next_latent_index` | Pipeline 唯一可变时间游标，表示下一段尚未提交为观测的绝对 latent 起始索引；encoder、全部 CFG 历史 KV 和观测 decoder 更新成功后增加本次 latent 数；预测不推进 | 归零，等待初始 latent 0 |
 | 本 episode 的 `caption` / `self.fps` | `reset(prompt=..., fps=...)` 绑定任务描述与动作控制 FPS；视频 FPS 由 `self.fps / geometry.video_stride` 推导 | 清除旧绑定后采用本次参数；未提供的字段为 None，不继承旧值或自动读取配置 |
 | 本 episode 绑定的 task/masks/几何 | 首次块输入绑定，后续输入校验一致 | 清除，允许新 episode 重新绑定 |
 | IDM 临时视频段与恢复信息 | 调用局部保存各 CFG 分支追加前的历史 KV、长度与位置；生成 V 的 KV 临时追加，动作阶段退出时恢复 | 清除临时视频段及恢复信息 |
@@ -194,7 +194,7 @@ Session 仍负责把客户端的每步多相机观测转成训练布局的 RGB �
 | `needs_reset` | 计算失败后需要重置 | reset 成功后清除，恢复可接收首帧的状态 |
 
 删除 Pipeline 的 `next_block_index`、`observation_revision`、`decode_revision`，以及 cache 的
-`revision` 和独立可变 `next_frame` 副本。各分支只接收 Pipeline 指定的观测/目标位置；
+`revision` 和独立可变的帧游标副本。各分支只接收 Pipeline 指定的观测/目标位置；
 持久 `frame_ids` 保留为 KV 内容的绝对位置元信息，不作为独立游标推进。
 预测位置表按本次调用的目标起点派生并在去噪期间复用，不另用版本号管理有效性。
 所有阶段与临时结果限定在同一次串行调用内；不返回可复用的计算上下文，也不另存 episode 代次计数。
@@ -217,7 +217,7 @@ reset 可以重复调用，但不能与推理同时执行；释放缓存引用�
 
 VAE 构造后先执行一次 `reset_stream()`，保证冷启动时两套缓存字段已经存在。
 Pipeline 统一通过 `reset(prompt=None, fps=None)` 转调 `vae.reset_stream()`；
-同时清理 Pipeline 的几何绑定、观测 decoder、KV、IDM 临时缓存，并将 next_frame 归零。VAE 层统一使用 `reset_stream()`，
+同时清理 Pipeline 的几何绑定、观测 decoder、KV、IDM 临时缓存，并将 next_latent_index 归零。VAE 层统一使用 `reset_stream()`，
 不新增 `reset()` 别名，也不保留 `stream_encoder()` 工厂。
 
 #### 增量编码与解码
@@ -268,12 +268,12 @@ Pipeline 统一通过 `reset(prompt=None, fps=None)` 转调 `vae.reset_stream()`
 
 ### 3.6 唯一时间游标、生成范围与 mRoPE
 
-`next_frame` 的单位固定为 **video latent 帧**，不是 RGB 帧、动作步或 mRoPE 坐标。
+`next_latent_index` 的单位固定为 **video latent 帧**，不是 RGB 帧、动作步或 mRoPE 坐标。
 索引相对于本次 reset 后的序列；离线 reader 的数据集起始偏移与时间戳由 Runner 另行映射。
 reset 后为 0；初始 RGB 生成 latent 0，观测更新成功后变成 1。
 后续每批完整观测增加一个 latent 块；预测、IDM 临时 KV 与预测解码均不推进它。
 
-观测更新完成后，将 `n = next_frame` 固定为本次调用的目标起点。以下均为局部派生值，
+观测更新完成后，将 `n = next_latent_index` 固定为本次调用的目标起点。以下均为局部派生值，
 不存为第二套进度状态；范围统一使用左闭右开区间：
 
 ```python
@@ -323,12 +323,12 @@ Pipeline 为每块生成完整动作和视频。Runner 仅保留尾块有效动�
 - 视频使用 `fps=self.fps/S`、`temporal_compression_factor=C`，默认 base temporal compression 也为 C。
   `t = position_offset + (local_index + start) / (video_fps/C) * (base_fps/C)`。
 - 初始 latent 的 start=0、count=1，其所有 patch 的时间坐标均为 position_offset；
-  h/w 按 patch 后网格从 0 展开，宽度变化最快。`next_frame=0` 不等于 mRoPE 时间坐标为 0。
+  h/w 按 patch 后网格从 0 展开，宽度变化最快。`next_latent_index=0` 不等于 mRoPE 时间坐标为 0。
 - 目标视频使用 start=n、count=B；state 沿用 latent 位置 n-1 和一个空间 token。
   动作使用 start=action_start+1、count=A、1×1 网格、fps=self.fps、
   temporal_compression_factor=1、base_temporal_compression_factor=C，保持现有跨模态位置数学。
-- 默认 reset_spatial_indices=True，h/w 不加时间偏移；`next_frame` 不能同时加进 temporal_offset。
-  函数返回的第二项 next_temporal_offset 是 mRoPE 坐标偏移，不能拿来更新 next_frame。
+- 默认 reset_spatial_indices=True，h/w 不加时间偏移；`next_latent_index` 不能同时加进 temporal_offset。
+  函数返回的第二项 next_temporal_offset 是 mRoPE 坐标偏移，不能拿来更新 next_latent_index。
 
 `prediction_tables` 可按 video/action/state 分片，在本次多阶段采样中复用；video-only 路径只取
 video 部分。它是派生计算结果，不是记录“处理到哪里”的状态。
@@ -381,7 +381,7 @@ def reset(self, prompt=None, fps=None):
     if fps is not None:
         validate_positive_finite_fps(fps)  # 拒绝 bool
     clear_episode_state()  # VAE 编解码流、KV、进度、IDM 临时缓存、绑定与失败标志等
-    self.next_frame = 0
+    self.next_latent_index = 0
     self.video_prediction = []
     self.caption = prompt
     self.fps = None if fps is None else float(fps)
@@ -430,21 +430,15 @@ NPZ reader 本身需要有效 FPS，Runner 必须先按同一规则解析值供 
 | `anchor_state` | canonical unified55 物理量浮点 `[55]`；不是已经归一化的 state token |
 | `state_mask` / `action_mask` | bool `[55]`，来源在 adapter/reader 中确定，跨块不可随意变化 |
 | `task` | `policy` 或 `inverse_dynamics` |
-| `start_frame` | 本次新增观测的绝对 latent 起始索引，必须为非 bool 的非负整数且等于更新前的 next_frame；初次为 0，随后为 1、1+B、1+2B…；它是输入位置标签，不是额外计数器 |
 
 Pipeline 处理 action/state normalization，构造未知目标，维护内部流式观测上下文，
 调用现有采样核心并还原动作。canonical 输入不得再次应用数据源通道 mapping。
 caption/FPS 已由 `reset(prompt=..., fps=...)` 绑定，不属于逐块 `BlockInput`；Pipeline 负责组织结构化 prompt 和文本 token。
 自主 rollout 产生的 RGB 和动作由 Runner 在下一次调用中显式提供，Pipeline 不自行反馈。
 调用方传入的是本次需要处理的观测帧或新增视频片段，不重复传入完整历史，也不传入 KV/encoder。
-删除 `BlockInput.block_index`。start_frame 标记的是**输入观测**，不是更新后待预测视频的起点。
-它使 Pipeline 能在修改 VAE/KV 前拒绝重复或跳跃输入；只有形状相同的 RGB 无法完成此校验。
-Session 从已校验的 observation_step/反馈区间换算输入位置，Runner 从 reader 的切片位置换算；
-不得为重发的旧 RGB 随意填上新的 start_frame。该标签不能识别内容伪标或跨 episode 的同号旧请求，
-上层必须隔离 reset 前的在途消息，离线切片位置相对本次序列起点计算。
-例如在线动作步 step=0 时输入 start_frame=0；后续完整反馈满足 step>=A 且 step%A=0，
-其输入 start_frame 为 `1 + (step-A)//(S*C)`，不能直接用更新后的目标起点代替。
-自主 rollout 下一次反馈沿用上一结果 latent_range 的起点；teacher forcing 按对应真实区间切片。
+Session 用 observation_step 校验反馈顺序，离线 Runner 按切片或 rollout 循环顺序提交观测。
+Pipeline 将每次输入追加在当前 `next_latent_index` 处。直接调用者须保证输入有序，同一批 RGB 重复提交会占用新的位置。
+Runner 在调用前读取该游标，将它写入块记录的 `observation_start_frame`。
 
 ### 4.3 离线 teacher forcing 也按块传观测
 
@@ -461,7 +455,7 @@ Session 从已校验的 observation_step/反馈区间换算输入位置，Runner
 
 Pipeline 将统一输入准备为 compact encoded sample、内部 cache branches、decode context 和 anchor，
 再执行单块采样与动作还原。compact sample 的局部切片位置只描述张量布局，不是 episode 进度；
-绝对位置与随机流统一来自观测更新后的 next_frame，不传 cache_revision 或 block_index。
+绝对位置与随机流统一来自观测更新后的 next_latent_index，不传 cache_revision 或 block_index。
 teacher window 只是 Runner 读取的数据范围。
 
 IDM 始终先单独生成 V，再临时压入 video_cache、生成 A 并移除 V。
@@ -494,7 +488,7 @@ Pipeline 始终维护观测前缀对应的 decoder 特征。每次 `predict_next
 KV 已恢复后，校验目标范围和视频 latent 形状，自动调用一次
 `vae.decode_stream(prediction.video_latents, commit_cache=False)` 解码完整预测块。
 VAE 内部恢复观测 decoder 后返回 RGB；统一入口校验整块帧数并转为 CPU RGB，
-整块成功后将该结果追加到 `video_prediction`；不再推进 next_frame。
+整块成功后将该结果追加到 `video_prediction`；不再推进 next_latent_index。
 不能把 compact sample 的零占位当成真实前缀，也不能把预测 decoder 状态直接提交为观测状态。
 
 Pipeline 不再设置独立的 `decode_prediction()` 方法；Session/Runner 不主动解码，也不保留
@@ -547,20 +541,20 @@ Runner 在运行前检查该配置；关闭时提前报错并提示开启，不�
 
 ### 4.5 Pipeline 推进、reset 与失败语义
 
-1. 先校验输入类型、start_frame、几何、mask、prompt 及生命周期标志，再修改编码器或缓存。
+1. 先校验输入类型、几何、mask、prompt 及生命周期标志，再修改编码器或缓存。
    调用方等待本次预测返回后再发起下一次调用。统一入口按任务顺序完成观测更新、采样和解码。
-2. 消费本次反馈，同步更新 encoder、全部 CFG 历史 KV 和观测 decoder，成功后才推进 next_frame。
+2. 消费本次反馈，同步更新 encoder、全部 CFG 历史 KV 和观测 decoder，成功后才推进 next_latent_index。
    冻结本次局部目标范围，采样、解码并恢复观测 decoder；整次成功后追加 RGB，不再推进游标。
-   next_frame 表示观测边界，不表示已成功输出多少块；同一调用只能追加一次结果。
+   next_latent_index 表示观测边界，不表示已成功输出多少块；同一调用只能追加一次结果。
 3. VAE/KV 已经变更后发生异常，不能只回滚游标并继续：先完成临时作用域清理，再调用
    `vae.reset_stream()` 清空编解码缓存，释放 KV、IDM 临时段及快照，并设置 needs_reset。
-   失效后的 next_frame 不可用于继续计算，显式 reset 才重新置零；预测解码失败同样执行此规则。
+   失效后的 next_latent_index 不可用于继续计算，显式 reset 才重新置零；预测解码失败同样执行此规则。
    Pipeline 内部失效处理保留此前成功块的 video_prediction，失败块不追加；失败清理后不得再恢复旧缓存。
    在线断开不额外 reset，剩余状态和累计视频留到新连接接入时清空；原连接已经终止，
    新连接在任何请求前必须 reset，因此不提供跨连接获取旧录像的窗口。
 4. 在线输入校验及请求处理失败统一按下述连接终止契约处理，不能仅返回错误后继续收取下一条消息。
    OfflineRunner 仍终止本次运行、在 finally 中 reset 后向外抛出异常，不涉及 WebSocket。
-5. 输入校验失败且尚未修改状态时，Pipeline 校验本身不推进或破坏 VAE/KV、next_frame；
+5. 输入校验失败且尚未修改状态时，Pipeline 校验本身不推进或破坏 VAE/KV、next_latent_index；
    在线 Server 随后仍关闭连接，待当前计算退出后仅释放占用；新连接接入时才 reset 全部
    episode 状态，不支持在原连接修正后重发。
 6. Runner 按 horizon 结束循环，汇总有效动作并读取累计视频。
@@ -569,7 +563,7 @@ Runner 在运行前检查该配置；关闭时提前报错并提示开启，不�
 #### 在线错误响应、断开与新连接 reset
 
 以下为目标协议，覆盖请求解包、字段/顺序校验、观测预处理、Pipeline 计算、动作协议转换、
-响应序列化/发送以及 reset/finish_video 请求处理中的错误。输入问题包括 start_frame 或
+响应序列化/发送以及 reset/finish_video 请求处理中的错误。输入问题包括
 observation_step 不匹配、帧数/shape/dtype 错误、无效状态、缺失 prompt/FPS、未 reset 就改变
 task/mask/几何等；不再区分“可在原连接修正”的输入错误与需要终止连接的计算错误。
 
@@ -616,11 +610,9 @@ Pipeline 计算成功、响应交付与机器人执行是不同完成点；本�
 需要保留的视频必须在连接正常期间成功获取，已经交付的独立结果/视频快照不受清理影响。
 
 Pipeline/cache 的计算状态、输入校验和种子均不再使用 revision 或块计数。
-在线 observation_step/executed_steps 仍属于协议中的动作步校验；为保持既有客户端兼容，
-成功响应的旧 `revision` 字段可由完整 action_range 的结束位置除以 actions_per_block 派生，
-从 1 开始，不另存计数、不传回 Pipeline，也不用于驱动计算。初次响应由本次输入 start_frame=0 判断。
-当前 [ObservationSequence.prepare](https://github.com/Meta-Intelligence-Project/Causal-WAM-Veomni/blob/0115eb342416f7e942f6725e5e793a42fa85c723/veomni/models/diffusers/causal_cosmos3/inference.py#L774)
-的内部 revision 及 [Session](../../tasks/client_server/server/session.py#L286) 的自增响应计数在迁移时移除。
+在线 Session 用 `observation_step` 和 `executed_steps` 校验反馈顺序和已执行动作数。
+成功响应返回当前请求的 `observation_step` 和本块的 `execute_steps`。
+Session 将本次动作范围的结束位置记为下一次期望的 `observation_step`。初次响应由请求的 observation_step=0 判断。
 
 ### 4.6 Pipeline 内部三个计算方法
 
@@ -630,9 +622,9 @@ Session/Runner 不需要接触 encoder/KV 或分别管理各阶段进度。方�
 
 | 方法 | 核心职责 | 不承担的职责 |
 | --- | --- | --- |
-| `update_und_cache(*, image_size, task=None)` | format prompt、tokenize、创建或复用文本 KV | 编码视频、采样动作、推进 next_frame |
-| `update_video_cache(pixels)` | 检查文本 KV、编码新增观测、同步更新历史视频 KV 与观测 decoder，成功后推进 next_frame | 当前块去噪、自动采用预测视频作为历史 |
-| `_sample_stage(..., ranges)` | 读取文本/视频缓存，按本次局部范围执行 video/action/video_action 采样及动作还原 | 永久提交预测视频为观测历史、推进 next_frame |
+| `update_und_cache(*, image_size, task=None)` | format prompt、tokenize、创建或复用文本 KV | 编码视频、采样动作、推进 next_latent_index |
+| `update_video_cache(pixels)` | 检查文本 KV、编码新增观测、同步更新历史视频 KV 与观测 decoder，成功后推进 next_latent_index | 当前块去噪、自动采用预测视频作为历史 |
+| `_sample_stage(..., ranges)` | 读取文本/视频缓存，按本次局部范围执行 video/action/video_action 采样及动作还原 | 永久提交预测视频为观测历史、推进 next_latent_index |
 
 #### `update_und_cache()`：文本准备与缓存
 
@@ -655,16 +647,15 @@ def update_und_cache(self, *, image_size, task=None):
 #### `update_video_cache()`：推进历史观测
 
 ```python
-def update_video_cache(self, pixels, *, start_frame, task=None):
+def update_video_cache(self, pixels, *, task=None):
     ...
 ```
 
-`pixels` 沿用 `BlockInput.pixels` 的 CPU RGB uint8 `[3,T,H,W]` 契约；
-不接收 observation_index 或 revision；统一入口已校验 block_input.start_frame 等于更新前的 next_frame。
+`pixels` 沿用 `BlockInput.pixels` 的 CPU RGB uint8 `[3,T,H,W]` 契约。
 caption/FPS 从 `reset(prompt=..., fps=...)` 绑定的 Pipeline 字段读取，不作为该方法参数。
 
 1. 检查 prompt/FPS 已绑定、序列可用且当前处于统一入口的观测阶段；以局部 start 保存更新前的
-   next_frame。start=0 表示初始观测，随后只能接收完整反馈块，不允许在预测阶段重新进入。
+   next_latent_index。start=0 表示初始观测，随后只能接收完整反馈块，不允许在预测阶段重新进入。
 2. 从 `pixels.shape[-2:]` 取得 `image_size`，校验它与已绑定布局一致；检查各 CFG 分支的文本 KV，
    缺失时调用 `update_und_cache(image_size=...)`。必须在推进 VAE/视频历史前完成文本准备。
 3. 用 `vae.encode_stream()` 编码新增 RGB；首次必须得到一个 latent 帧，后续必须得到
@@ -674,7 +665,7 @@ caption/FPS 从 `reset(prompt=..., fps=...)` 绑定的 Pipeline 字段读取，�
    保留原有绝对位置和历史预算淘汰规则；部分更新失败按第 4.5 节让整条序列失效。
 5. 将本次已提交观测 latent 送入 `vae.decode_stream()`，丢弃其 RGB，
    使 decoder 历史与全部分支包含同一观测前缀；不累计完整 latent 前缀，不保存解码版本。
-   编码、全部分支和 decoder 均成功后，一次性设置 next_frame=start+count。
+   编码、全部分支和 decoder 均成功后，一次性设置 next_latent_index=start+count。
    IDM 的生成视频临时 KV 不经过此方法，不推进观测 encoder/decoder。
    方法不向 Session/Runner 暴露 KV；此步失败也让整条序列失效，不能只恢复游标后重试。
 
@@ -691,13 +682,13 @@ def _sample_stage(
     state_mask,
     action_mask,
     stage,                       # "video" / "action" / "video_action"
-    ranges,                        # 本次调用从 next_frame 派生的不可变范围
+    ranges,                        # 本次调用从 next_latent_index 派生的不可变范围
 ):
     ...
 ```
 
-- 校验文本与初始视频历史已建立、观测阶段已完整结束，且 ranges.latent_start == next_frame。
-  ranges 由统一入口在观测更新后创建，不接受上层构造；持久 frame_ids 的末帧应为 next_frame-1。
+- 校验文本与初始视频历史已建立、观测阶段已完整结束，且 ranges.latent_start == next_latent_index。
+  ranges 由统一入口在观测更新后创建，不接受上层构造；持久 frame_ids 的末帧应为 next_latent_index-1。
   `anchor_state` 和 mask 沿用 `BlockInput` 契约；阶段选择由 `stage` 明确控制，
   有效通道 mask 不充当“是否生成该模态”的开关。
 - 不再接收 `condition_video`、`condition_video_latents` 或 `condition_actions` 参数。
@@ -709,7 +700,7 @@ def _sample_stage(
 - `action` 阶段要求同一次调用、相同 ranges 的临时 V 已在所有 CFG 分支就绪；
   缺失、过期或部分分支未准备成功时拒绝执行。只采样动作噪声并计算动作速度，固定视频 KV 在去噪中复用。
 - `video` / `video_action` 不允许在已有临时 V 时开始；每次去噪不改写缓存。
-  本方法不调用 `update_video_cache()`，不推进 next_frame；临时 V 的压入/移除由统一入口负责。
+  本方法不调用 `update_video_cache()`，不推进 next_latent_index；临时 V 的压入/移除由统一入口负责。
 
 | `stage` | 当前块条件 | 采样及输出语义 |
 | --- | --- | --- |
@@ -729,7 +720,7 @@ video-only 的条件语义在本次设计中已确定；当前源码仍需实现
 #### `predict_next_block()`：三个方法的编排与提交
 
 先完整校验 `BlockInput`，再调用一次 `update_video_cache()`；该方法按需调用 `update_und_cache()`。
-观测提交完成后固定 `start = next_frame`，按第 3.6 节创建本次局部 ranges 与分支位置表，
+观测提交完成后固定 `start = next_latent_index`，按第 3.6 节创建本次局部 ranges 与分支位置表，
 直到输出提交前不再更新观测。阶段范围不能根据追加临时 KV 后的 token 长度重新推算。
 随后按任务选择，teacher forcing、在线和自主 rollout 共用同一块内算法：
 
@@ -750,13 +741,13 @@ IDM 的具体步骤：
 4. 在 `finally` 中移除刚压入的生成视频 KV，恢复全部 CFG 分支。
    成功、动作采样异常和部分分支 prefill 失败都必须执行清理；中途失败继续按第 4.5 节使序列失效。
 5. 缓存恢复成功后，组装 V + A 的 `BlockPrediction`；自动解码 V 一次，恢复观测 decoder，
-   追加整块预测 RGB 到 `video_prediction`，next_frame 保持不变，等待下一次显式观测反馈。
+   追加整块预测 RGB 到 `video_prediction`，next_latent_index 保持不变，等待下一次显式观测反馈。
 
 临时 KV 被移除不等于丢弃视频结果：V 的 latent 保留到结果解码完成，再按正常生命周期释放。
-阶段间不 reset、不推进 next_frame、不将临时 V 留给下一块作为历史。
+阶段间不 reset、不推进 next_latent_index、不将临时 V 留给下一块作为历史。
 当前 [sample_rollout_block](https://github.com/Meta-Intelligence-Project/Causal-WAM-Veomni/blob/0115eb342416f7e942f6725e5e793a42fa85c723/veomni/models/diffusers/causal_cosmos3/inference.py#L834)
 仍是联合 prior 后重采样动作，必须替换其 IDM 编排；共享去噪积分器，无需复制第二套积分循环。
-`BlockInput` 仅保留任务、当前观测及其 start_frame、状态与 mask，不暴露内部阶段或条件视频参数。
+`BlockInput` 仅保留任务、当前观测、状态与 mask，不暴露内部阶段或条件视频参数。
 
 ## 5. 缓存与反馈必须保留的语义
 
@@ -809,7 +800,7 @@ Session 的最终录像直接读取 Pipeline 累计的预测 RGB。离线 teache
 - **动作可见性**：每步把当前状态和含噪动作送入 Transformer。动作读取文本、原历史视频、临时 V、同块动作与状态。
   状态只读文本和自身，每步重新计算。scheduler 只更新动作，整段动作采样复用同一份视频 KV。
 - **时间位置**：V 使用当前目标块原有绝对视频位置；动作和状态也沿用该块位置。
-  压入 V 不改变 next_frame、持久 frame_ids、调用局部 ranges 或已构造的位置表，不能让动作错用
+  压入 V 不改变 next_latent_index、持久 frame_ids、调用局部 ranges 或已构造的位置表，不能让动作错用
   下一段的位置。临时段仅在当前调用内记录长度和位置，持久元信息仍只描述正式提交的观测前缀。
 - **历史预算**：临时段不参与持久历史的 eviction；追加前已有的历史 KV 必须完整保留。
   动作阶段可见长度为原保留历史加一个完整目标块，允许短暂超过 `history`，并据此估算峰值内存。
@@ -824,9 +815,9 @@ Session 的最终录像直接读取 Pipeline 累计的预测 RGB。离线 teache
 取消 `condition_video` 后，teacher forcing IDM 也执行“生成 V → 临时压入 → 生成 A → 移除 V”。
 目标块真实视频仅用于 Runner 评价/导出，尚未到达下一块时不能作为生成条件。
 
-#### 单一 next_frame 下的两阶段实例
+#### 单一 next_latent_index 下的两阶段实例
 
-默认几何为 A=32、S=4、C=4。假设本次观测更新完成后 next_frame=3，历史已提交到 latent 2：
+默认几何为 A=32、S=4、C=4。假设本次观测更新完成后 next_latent_index=3，历史已提交到 latent 2：
 
 | 阶段 | 计算或读取的内容 | 位置与缓存效果 |
 | --- | --- | --- |
@@ -834,12 +825,12 @@ Session 的最终录像直接读取 Pipeline 累计的预测 RGB。离线 teache
 | video-only 去噪 | 文本、历史视频、本块含噪视频 | 每步视频仍位于 latent 3、4；扩散 timestep 变化不改变帧索引；不写历史 KV |
 | 干净 V prefill | 第一阶段最终 V 读取文本、历史和本块 V | 沿用视频位置，每层 V 的 KV 临时追加 |
 | action-only 去噪 | 动作 query 读取文本、历史视频、V、当前含噪动作与 state | 动作数组范围始终为 `[32,64)`；state 使用原块位置，每步计算状态表示，只对动作做 scheduler 更新 |
-| 恢复与解码 | 移除临时视频 KV；V 在观测 decoder 的临时快照中解码并恢复 | 返回第一阶段 V 的 8 帧 RGB 与第二阶段 32 步动作，next_frame 仍为 3 |
-| 下一次反馈 | 新 RGB 重新编码为观测 latent 3、4 | 完整更新成功后 next_frame=5，下一目标 latent 才变为 `[5,7)` |
+| 恢复与解码 | 移除临时视频 KV；V 在观测 decoder 的临时快照中解码并恢复 | 返回第一阶段 V 的 8 帧 RGB 与第二阶段 32 步动作，next_latent_index 仍为 3 |
+| 下一次反馈 | 新 RGB 重新编码为观测 latent 3、4 | 完整更新成功后 next_latent_index=5，下一目标 latent 才变为 `[5,7)` |
 
 每帧有 P 个 patch 时，临时 V 在每层占 B*P 个 token；逻辑上 video_cache 从
 `[持久观测 KV]` 变成 `[持久观测 KV | 临时 V KV]`。临时写入没有改变“已提交观测到哪里”，
-不能把临时段末尾当成新的 next_frame，也不能把 latent 3、4 加入持久 frame_ids。
+不能把临时段末尾当成新的 next_latent_index，也不能把 latent 3、4 加入持久 frame_ids。
 
 prefill 使用第一阶段最终干净 latent，扩散 timestep=0；这里的 0 不是视频 frame index。
 不能复用最后一次去噪 forward 的 KV：其输入可能是积分器更新前的含噪 V。
@@ -851,21 +842,21 @@ prefill 使用第一阶段最终干净 latent，扩散 timestep=0；这里的 0 
 下列为作用域设计伪代码；辅助方法尚未实现，ranges 是调用局部只读数据，不是外部状态对象：
 
 ```python
-validate_input(block_input)  # 包含 start_frame == next_frame 和生命周期校验
+validate_input(block_input)  # 校验观测几何、状态、掩码和生命周期
 try:
     update_video_cache(block_input.pixels)
-    start = self.next_frame
+    start = self.next_latent_index
     ranges = derive_ranges(start, self.geometry)
     V = _sample_stage(stage="video", ranges=ranges, **stage_args)  # 只使用文本和历史视频作为条件
     # 进入失败也必须恢复已修改的分支；退出清理先于外层序列失效处理。
     with temporary_video_condition(V, ranges):
         A = _sample_stage(stage="action", ranges=ranges, state=state, state_mask=state_mask, **stage_args)
-    validate_prediction_phase(ranges, next_frame=self.next_frame)  # 临时 KV 已恢复且目标起点匹配
+    validate_prediction_phase(ranges, next_latent_index=self.next_latent_index)  # 临时 KV 已恢复且目标起点匹配
     rgb = self.vae.decode_stream(V, commit_cache=False)  # VAE 内部隔离写入并恢复观测 decoder
     validate_frame_count(rgb, expected=self.geometry.actions_per_block // self.geometry.video_stride)
     rgb = rgb.cpu()
     result = build_prediction(V, A, rgb, ranges)
-    append_prediction_rgb(rgb)  # 整次成功后提交一次；不推进 next_frame
+    append_prediction_rgb(rgb)  # 整次成功后提交一次；不推进 next_latent_index
     return result
 except Exception:
     invalidate_episode()  # 清计算缓存，needs_reset=True，保留此前成功 RGB
@@ -914,14 +905,14 @@ temporary_video_condition 不跨请求保留、不允许嵌套或交错，动作
 2. `update_video_cache()` 将初始 latent 及后续每个正式提交的观测块依次交给
    `vae.decode_stream(observed_latents)`，使用默认 `commit_cache=True`，忽略生成的观测 RGB，
    保留其 decoder 特征；无论逐次返回是否携带视频，
-   都按观测顺序推进。只有该步骤与全部 CFG 更新成功，update_video_cache 才推进 next_frame；
+   都按观测顺序推进。只有该步骤与全部 CFG 更新成功，update_video_cache 才推进 next_latent_index；
    同步调用顺序保证 decoder 与历史一致，不使用 decode_revision。
 3. `predict_next_block()` 仅使用当前调用的生成结果，确认处于采样完成且临时 KV 已恢复的阶段、
-   ranges.latent_start == next_frame，再调用
+   ranges.latent_start == next_latent_index，再调用
    `vae.decode_stream(prediction.video_latents, commit_cache=False)`。VAE 内部保存并隔离
    观测 decoder 快照，在临时分支中解码本块 latent。
 4. VAE 解码成功后恢复观测 decoder 快照并返回 RGB，不修改 encoder；Pipeline 的历史 KV 和
-   next_frame 不变。统一入口将整块预测转为 CPU RGB，仅在整个块成功时追加一次，不另有块计数。
+   next_latent_index 不变。统一入口将整块预测转为 CPU RGB，仅在整个块成功时追加一次，不另有块计数。
    内部重复解码不得推进观测历史或重复累计。下一次仍只用显式收到的 RGB 编码结果推进观测 decoder。
 5. 任一解码计算/恢复失败都由 Pipeline 清理整条序列的计算缓存并设置 needs_reset；不能先恢复部分字段就允许继续。
    临时快照必须释放，异常清理后不得又恢复旧缓存使失效序列复活；保留已成功块 RGB，失败块不得进入累计视频。
@@ -961,13 +952,13 @@ with create_server(session, host=host, port=port) as server:
    此初始化由 Server 自动执行，不依赖新客户端发送 reset 请求。
 2. Server 解包消息，调用 `session.infer(request)`。
 3. Session 校验反馈顺序、prompt、控制模式和相机形状；新 episode 的 prompt 确定后调用
-   `pipeline.reset(prompt=prompt, fps=self.fps)`，随后将本次观测帧/新增视频、当前状态与按第 4.2 节换算的 start_frame 构造为 `BlockInput`。
+   `pipeline.reset(prompt=prompt, fps=self.fps)`，随后将本次观测帧/新增视频、当前状态和掩码 构造为 `BlockInput`。
    连接建立时若还没有 prompt，只执行无参 reset；后续同一 episode 不重复 reset，改变 prompt/FPS 需重开序列。
 4. Session 调用 `pipeline.predict_next_block(block_input)`，不传外部计算状态，也不在每个 block 前 reset。
 5. Pipeline 内先 `update_video_cache()`（按需 `update_und_cache()`），再由 `_sample_stage()` 完成
    Policy 或两阶段 IDM；随后自动调用 `vae.decode_stream(..., commit_cache=False)`、
    将整块预测 RGB 转为 CPU，整块成功后追加一次到 video_prediction。
-   next_frame 只在本次观测提交时推进，按 `return_video` 决定是否返回当前 RGB。
+   next_latent_index 只在本次观测提交时推进，按 `return_video` 决定是否返回当前 RGB。
 6. Session 用 adapter 转换为 joint/EEF，更新协议进度；除原有字段外，配置开启时附带当前块 `video`，Server 封包发送。
 7. 客户端执行动作并反馈实际观测，重复步骤 2–6。连接内显式 reset 时通过 Session 清空 Pipeline；
    正常或错误断开时仅在计算退出后释放占用，不执行 episode reset；下一连接按步骤 1 清理旧状态，权重继续驻留。
@@ -1003,7 +994,7 @@ save_result(result, output, config=pipeline.config, checkpoint=checkpoint,
 1. teacher forcing 调用 `read_teacher_window()` 按配置读取指定窗口及 GT 动作。rollout 读取数据集初始观测或初始 NPZ，按第 5.4 节校验动作反馈的通道与几何。
 2. 每次运行开始调用 `pipeline.reset(prompt=caption, fps=resolved_fps)`；
    `resolved_fps` 按第 4.1 节规则取配置默认值、reader 解析值或显式覆盖；两种模式均逐块构造 `BlockInput`，
-   首次传初始帧与 start_frame=0，后续传新增视频、对应 start_frame 及当前物理状态；不传当前块未来视频条件。
+   首次传初始帧及其物理状态，后续传新增视频及当前物理状态；不传当前块未来视频条件。
 3. 循环调用 `pipeline.predict_next_block(block_input)`，内部每块更新一次视频历史、按需准备文本 KV，
    再按 task 调用 `_sample_stage()`；所有 IDM 均先生成 V、临时压入缓存、生成 A、移除 V，
    随后将第一阶段生成的 Vn 解码一次，将整块预测 RGB 追加到 `video_prediction`，teacher forcing 同样执行。
@@ -1016,7 +1007,7 @@ save_result(result, output, config=pipeline.config, checkpoint=checkpoint,
    `i` 从 0 开始，在本次输出内跨块连续计数，只覆盖实际返回的动作。teacher forcing 的 `target_offset` 只决定 reader 取哪一行 GT 动作，时间戳始终按控制步计算。
    `video_timestamps[j] = t0 + (j + 1) * video_stride / fps` 覆盖所有保存的预测帧，`j` 同样从 0 开始。默认 stride 为 4，首张预测帧对应第 4 步结束时刻，与 `actions[3]`（若返回）的目标时刻一致。
    teacher forcing 另外在结果和 `actions.npz` 中保存 `ground_truth_video_timestamps = sample["timestamps"][:N + 1:S]`，每个值对应 `ground_truth.mp4` 的一帧。该字段保留 reader 的源时间戳；当数据集存储帧率与生效控制频率不同时，按控制步配对的 GT 与预测可以具有不同的秒值。
-   正常返回与异常退出均在 finally 中调用 `pipeline.reset()`，释放本次运行的编解码缓存、临时快照和累计 RGB，并清零 next_frame；已交付的快照不受影响。
+   正常返回与异常退出均在 finally 中调用 `pipeline.reset()`，释放本次运行的编解码缓存、临时快照和累计 RGB，并清零 next_latent_index；已交付的快照不受影响。
 6. CLI 调用导出函数写文件；Runner 不把 identity 写回 Pipeline。
 
 已有 `InferenceResult.identity` 可承接输入来源；CLI 自身的 dataset/episode/task 等字段
@@ -1046,10 +1037,10 @@ save_result(result, output, config=pipeline.config, checkpoint=checkpoint,
 
 | 现有文件 | 具体改动 |
 | --- | --- |
-| [inference.py](https://github.com/Meta-Intelligence-Project/Causal-WAM-Veomni/blob/0115eb342416f7e942f6725e5e793a42fa85c723/veomni/models/diffusers/causal_cosmos3/inference.py#L124) | Pipeline 增加统一 reset、update_und_cache、update_video_cache、_sample_stage 和统一编排入口；吸收 ObservationSequence，移除独立 encoder 参数/工厂，改用 vae.encode_stream/reset_stream；唯一持有 next_frame，以局部范围和串行阶段管理预测/解码；删除版本与块计数，噪声改由目标 latent 起点派生；统一入口自动调用 vae.decode_stream(..., commit_cache=False)、校验整块帧数并累计 video_prediction、按 return_video 附带 RGB 并提供 get_video_prediction；移出完整循环和导出，删除 FD/window/no-KV 路径 |
+| [inference.py](https://github.com/Meta-Intelligence-Project/Causal-WAM-Veomni/blob/0115eb342416f7e942f6725e5e793a42fa85c723/veomni/models/diffusers/causal_cosmos3/inference.py#L124) | Pipeline 增加统一 reset、update_und_cache、update_video_cache、_sample_stage 和统一编排入口；吸收 ObservationSequence，移除独立 encoder 参数/工厂，改用 vae.encode_stream/reset_stream；唯一持有 next_latent_index，以局部范围和串行阶段管理预测/解码；删除版本与块计数，噪声改由目标 latent 起点派生；统一入口自动调用 vae.decode_stream(..., commit_cache=False)、校验整块帧数并累计 video_prediction、按 return_video 附带 RGB 并提供 get_video_prediction；移出完整循环和导出，删除 FD/window/no-KV 路径 |
 | [cosmos3_core/vae.py](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/vae.py#L24) | 删除 StreamingVideoEncoder/stream_encoder；新增 encode_stream、decode_stream(latents, *, commit_cache=True)、reset_stream，使用底层两套缓存；完整编解码临时隔离并恢复活动流；commit_cache=False 时内部隔离并恢复 decoder 状态，保留训练 forward/encode_pack 语义 |
-| [cosmos3_core/inference_cache.py](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/inference_cache.py#L24) | 拆分文本与初始视频 prefill；删除 revision、分支 next_frame 副本及过期版本校验，接收显式帧范围并构造 mRoPE；保留持久 frame_ids；补充 video-only 与临时 V 的 prefill/追加/恢复；IDM 条件限定在调用作用域内，避免 V 的 KV 重复拼接；保持历史 eviction 与 Policy 数学 |
-| [server/session.py](../../tasks/client_server/server/session.py#L60) | 类更名为 CausalCosmos3ServerSession；移除自行持有的 observations/kv_caches，reset 转调 Pipeline；每次传 start_frame、当前观测和状态，响应 revision 改为从结果范围派生；删除直接采样/VAE/KV 编排及录像 latent 累计；按配置返回当前 RGB，finish_video 读取累计 RGB 并编码 MP4，更新 metadata |
+| [cosmos3_core/inference_cache.py](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/inference_cache.py#L24) | 拆分文本与初始视频 prefill；删除 revision、分支 next_latent_index 副本及过期版本校验，接收显式帧范围并构造 mRoPE；保留持久 frame_ids；补充 video-only 与临时 V 的 prefill/追加/恢复；IDM 条件限定在调用作用域内，避免 V 的 KV 重复拼接；保持历史 eviction 与 Policy 数学 |
+| [server/session.py](../../tasks/client_server/server/session.py#L60) | 类更名为 CausalCosmos3ServerSession；移除自行持有的 observations/kv_caches，reset 转调 Pipeline；每次传当前观测和状态，用动作范围末端校验下一次反馈；删除直接采样/VAE/KV 编排及录像 latent 累计；按配置返回当前 RGB，finish_video 读取累计 RGB 并编码 MP4，更新 metadata |
 | [server/server.py](../../tasks/client_server/server/server.py#L188) | 初始化新类；新连接取得占用后绑定线程设备并自动 reset，成功后才发送 metadata/接收请求；请求失败记录详细日志、尽可能返回错误后关闭；finally 在计算退出后仅释放占用，移除断开时的 episode reset，shutdown 等待后单独清理 |
 | [server/policy.py](../../tasks/client_server/server/policy.py#L1) | 导出新类，并维护旧 CausalInferenceSession / CausalPolicy 别名 |
 | [离线 CLI](../../tasks/infer/infer_causal_cosmos3.py#L88) | 创建 OfflineRunner；移除 last_input_identity 依赖；task 仅保留 policy/inverse_dynamics，移除 forward_dynamics/all，迁移模式参数，保留其他 overrides 与产物路径 |
@@ -1109,8 +1100,8 @@ save_result(result, output, config=pipeline.config, checkpoint=checkpoint,
   原先通过这些入口组织推理的调用方改用 `pipeline.reset(prompt=..., fps=...)` 和 `pipeline.predict_next_block(block_input)`。Pipeline 内部直接管理各分支的 `CachedInference`。
 - ObservationSequence 仅作内部迁移，不增加外部状态工厂或状态兼容类；Session/Runner 调用点全部改为 reset 和逐块输入。
 - 删除 BlockInput/BlockPrediction 的 block_index 和内部 revision/observation_revision/decode_revision 契约，
-  输入改用 start_frame、输出携带派生范围；不为旧版本参数保留另一套进度机制。
-  旧网络响应 revision 仅按第 4.5 节派生，客户端动作步校验仍在 Session；不再保存或自增响应计数。
+  Pipeline 按调用顺序定位输入，输出携带派生范围；不为旧版本参数保留另一套进度机制。
+  Session 按第 4.5 节校验客户端反馈的动作步数。
   block records 若需保留序号只在导出时枚举，不能传回采样或位置构造。
   随机流按目标 latent 起点派生，运行记录标明新方案；同 base_seed 不承诺与旧版逐位一致。
 - 删除低层采样接口的 `initial_noise` 参数；旧调用传入该参数时明确报错，不静默忽略。
@@ -1146,7 +1137,7 @@ save_result(result, output, config=pipeline.config, checkpoint=checkpoint,
    分别记录随机流键迁移和 IDM 算法变更，不以新旧输出数值一致作为验收条件。
 3. **统一缓存归属和单块 API**：先迁移 VAE 三个流式接口、普通调用隔离及内部 decoder 快照/恢复；Pipeline 管理 VAE/KV、episode 字段与 reset，实现 BlockInput/BlockPrediction，封装流式观测和 Policy/IDM 阶段输入准备，移除真实未来视频条件及 pending 提升流程。
    拆分文本/视频 prefill；实现 `update_und_cache → update_video_cache → _sample_stage` 的职责边界，
-   由 `predict_next_block` 编排；Pipeline 唯一持有 next_frame，删除版本/块计数，以 start_frame 校验输入并派生目标范围。
+   由 `predict_next_block` 编排；Pipeline 唯一持有 next_latent_index，删除版本/块计数，按观测顺序追加并派生目标范围。
    实现第 4.6 节的纯视频去噪与临时 V 压入/动作采样/移除，阶段间不推进游标。
    同步推进观测 decoder，通过 decode_stream(..., commit_cache=False) 自动解码预测，
    VAE 内部恢复观测 decoder 后，由统一入口校验整块帧数并提交累计 RGB；
@@ -1184,7 +1175,7 @@ save_result(result, output, config=pipeline.config, checkpoint=checkpoint,
 - 删除 initial_noise 参数、注入分支与测试调用；旧参数明确拒绝，正常噪声由内部种子派生路径生成。
   本次迁移不保留或新增 Policy/IDM/VAE 数值对照，不用测试层噪声重放替代已删除的注入参数。
 - FD、task=all、window 和 kv_cache=false 在公共入口明确失败；兼容参数的合法固定值与 metadata 仍一致。
-- 同一个 Pipeline 顺序运行两个 episode，中间 reset 后权重不重载，encoder/decoder 特征、KV、IDM 临时缓存、位置、prompt 及累计视频全部清空，next_frame=0；不支持交错运行两条序列。
+- 同一个 Pipeline 顺序运行两个 episode，中间 reset 后权重不重载，encoder/decoder 特征、KV、IDM 临时缓存、位置、prompt 及累计视频全部清空，next_latent_index=0；不支持交错运行两条序列。
 - VAE 冷启动无需先完整 encode/decode；reset_stream 后两套底层缓存与索引初始化，首帧规则重新生效。
   流式 encode 保留当前精度和因果语义；流式 decode 检查各次输出帧数、形状及拼接顺序，
   覆盖首调用含多个 latent、后续调用不重复首帧、可选 patchify/unpatchify、非法格式与 tiling 明确拒绝。
@@ -1214,16 +1205,16 @@ save_result(result, output, config=pipeline.config, checkpoint=checkpoint,
 - 相同 canonical 观测、状态、任务、种子下，Session 和 Runner 向 Pipeline 提交一致的输入与配置，
   用固定返回值替身检查结果适配；共用实例测试时两次运行之间必须 reset，不比较真实模型输出或完整轨迹。
 - `update_video_cache` 首次自动准备文本 KV，后续观测复用；仅文本就绪时拒绝预测。
-  重复/乱序观测在 VAE/KV 修改前拒绝；各 CFG 分支初始化与失败清理一致。
+  在线 Session 在 VAE/KV 修改前拒绝步号重复或乱序的反馈；各 CFG 分支初始化与失败清理一致。
 - `_sample_stage(video_action)` 保留联合采样；`_sample_stage(video)` 的去噪目标只有视频 token/噪声/速度，
   不存在当前块状态或动作 token、动作噪声或动作输出，也不接受给定动作；不能用联合采样后丢弃动作代替。
 - `_sample_stage(action)` 仅在本块临时 V 就绪时执行；无临时段、过期段或 CFG 分支不齐时拒绝。
   动作只读取一次 V 的 KV，视频 prefill 每个分支每块执行一次，状态投影只在动作去噪的各步执行。
 - 用 scheduler 调用记录检查 IDM 的阶段步数：UniPC 配置 `steps=20` 时 V、A 各更新 20 次；使用固定时间表时，每个阶段各自从首步走到末步。
 - 观测更新 → 视频去噪 → 干净 V prefill/临时压入 → 动作去噪 → 恢复缓存 → 解码 V → 提交，顺序严格成立。
-  三种运行方式使用相同帧起点种子规则与独立动作噪声；每批观测只推进一次 next_frame，成功预测只追加一次 RGB。
-- 临时压入不推进 next_frame、持久 frame_ids、本次 ranges/位置表或 VAE 状态；
-  不淘汰已有历史。覆盖 history 已满、history 小于目标块、CFG、尾块 padding 和重复 start_frame 拒绝。
+  三种运行方式使用相同帧起点种子规则与独立动作噪声；每批观测只推进一次 next_latent_index，成功预测只追加一次 RGB。
+- 临时压入不推进 next_latent_index、持久 frame_ids、本次 ranges/位置表或 VAE 状态；
+  不淘汰已有历史。覆盖 history 已满、history 小于目标块、CFG、尾块 padding 和底层 KV 起点校验。
   移除后逐层历史 KV、长度和绝对位置与压入前完全一致，包含 Tensor 别名污染检查。
 - 对单个 CFG 分支 prefill 失败、动作去噪失败及恢复失败注入故障，验证全部分支清理且序列失效；
   失败块不解码/追加，已有成功 RGB 保留。成功路径中临时视频 KV 不跨块残留。
@@ -1231,8 +1222,8 @@ save_result(result, output, config=pipeline.config, checkpoint=checkpoint,
   提前送入模型，下一块才编码其真实反馈；检查 reader/Runner 向本块 Pipeline 提交的输入不含未来 GT。
   生成 V 不转为待提升历史，也不直接提交为下一块 KV。
 - 初始帧与每个新增块的编码/prefill 次数正确；块内去噪多次调用底层 cache.predict 不改写历史 KV，
-  重复/跳跃 start_frame 在状态修改前拒绝；eviction 后保留长度与绝对位置正确。
-- reset→初始观测→预测→反馈的 next_frame 依次为 0→1→1→1+B；预测/临时 prefill/解码不推进。
+  底层 cache.update 在写入前校验新增 KV 的起点连续；eviction 后保留长度与绝对位置正确。
+- reset→初始观测→预测→反馈的 next_latent_index 依次为 0→1→1→1+B；预测/临时 prefill/解码不推进。
   覆盖多批输入与历史淘汰，检查第 3.6 节的 latent/RGB/action 范围和 state 位置，初始 latent 0 的
   mRoPE 时间坐标为 position_offset；不同 FPS、CFG 文本长度和 patch 网格下均保持位置契约。
   检查 temporal_offset 固定、start_frame_offset 随帧推进，不能用 mRoPE 返回的 next offset 更新游标。
@@ -1255,7 +1246,7 @@ save_result(result, output, config=pipeline.config, checkpoint=checkpoint,
   Pipeline；当前计算和临时作用域退出后才释放占用，断开处理不执行 episode reset。
 - 新连接获得占用后，由 Server 自动绑定执行设备并调用 Session/Pipeline reset；验证 reset
   成功前不发送 metadata、不处理任何请求、不读取旧视频，客户端无需先发送 reset。初始化/reset
-  失败则关闭新连接并释放占用，不进入请求循环；正常 reset 后 next_frame=0、旧缓存/协议字段/视频清空。
+  失败则关闭新连接并释放占用，不进入请求循环；正常 reset 后 next_latent_index=0、旧缓存/协议字段/视频清空。
   服务继续接收新客户端且模型不重载，重连使用新真实观测开始，旧请求/动作不自动重放或重执行。
 - 新连接初始化、连接内显式 Session reset 和 Runner finally 清理均传递到 Pipeline；shutdown
   等待在途计算退出后单独清理。预测中不得 reset，清理不破坏已交付的独立结果/录像快照。
@@ -1309,12 +1300,12 @@ base_seed、派生种子和有效长度。随机流继续使用目标 latent 起
 ### 9.3 完成标准
 
 - Session 和 Runner 不再直接调用底层采样函数，正常生成均通过 Pipeline 单块接口。
-- Pipeline 独占一条活跃 episode 的 VAE 编解码流、KV、IDM 临时缓存、唯一时间游标 next_frame 和 video_prediction；reset 转调 vae.reset_stream 并清空全部序列数据及累计视频但保留权重，不提供外部推理状态类。
+- Pipeline 独占一条活跃 episode 的 VAE 编解码流、KV、IDM 临时缓存、唯一时间游标 next_latent_index 和 video_prediction；reset 转调 vae.reset_stream 并清空全部序列数据及累计视频但保留权重，不提供外部推理状态类。
 - StreamingVideoEncoder 和工厂已移除；Cosmos3VideoVAE 通过 encode_stream/decode_stream 使用底层两套缓存，普通编解码不破坏活动流；decode_stream 默认 commit_cache=True，预测传 False 并在 VAE 内恢复 decoder 历史，Pipeline 不再设置独立预测解码方法。
-- Session/Runner 每块显式传入 start_frame、当前观测与状态，块间不 reset；计算层无 revision/块计数，旧网络 revision 仅为派生展示字段。
+- Session/Runner 每块显式传入当前观测与状态，块间不 reset；在线 Session 通过 observation_step 跟踪动作进度。
 - 离线 teacher forcing 和 rollout 各自只有一个公共 Python 入口，即 OfflineRunner 的同名方法。Runner 读取输入并执行完整循环，依赖方向为 CLI → OfflineRunner → Pipeline。
 - 文本缓存、历史视频更新和当前块预测分别通过 update_und_cache、update_video_cache、_sample_stage 完成；
-  统一入口负责一次观测更新与 next_frame 推进、多阶段采样、一次预测解码及 RGB 提交，生成完成不再推进游标；
+  统一入口负责一次观测更新与 next_latent_index 推进、多阶段采样、一次预测解码及 RGB 提交，生成完成不再推进游标；
   IDM 严格执行 video-only → 临时压入 V → action-only → 移除 V，两阶段共享局部范围，无外部条件视频参数。
 - 推理仅支持 Policy/IDM 的 streaming + KV；没有 FD/window/no-KV 分支，也没有内部或测试工具中的 full-pack 推理参考副本。
 - 采样核心只有一份，训练和机器人动作执行语义保持不变；逐次视频响应、最终累计视频获取和新的录像语义按第 8 节迁移。
@@ -1337,7 +1328,7 @@ base_seed、派生种子和有效长度。随机流继续使用目标 latent 起
 Pipeline 累积 RGB 到 `video_prediction`，按配置返回当前块或按客户端请求返回全部累计视频。
 同日 IDM 设计更新：先仅对视频 V 去噪，再临时写入 video_cache，随后仅对动作 A 去噪，
 最后移除临时 V。取消 `condition_video` 参数，所有 IDM 路径共用这一流程；仍只修改设计。
-同日进度设计更新：Pipeline 只用 latent 帧单位的 `next_frame` 管理观测时间进度；移除
+同日进度设计更新：Pipeline 只用 latent 帧单位的 `next_latent_index` 管理观测时间进度；移除
 revision、block_index、observation_revision 和 decode_revision 的计算契约。视频、动作、state
 位置及噪声流从同一次调用的目标起点派生，IDM 两阶段共享该范围；详见第 3.6、4.6、5.3 节。
 同日解码接口更新：统一使用 `decode_stream(latents, *, commit_cache=True)`；观测解码默认提交

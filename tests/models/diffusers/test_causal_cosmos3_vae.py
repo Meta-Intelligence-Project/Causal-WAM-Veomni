@@ -72,7 +72,7 @@ def test_measured_replay_with_real_vae_and_transformer_resets_between_samples(en
         assert result.actions.shape == (35, 55)
         assert result.video.shape == (3, 16, 16, 16)
         assert result.ground_truth_video.shape == (3, 9, 16, 16)
-    assert pipe.next_frame == 0 and pipe.get_video_prediction() is None
+    assert pipe.next_latent_index == 0 and pipe.get_video_prediction() is None
     assert [record["input_pixel_frames"] for record in first.blocks] == [1, 8]
     assert first.blocks[-1]["valid_steps"] == 3
 

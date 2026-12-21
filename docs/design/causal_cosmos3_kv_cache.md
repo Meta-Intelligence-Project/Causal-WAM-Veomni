@@ -4,7 +4,7 @@
 
 ## 观测与时间位置
 
-首帧确定图像尺寸后，每个 CFG 分支各预填充一次文本 KV。之后，每次收到观测，Pipeline 先调用 `encode_stream` 将新增 RGB 帧编码为视频 latent，再逐层更新观测视频 KV，最后调用 `decode_stream` 解码这些 latent 并提交解码器状态。三步完成后，`next_frame` 才按新增的 latent 帧数前移。
+首帧确定图像尺寸后，每个 CFG 分支各预填充一次文本 KV。之后，每次收到观测，Pipeline 先调用 `encode_stream` 将新增 RGB 帧编码为视频 latent，再逐层更新观测视频 KV，最后调用 `decode_stream` 解码这些 latent 并提交解码器状态。三步完成后，`next_latent_index` 才按新增的 latent 帧数前移。
 
 每个分支保留最近 `history` 个观测 latent 帧的绝对编号。构造预测位置表时，目标视频从待预测块的首个 latent 位置开始，当前机器人状态对应前一个 latent 位置，动作起点则以控制步为单位。旧帧被淘汰后，其余帧沿用原来的绝对编号。
 

@@ -124,7 +124,7 @@ guidance to 1 and records it in the effective inference config.
 Causal Cosmos3 offline replay, pixel-feedback rollout and real online feedback share
 `CausalCosmos3Pipeline.predict_next_block` in `inference/pipeline.py`. The pipeline owns one
 serial episode, measured KV per CFG branch, streaming VAE features, absolute latent
-cursor and cumulative prediction RGB. The first block selects `CachedPolicyInference`
+cursor (`next_latent_index`) and cumulative prediction RGB. Callers submit observations in order. The first block selects `CachedPolicyInference`
 or `CachedIDMInference` for every CFG branch until reset. Both inherit observed KV,
 token encoding and cached attention from `CachedInference`. The pipeline selects
 sampling stages and `inference/sampling.py` runs the schedule for each stage.

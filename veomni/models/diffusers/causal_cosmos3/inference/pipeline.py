@@ -221,7 +221,7 @@ class CausalCosmos3Pipeline:
         self.caches = {}
         self.vae.reset_stream()
         self.caption, self.fps = prompt, float(fps) if fps is not None else None
-        self.next_frame = 0
+        self.next_latent_index = 0
         self.video_prediction = []
         self.structured_prompt = self.image_size = self._masks = self._task = None
         self.needs_reset = False
@@ -240,10 +240,8 @@ class CausalCosmos3Pipeline:
         validate_task(block.task)
         if self._task is not None and block.task != self._task:
             raise ValueError(f"Expected task {self._task!r}, got {block.task!r}")
-        if type(block.start_frame) is not int or block.start_frame != self.next_frame:
-            raise ValueError(f"Expected start_frame={self.next_frame}, got {block.start_frame!r}")
         size = self.geometry.actions_per_block
-        frames = size // self.geometry.video_stride if self.next_frame else 1
+        frames = size // self.geometry.video_stride if self.next_latent_index else 1
         pixels = block.pixels
         if (
             not isinstance(pixels, torch.Tensor)
@@ -316,23 +314,22 @@ class CausalCosmos3Pipeline:
         }
         self._task = task
 
-    def update_video_cache(self, pixels, *, start_frame, task=None):
-        if start_frame != self.next_frame:
-            raise ValueError("Observation start_frame differs from next_frame")
+    def update_video_cache(self, pixels, *, task=None):
+        start = self.next_latent_index
         if not self.caches:
             self.update_und_cache(image_size=tuple(pixels.shape[-2:]), task=task)
         observed = self.vae.encode_stream(pixels).to(self.device)
         for cache in self.caches.values():
-            cache.update(observed, start_frame=start_frame)
+            cache.update(observed, start_frame=start)
         decoded = self.vae.decode_stream(observed)
         if decoded.shape != pixels.shape or decoded.dtype != torch.uint8 or decoded.device.type != "cpu":
             raise ValueError(
                 f"Observed decoder returned {decoded.shape} {decoded.dtype}, expected CPU uint8 {pixels.shape}"
             )
-        self.next_frame = start_frame + observed.shape[1]
+        self.next_latent_index = start + observed.shape[1]
 
     def _sample_stage(self, *, stage, start_frame, tables_by_branch, action_mask, state=None, state_mask=None):
-        if self.next_frame != start_frame:
+        if self.next_latent_index != start_frame:
             raise RuntimeError("Stale prediction range")
         options = {
             key: value
@@ -357,8 +354,8 @@ class CausalCosmos3Pipeline:
         anchor = self._validate_input(block)
         state, _ = self.processor.normalize(anchor[None].float(), block.state_mask, "state")
         try:
-            self.update_video_cache(block.pixels, start_frame=block.start_frame, task=block.task)
-            n = self.next_frame
+            self.update_video_cache(block.pixels, task=block.task)
+            n = self.next_latent_index
             tables_by_branch = {name: cache.prediction_tables(n) for name, cache in self.caches.items()}
             args = dict(
                 start_frame=n,
@@ -385,7 +382,7 @@ class CausalCosmos3Pipeline:
             frames = size // self.geometry.video_stride
             cache = self.caches["cond"]
             channels, height, width = cache.frame_shape
-            if n != self.next_frame or video.shape != (channels, count, height, width):
+            if n != self.next_latent_index or video.shape != (channels, count, height, width):
                 raise RuntimeError("Prediction latent range or geometry changed before decode")
             physical = self.processor.decode(actions.cpu(), anchor.expand(size, -1), block.action_mask)
             if not torch.isfinite(physical).all():

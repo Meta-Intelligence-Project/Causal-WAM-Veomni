@@ -8,12 +8,13 @@ import torch
 
 @dataclass(frozen=True)
 class BlockInput:
+    """One observation to append at the pipeline's current latent index."""
+
     pixels: torch.Tensor
     anchor_state: torch.Tensor
     state_mask: torch.Tensor
     action_mask: torch.Tensor
     task: str
-    start_frame: int
 
 
 @dataclass(frozen=True)

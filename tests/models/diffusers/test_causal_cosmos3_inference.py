@@ -479,7 +479,7 @@ def block_fixture(*, return_video=False, sampling=None, task="policy"):
         source=source, fps=60, return_video=return_video, sampling={"history": 1, "steps": 1, **(sampling or {})}
     )
     pipe = CausalCosmos3Pipeline(model, RecordingVAE(), processor, lambda prompt: [1, 2] if prompt else [3], config)
-    return pipe, BlockInput(initial.image, initial.state, initial.state_mask, initial.action_mask, task, 0)
+    return pipe, BlockInput(initial.image, initial.state, initial.state_mask, initial.action_mask, task)
 
 
 @pytest.mark.parametrize("return_video", [True, False])
@@ -495,7 +495,7 @@ def test_pipeline_commit_validation_and_independent_snapshots(return_video):
     pipe.reset(prompt="move", fps=30)
     first = pipe.predict_next_block(block)
     assert all(isinstance(cache, CachedPolicyInference) for cache in pipe.caches.values())
-    assert pipe.next_frame == 1 and first.latent_range == (1, 3) and first.action_range == (0, 32)
+    assert pipe.next_latent_index == 1 and first.latent_range == (1, 3) and first.action_range == (0, 32)
     assert first.video_range == (1, 9) and first.valid_video_frames == 8
     for binding in (
         {"fps": True},
@@ -507,7 +507,7 @@ def test_pipeline_commit_validation_and_independent_snapshots(return_video):
     ):
         with pytest.raises(ValueError):
             pipe.reset(**binding)
-        assert pipe.caption == "move" and pipe.fps == 30 and pipe.next_frame == 1
+        assert pipe.caption == "move" and pipe.fps == 30 and pipe.next_latent_index == 1
     snapshot = pipe.get_video_prediction()
     assert snapshot.eq(2).all()
     if return_video:
@@ -515,12 +515,10 @@ def test_pipeline_commit_validation_and_independent_snapshots(return_video):
     else:
         assert first.video is None
     snapshot.zero_()
-    second = replace(block, pixels=block.pixels.expand(-1, 8, -1, -1), start_frame=1)
+    second = replace(block, pixels=block.pixels.expand(-1, 8, -1, -1))
     for invalid in (
-        replace(second, start_frame=0),
-        replace(second, start_frame=True),
+        block,  # A feedback block requires more than the initial RGB frame.
         replace(second, task="inverse_dynamics"),
-        replace(second, start_frame=3),
         replace(second, state_mask=~block.state_mask),
         replace(second, pixels=block.pixels.float()),
     ):
@@ -529,15 +527,15 @@ def test_pipeline_commit_validation_and_independent_snapshots(return_video):
     assert len(pipe.vae.inputs) == 1 and not pipe.needs_reset
     result = pipe.predict_next_block(second)
     assert result.actions.shape == (32, 55) and result.action_range == (32, 64) and result.video_range == (9, 17)
-    assert result.latent_range == (3, 5) and pipe.next_frame == 3
+    assert result.latent_range == (3, 5) and pipe.next_latent_index == 3
     assert [commit for commit, _ in pipe.vae.decodes] == [True, False, True, False]
     assert pipe.vae.decodes[-1][1] is result.video_latents
     assert result.seeds != first.seeds
     snapshot = pipe.get_video_prediction()
-    third = pipe.predict_next_block(replace(second, start_frame=3))
+    third = pipe.predict_next_block(second)
     assert third.actions.shape == (32, 55) and third.action_range == (64, 96)
     pipe.reset()
-    assert pipe.get_video_prediction() is None and not pipe.caches and pipe.next_frame == 0
+    assert pipe.get_video_prediction() is None and not pipe.caches and pipe.next_latent_index == 0
     assert snapshot[:, :8].eq(2).all() and snapshot[:, 8:].eq(4).all()
     pipe.reset(prompt="move", fps=30)
     pipe.predict_next_block(replace(block, task="inverse_dynamics"))
@@ -596,12 +594,13 @@ def test_runner_feedback_tail_and_export(monkeypatch, tmp_path, task, mode, hori
     count = (horizon + 31) // 32
     assert [item.shape[1] for item in pipe.vae.inputs] == [1, 8][:count]
     assert result.video.shape == (3, count * 8, 32, 32) and result.video[:, :8].eq(2).all()
+    assert [record["observation_start_frame"] for record in result.blocks] == [0, 1][:count]
     assert len(result.actions) == horizon and result.video_fps == 7.5
     assert result.blocks[-1]["valid_steps"] == 3
     assert result.blocks[-1]["geometry"]["padded_action_steps"] == 29
     assert result.action_timestamps.tolist() == (3 + torch.arange(1, horizon + 1, dtype=torch.float64) / 30).tolist()
     assert result.video_timestamps.tolist() == (3 + torch.arange(1, count * 8 + 1, dtype=torch.float64) / 7.5).tolist()
-    assert pipe.next_frame == 0 and pipe.get_video_prediction() is None
+    assert pipe.next_latent_index == 0 and pipe.get_video_prediction() is None
     out = save_result(result, tmp_path, config=dict(pipe.config, task=task), checkpoint="fixture", identity={})
     metadata = json.loads((out / "run.json").read_text())
     assert metadata["config"]["task"] == task
@@ -760,17 +759,17 @@ def test_partial_failure_requires_reset_and_preserves_successful_rgb(monkeypatch
             fail()
 
         monkeypatch.setattr(cache, "temporary_video", faulty)
-    second = replace(block, pixels=block.pixels.expand(-1, 8, -1, -1), start_frame=1)
+    second = replace(block, pixels=block.pixels.expand(-1, 8, -1, -1))
     with pytest.raises(RuntimeError, match="injected"):
         pipe.predict_next_block(second)
     assert pipe.needs_reset and not pipe.caches and pipe.vae.first
-    assert pipe.next_frame == (1 if failure in ("update", "observed_decode") else 3)
+    assert pipe.next_latent_index == (1 if failure in ("update", "observed_decode") else 3)
     assert all(c._condition is None for c in branches.values())
     assert pipe.get_video_prediction().shape[1] == 8
     with pytest.raises(RuntimeError, match="reset"):
         pipe.predict_next_block(second)
     pipe.reset()
-    assert pipe.next_frame == 0 and pipe.get_video_prediction() is None
+    assert pipe.next_latent_index == 0 and pipe.get_video_prediction() is None
 
 
 @torch.no_grad()
@@ -811,7 +810,7 @@ def test_temporary_kv_alias_isolation_and_absolute_positions(monkeypatch):
 
     monkeypatch.setattr(CachedIDMInference, "temporary_video", scope)
     pipe.predict_next_block(block)
-    pipe.predict_next_block(replace(block, pixels=block.pixels.expand(-1, 8, -1, -1), start_frame=1))
+    pipe.predict_next_block(replace(block, pixels=block.pixels.expand(-1, 8, -1, -1)))
     for branch in pipe.caches.values():
         assert branch.frame_ids == (2,)
         branch_calls = [
@@ -889,4 +888,4 @@ def test_device_reset_failure_cannot_resume_old_prefix(monkeypatch):
     with pytest.raises(RuntimeError, match="requires reset"):
         pipe.predict_next_block(block)
     pipe.reset()
-    assert not pipe.needs_reset and pipe.next_frame == 0
+    assert not pipe.needs_reset and pipe.next_latent_index == 0

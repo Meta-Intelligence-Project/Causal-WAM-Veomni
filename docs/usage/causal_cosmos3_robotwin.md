@@ -163,7 +163,7 @@ Server 同时接收一个客户端。新连接获得占用后绑定执行设备�
 
 1. 首次请求携带非空 prompt、三路真实 RGB、物理状态和 `observation_step=0`。客户端也可先单独发送 reset 绑定任务。
 2. 客户端执行完整动作块，逐步采集真实图像。下一请求包含 32 组相机帧、末步状态、`executed_steps=32` 和 `observation_step=32`。
-3. 服务端选取第 4、8、…、32 帧，按训练布局缩放，再调用 Pipeline。响应保留动作、步数、派生的 revision 和计时，首次附带 structured_prompt。
+3. 服务端选取第 4、8、…、32 帧，按训练布局缩放，再调用 Pipeline。响应返回动作、当前请求的 `observation_step`、本块的 `execute_steps` 和计时，首次附带 `structured_prompt`。
 4. 启用顶层 `return_video` 或 `--return-video` 时，响应另含 uint8 RGB `video[T,H,W,3]` 和 `video_fps`。默认只返回动作和元信息。
 5. 输入错误以 1008 关闭，计算、转换和编码等内部错误以 1011 关闭。服务端尽可能发送含 error、error_code、reset_required 和 connection_closing 的错误包。在途计算退出后释放连接占用。重新连接从新的真实观测开始。
 

@@ -20,7 +20,7 @@
 | 2026-12-10 明确 IDM 的 state 在哪一步参与 | 推理时生成视频的 KV 也独立于当前 state。每个动作去噪步随含噪动作输入归一化 state，state 读取文本与自身，scheduler 只更新动作。训练的 condition 角色仍允许读取同块 state，此次调整只应用于推理。 |
 | 历史预算可能比目标块还短，动作阶段若直接追加再淘汰会丢失原历史 | 每个 CFG 分支暂存原层列表，拼接出包含完整历史和生成视频的新 K/V。退出时恢复原列表。临时段允许短时超出 history，持久 frame_ids 仍是观测的绝对位置。[临时段实现](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/inference_cache.py#L289) |
 | Wan 的 clear_cache 同时重新绑定两套特征列表和索引。直接调用完整 decode 会清除另一条流 | 普通编解码临时切换空缓存并在 finally 恢复原引用。预测解码复制 decoder 的 Tensor 槽位，保留上采样标记和索引，防止原地写入污染观测分支。观测提交、预测恢复均成功才累计预测 RGB。[流式解码](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/vae.py#L173) |
-| 各缓存分支原先分别保存 revision 与位置 | Pipeline 只保存观测 latent 游标 next_frame。CFG 位置表在本次调用内构造并供两阶段复用。随机流用 `cosmos3-latent-start-v2`，按目标 latent 起点与用途派生；同一 base seed 可能产生不同于旧版的输出。网络响应 revision 从动作范围末端派生。 |
+| 各缓存分支原先分别保存 revision 与位置 | Pipeline 只保存观测 latent 游标 next_latent_index。CFG 位置表在本次调用内构造并供两阶段复用。随机流用 `cosmos3-latent-start-v2`，按目标 latent 起点与用途派生；同一 base seed 可能产生不同于旧版的输出。Session 用动作范围末端校验下一次反馈的 `observation_step`。 |
 | 输入错误、部分 CFG 成功、动作转换失败对应不同的提交点 | 输入校验在 VAE/KV 推进前完成。计算失败使 Pipeline 失效并释放计算缓存，先前成功块的 RGB 保留至 reset。动作转换或发送失败也终止连接。在途调用退出后释放占用，新连接先绑定线程设备并 reset，再收发业务消息。[连接处理](../../tasks/client_server/server/server.py#L46) |
 | rollout 需要上一块的 RGB，但服务默认只回动作 | Python 与服务配置默认 `return_video=false`，两个离线示例配置设为 true。自主 rollout 在缺少逐块 RGB 返回时提前报错。复用离线 YAML 启服务时，`--no-return-video` 可关闭逐块预览。所有模式都累计完整 RGB，内存随 episode 增长。 |
 | 状态列与目标列、两种 mask 列或 GT 行偏移可以不同 | 数据集 rollout 仅读初始状态、所需 mask 与首帧，窗口长度按观测边界规划。teacher forcing 仍按配置偏移读取 GT 动作。NPZ 支持单独的 npz_cameras。动作反馈沿用通道 mapping、实际 mask 与统计几何校验。 |

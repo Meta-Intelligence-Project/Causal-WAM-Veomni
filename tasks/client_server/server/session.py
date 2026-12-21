@@ -210,8 +210,7 @@ class CausalCosmos3ServerSession:
         pixels = self._compose(cameras)
         if not step and self.pipe.caption != prompt:
             self.reset(prompt, mode)
-        start_frame = 1 + (step - self.size) // self.pipe.geometry.actions_per_latent if step else 0
-        block = BlockInput(pixels, state, self.adapter.state_mask, self.adapter.action_mask, self.task, start_frame)
+        block = BlockInput(pixels, state, self.adapter.state_mask, self.adapter.action_mask, self.task)
         self.stage = "prediction"
         try:
             result = self.pipe.predict_next_block(block)
@@ -225,14 +224,13 @@ class CausalCosmos3ServerSession:
             available_control_modes=self.adapter.available_control_modes,
             execute_steps=self.size,
             observation_step=step,
-            revision=result.action_range[1] // self.size,
         )
         if result.video is not None:
             response.update(
                 video=result.video.permute(1, 2, 3, 0).contiguous().numpy(),
                 video_fps=self.fps / self.pipe.geometry.video_stride,
             )
-        if start_frame == 0:
+        if step == 0:
             response["structured_prompt"] = json.loads(result.structured_prompt)
         self.camera_shapes = shapes
         self.prompt, self.control_mode, self.observation_step = prompt, mode, result.action_range[1]

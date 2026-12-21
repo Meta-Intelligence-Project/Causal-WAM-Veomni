@@ -143,7 +143,7 @@ sampling:
 
 ## 分块推理接口与输出
 
-每个 episode 开始时调用一次 `pipe.reset(prompt=caption, fps=control_fps)`。每次预测时，将新增观测封装为 `BlockInput`，传给 `pipe.predict_next_block`。输入包括 CPU 上形状为 `[3,T,H,W]` 的 uint8 RGB 帧、块起点处采用 unified55 布局和物理单位的机器人状态、统一通道布局的布尔掩码、任务类型，以及输入观测在 latent 时间轴上的绝对起点 `start_frame`。
+每个 episode 开始时调用一次 `pipe.reset(prompt=caption, fps=control_fps)`。每次预测时，将新增观测封装为 `BlockInput`，传给 `pipe.predict_next_block`。输入包括 CPU 上形状为 `[3,T,H,W]` 的 uint8 RGB 帧、块起点处采用 unified55 布局和物理单位的机器人状态、统一通道布局的布尔掩码和任务类型。调用方按时间顺序提交各批观测。Pipeline 从自己的 `next_latent_index` 读取写入起点，在观测提交成功后按新增 latent 帧数推进。
 
 首次观测只有一帧 RGB，起点为 0。在默认分块配置下，后续每次输入 8 帧 RGB，对应的 latent 起点依次为 1、3、5 等。返回结果包含绝对位置范围、形状为 `[actions_per_block, 55]` 的整块物理动作、整块视频 latent，以及可选的当前块 RGB。离线 Runner 按剩余预测步数裁剪动作，并记录每块的有效步数。要读取所有成功块的视频，在重置前调用 `pipe.get_video_prediction()`。返回的视频快照在重置后仍然可用。
 

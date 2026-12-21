@@ -43,6 +43,7 @@ class CausalCosmos3OfflineRunner:
         )
 
     def _step(self, block, actions, records, feedback, *, valid_actions):
+        observation_start_frame = self.pipe.next_latent_index
         begin = time.monotonic()
         result = self.pipe.predict_next_block(block)
         actions.append(result.actions[:valid_actions])
@@ -50,7 +51,7 @@ class CausalCosmos3OfflineRunner:
             dict(
                 block=len(records),
                 task=block.task,
-                observation_start_frame=block.start_frame,
+                observation_start_frame=observation_start_frame,
                 valid_steps=valid_actions,
                 seeds=result.seeds,
                 anchor=block.anchor_state.tolist(),
@@ -94,14 +95,12 @@ class CausalCosmos3OfflineRunner:
             for index, offset in enumerate(range(0, real, size)):
                 left = 1 + (index - 1) * frames if index else 0
                 right = 1 + index * frames
-                start_frame = 1 + (index - 1) * size // pipe.geometry.actions_per_latent if index else 0
                 block = BlockInput(
                     sample["video"][:, left:right],
                     sample["anchors"][index],
                     sample["state_mask"],
                     sample["action_mask"],
                     task,
-                    start_frame,
                 )
                 self._step(
                     block,
@@ -143,7 +142,7 @@ class CausalCosmos3OfflineRunner:
                 initial = read_initial_observation(dataset, episode, start, horizon, **common)
             pipe.reset(prompt=initial.caption, fps=initial.fps)
             size = pipe.geometry.actions_per_block
-            pixels, state, start_frame = initial.image, initial.state, 0
+            pixels, state = initial.image, initial.state
             actions, records = [], []
             for offset in range(0, initial.horizon, size):
                 block = BlockInput(
@@ -152,7 +151,6 @@ class CausalCosmos3OfflineRunner:
                     initial.state_mask,
                     initial.action_mask,
                     task,
-                    start_frame,
                 )
                 valid_actions = min(size, initial.horizon - offset)
                 prediction = self._step(
@@ -162,11 +160,8 @@ class CausalCosmos3OfflineRunner:
                     "generated uint8 RGB and final valid absolute action",
                     valid_actions=valid_actions,
                 )
-                pixels, state, start_frame = (
-                    prediction.video,
-                    prediction.actions[valid_actions - 1],
-                    prediction.latent_range[0],
-                )
+                pixels = prediction.video
+                state = prediction.actions[valid_actions - 1]
                 records[-1]["feedback_state"] = state.tolist()
             return self._result(
                 actions,

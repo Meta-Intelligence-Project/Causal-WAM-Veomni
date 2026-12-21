@@ -176,15 +176,16 @@ def test_cached_server_reuses_text_and_measured_history_across_requests_and_rese
                 pixels[0, :, 0, 0], torch.arange((index - 1) * 32 + 4, index * 32 + 1, 4, dtype=torch.uint8)
             )
         assert all(cache.frame_ids == (4, 5, 6) for cache in caches.values())
-        assert policy.pipe.next_frame == 7
+        assert policy.pipe.next_latent_index == 7
         policy.infer(dict(finish_video=True))
         policy.infer(observation(128))
         assert text_calls == [2, 1]
         policy.reset()
-        assert not policy.pipe.caches and policy.pipe.next_frame == 0
+        assert not policy.pipe.caches and policy.pipe.next_latent_index == 0
         policy.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
         repeated = policy.infer(observation())
-        assert repeated["revision"] == first["revision"] == 1
+        assert repeated["observation_step"] == first["observation_step"] == 0
+        assert policy.infer(observation(32))["observation_step"] == 32
     finally:
         handle.remove()
 
@@ -207,7 +208,7 @@ def test_invalid_feedback_is_rejected_without_advancing_session(change, match):
     policy.infer(observation())
     with pytest.raises(ValueError, match=match):
         policy.infer(dict(observation(32), **change))
-    assert policy.pipe.next_frame == 1 and policy.observation_step == 32
+    assert policy.pipe.next_latent_index == 1 and policy.observation_step == 32
 
 
 def test_masks_come_from_exact_source_and_statistics_geometry_is_checked():
@@ -279,14 +280,19 @@ def test_real_websocket_metadata_single_client_errors_and_reconnect(task):
                     InferenceClient(uri)
                 client.reset(prompt="Move.")
                 result = client.infer(observation())
+                assert "revision" not in result
                 assert client.actions(result).shape == (32, 14)
                 with pytest.raises(RuntimeError, match="observation_step=32"):
                     client.infer(observation())
                 with pytest.raises(Exception, match="1008"):
                     client.infer(observation(32))
             with InferenceClient(uri) as client:
-                assert policy.pipe.next_frame == 0
-                assert client.infer(dict(observation(), prompt="New episode."))["revision"] == 1
+                assert policy.pipe.next_latent_index == 0
+                initial = client.infer(dict(observation(), prompt="New episode."))
+                assert initial["observation_step"] == 0
+                feedback = client.infer(observation(initial["execute_steps"]))
+                assert feedback["observation_step"] == 32
+                assert client.actions(feedback).shape == (32, 14)
             array = np.arange(12, dtype=np.float32).reshape(3, 4)[:, ::2]
             restored = unpackb(packb(dict(value=array)))["value"]
             np.testing.assert_array_equal(restored, array)
@@ -402,7 +408,7 @@ def test_server_shutdown_waits_for_inflight_inference(monkeypatch):
         client.close()
         server.shutdown()
         listener.join(timeout=10)
-    assert stopped.is_set() and policy.pipe.next_frame == 0
+    assert stopped.is_set() and policy.pipe.next_latent_index == 0
 
 
 def test_simulator_rollout_returns_real_post_action_frames_and_stops_mid_block():
@@ -607,7 +613,7 @@ def test_terminal_error_releases_reservation_without_disconnect_reset(monkeypatc
         next_socket.messages = [packb(dict(finish_video=True))]
         server._handler(next_socket)
         assert next_socket.closed == 1008 and "No prediction video" in next_socket.sent[-1]["error"]
-        assert "protocol" in next_socket.sent[0] and policy.pipe.next_frame == 0
+        assert "protocol" in next_socket.sent[0] and policy.pipe.next_latent_index == 0
     listener.join(timeout=10)
     assert not listener.is_alive()
 
@@ -694,7 +700,6 @@ def test_online_and_dataset_runner_submit_same_canonical_inputs(monkeypatch, tas
     assert result.identity == initial.identity
     (online, *binding), (offline, *other_binding) = inputs
     assert binding == other_binding
-    for field in ("start_frame", "task"):
-        assert getattr(online, field) == getattr(offline, field)
+    assert online.task == offline.task == task
     for field in ("pixels", "anchor_state", "state_mask", "action_mask"):
         assert torch.equal(getattr(online, field), getattr(offline, field))
