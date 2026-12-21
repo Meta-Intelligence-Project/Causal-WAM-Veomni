@@ -25,6 +25,7 @@ from ..data.causal_cosmos3.datasets.pipeline import (
     collate_action_pack,
     get_samples_per_pack,
 )
+from ..data.causal_cosmos3.datasets.replay import ReplayDataset
 from ..data.causal_cosmos3.datasets.split import split_dataset_config
 from ..data.causal_cosmos3.datasets.validation import (
     VALIDATION_VERSION,
@@ -42,6 +43,7 @@ from ..utils.device import get_device_rng_state, set_device_rng_state
 from ..utils.dist_utils import all_reduce, any_rank_failed, raise_if_any_rank_failed
 from .callbacks.evaluate_callback import EvaluateCallback
 from .callbacks.global_state_callback import GlobalStateCallback
+from .causal_cosmos3_replay import expert_norms, replay_metrics
 from .dit_trainer import DiTTrainer, VeOmniDiTArguments
 
 
@@ -70,6 +72,16 @@ def format_dataset_summary(dataset, *, split="train", data_path=None):
         f"source={source} resolution={resolution} viewpoint={viewpoint} canvas={canvas} roots={roots} samples={samples}"
         for (source, resolution, viewpoint, canvas), (roots, samples) in groups.items()
     )
+    if isinstance(dataset, ReplayDataset):
+        header += f" epoch_reference_sources={list(dataset.epoch_reference_sources)}"
+        for i, name in enumerate(dataset.names):
+            pool = dataset.datasets[i]
+            stride = dataset_subsets(pool)[0].candidates.anchor_stride
+            objective = "policy" if dataset.policy[i] else "video"
+            details += (
+                f"\n  source={name} objective={objective} weight={dataset.raw_weights[i]:g}"
+                f" target_fraction={dataset.weights[i]:.2%} candidates={len(pool)} anchor_stride={stride}"
+            )
     return f"{header}: {details}"
 
 
@@ -129,15 +141,18 @@ class CausalCosmos3Trainer(DiTTrainer):
     沿用父类的模型构建顺序、前向反向和训练循环。
     """
 
+    replay = False
+
     def __init__(self, args: VeOmniDiTArguments, *, dataset_config, tokenize):
         # 父类构造函数会调用子类的构建方法，因此需要先保存 tokenize 回调。
         self.tokenize = tokenize
         self.dataset_config = deepcopy(dataset_config)
         super().__init__(args)
-        previous = self.base.global_state_callback
-        callback = CausalCosmos3GlobalStateCallback(self.base)
-        self.base.global_state_callback = callback
-        self.base._callbacks[self.base._callbacks.index(previous)] = callback
+        if not self.replay:
+            previous = self.base.global_state_callback
+            callback = CausalCosmos3GlobalStateCallback(self.base)
+            self.base.global_state_callback = callback
+            self.base._callbacks[self.base._callbacks.index(previous)] = callback
         if self.base.validation_dataset is not None:
             self.validator = CausalCosmos3Validator(self.base, self.base.validation_dataset)
             previous = self.base.evaluate_callback
@@ -148,6 +163,7 @@ class CausalCosmos3Trainer(DiTTrainer):
     def _setup(self):
         """在模型构建前确定阶段，校验 packing 配置并复用父类初始化。"""
         args = self.base.args
+        self.replay = "epoch_reference_sources" in self.dataset_config
         self.samples_per_pack = get_samples_per_pack(self.dataset_config)
         # Cosmos3 sources use their own YAML schema and sampling metadata. The
         # generic text multisource tracker expects a different `names` schema.
@@ -236,10 +252,14 @@ class CausalCosmos3Trainer(DiTTrainer):
         raise_if_any_rank_failed(
             error, "Cosmos3 dataset construction", group=getattr(get_parallel_state(), "dp_group", None)
         )
-        logger.info_rank0(format_dataset_summary(self.base.train_dataset, split="train", data_path=args.data.train_path))
+        logger.info_rank0(
+            format_dataset_summary(self.base.train_dataset, split="train", data_path=args.data.train_path)
+        )
         if self.base.validation_dataset is not None:
             logger.info_rank0(
-                format_dataset_summary(self.base.validation_dataset, split="validation", data_path=args.data.train_path)
+                format_dataset_summary(
+                    self.base.validation_dataset, split="validation", data_path=args.data.train_path
+                )
             )
         if split_manifest is not None:
             self.base.episode_split_manifest = split_manifest
@@ -287,7 +307,44 @@ class CausalCosmos3Trainer(DiTTrainer):
                 save_steps=args.train.checkpoint.save_steps,
                 **loader_kwargs,
             )
-        self.base.train_dataloader = CausalCosmos3RestartDataLoader(self.base.train_dataloader)
+        if not self.replay:
+            self.base.train_dataloader = CausalCosmos3RestartDataLoader(self.base.train_dataloader)
+
+    def on_step_begin(self, micro_batches=None):
+        if self.replay:
+            self._records = []
+            self._norms = {}
+            self._actions = sum(s["replay_objective"] == "policy" for batch in micro_batches for s in batch["samples"])
+        super().on_step_begin(micro_batches)
+
+    def postforward(self, outputs, micro_batch):
+        if self.replay:
+            targets = micro_batch["targets"]
+            self._records.append((targets["sources"], outputs["video_per_sample"], outputs.get("action_per_sample")))
+            # Pack counts are identical across DP ranks, but may differ within accumulation.
+            if "action_loss" in outputs.loss:
+                outputs.loss["action_loss"] = outputs.loss["action_loss"] * (
+                    len(targets["action"]) * self.base.num_micro_batches / self._actions
+                )
+        return super().postforward(outputs, micro_batch)
+
+    def forward_backward_step(self, micro_batch):
+        result = super().forward_backward_step(micro_batch)
+        if self.replay and len(self._records) == self.base.num_micro_batches:
+            self._norms = expert_norms(self.base.model.model, self.base.model.parallel_state)
+        return result
+
+    def on_step_end(self, loss=None, loss_dict=None, grad_norm=None, aux_metrics=None):
+        if not self.replay:
+            return super().on_step_end(loss, loss_dict, grad_norm, aux_metrics)
+        self.base.step_global_metrics = {
+            **self._norms,
+            **replay_metrics(self._records, self.base.train_dataset, self.base.model.parallel_state),
+        }
+        try:
+            super().on_step_end(loss, loss_dict, grad_norm, aux_metrics)
+        finally:
+            self.base.step_global_metrics = {}
 
 
 @contextmanager

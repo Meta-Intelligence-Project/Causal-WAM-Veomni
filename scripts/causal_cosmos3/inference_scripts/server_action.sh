@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Serve real-observation Policy inference in an activated accelerator environment.
-# Usage: bash scripts/causal_cosmos3/inference_scripts/serve_action.sh \
+# Usage: bash scripts/causal_cosmos3/inference_scripts/server_action.sh \
 #   --checkpoint /path/to/run/checkpoints/global_step_17184 \
 #   --config /path/to/matched_server.yaml
 set -euo pipefail

@@ -480,7 +480,9 @@ def test_format_dataset_summary(roots):
         viewpoint="concat_view",
         video=False,
     )
-    summary_256 = format_dataset_summary(ds_256, split="train", data_path="configs/data/posttraining/robotwin_all.yaml")
+    summary_256 = format_dataset_summary(
+        ds_256, split="train", data_path="configs/data/posttraining/robotwin_all.yaml"
+    )
     assert "resolution=256" in summary_256 and "canvas=384x320" in summary_256 and "roots=1" in summary_256
 
     ds_480 = ActionDataset(
@@ -1314,6 +1316,8 @@ def test_getitem_skips_errors_but_make_sample_propagates(roots, monkeypatch, cap
     def fail(*args, **kwargs):
         raise OSError("broken video")
 
+    # Capture locally once even if a previous trainer enabled root propagation.
+    monkeypatch.setattr(module.logger, "propagate", False)
     monkeypatch.setattr(module.logger, "handlers", [*module.logger.handlers, caplog.handler])
     monkeypatch.setattr(module, "read_window", fail)
     for _ in range(4):

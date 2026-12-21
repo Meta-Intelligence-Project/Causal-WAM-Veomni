@@ -523,7 +523,9 @@ class Cosmos3Model(PreTrainedModel):
         predictions = {"video": [], "action": []}
         condition_masks = {"video": [], "action": []}
         for span, target_video in zip(targets["spans"], targets["video"], strict=True):
-            if span.current_video_rows is None or (has_action and span.action_rows is None):
+            if span.current_video_rows is None or (
+                has_action and span.action_rows is None and span.action.start != span.action.stop
+            ):
                 raise ValueError("Loss requires modality output rows registered by pack_model_inputs")
             shape = tuple(target_video.shape)
             predictions["video"].append(
@@ -539,7 +541,7 @@ class Cosmos3Model(PreTrainedModel):
             ).squeeze(0)
             # 原 loss 接口使用 1=排除；当前 packing 使用 True=监督，仅在这里反转一次。
             condition_masks["video"].append((~video_mask).float())
-            if has_action:
+            if has_action and span.action_rows is not None:
                 if outputs.action is None:
                     raise ValueError("Action targets require action predictions")
                 predictions["action"].append(outputs.action[span.action_rows].float())
@@ -550,7 +552,9 @@ class Cosmos3Model(PreTrainedModel):
         for name, weight in (("video", self.config.video_loss_weight), ("action", self.config.action_loss_weight)):
             if name not in targets:
                 continue
-            value, _ = compute_flow_matching_loss(
+            if len(predictions[name]) != len(targets[name]):
+                raise ValueError("Target count must match supervised modality spans")
+            value, per_sample = compute_flow_matching_loss(
                 predictions[name],
                 targets[name],
                 condition_masks[name],
@@ -560,5 +564,7 @@ class Cosmos3Model(PreTrainedModel):
                 tensor_kwargs_fp32={"device": outputs.video.device, "dtype": torch.float32},
                 normalize_by_active=True,
             )
+            if "sources" in targets:
+                outputs[name + "_per_sample"] = per_sample.detach()
             losses[name + "_loss"] = value * weight
         return losses

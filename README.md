@@ -163,6 +163,12 @@ model:
   - RoboTwin ALL 备选对照：`causal_cosmos3_edge_action_frame_robotwin_all_color_jitter.yaml`（轻度 `color_jitter`，`brightness/contrast/saturation=0.2, hue=0.03`）
   - Clean-to-Random（C2R）强增强配方：`causal_cosmos3_edge_action_frame_robotwin_c2r.yaml`（仅用于 Clean 训、Random 测的零样本泛化场景）
 
+### 多数据源后训练与纯视频回放
+
+在 C2R 训练配方中，将 `DATA_CONFIG` 指向[混采模板](configs/data/posttraining/robotwin_c2r_robocoin_replay.yaml)，并替换模板中的数据路径。每卡每个 pack 含 7 个 RoboTwin Clean 窗口和 1 个 RoboCOIN 视频窗口。视频 loss 对全部 8 个窗口求平均，动作 loss 只对 7 个 Policy 窗口求平均。RoboCOIN 只提供视频和文本，不读取动作、状态或归一化统计。
+
+每个来源独立配置 `name`、`objective`（`policy` 或 `video`）、`weight` 和增强。使用 `sampling: source_weighted`，通过 `epoch_reference_sources` 指定一个或多个决定 epoch 长度的来源。训练日志按来源自动生成。启动命令、跨卡采样和恢复约束见[训练指南](docs/usage/causal_cosmos3_training.md#policy-training-with-video-replay)。
+
 ## 4. 启动训练与恢复
 
 当前环境使用 Python 模块启动，避免依赖独立的 `torchrun` 可执行文件。

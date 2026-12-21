@@ -439,3 +439,18 @@ def test_environ_meter_tolerates_a_step_without_aux_metrics(monkeypatch, aux_met
 
     assert callback.trainer.step_train_metrics["training/foundation_loss"] == pytest.approx(2.0)
     assert callback.trainer.step_train_metrics["training/grad_norm"] == pytest.approx(0.5)
+
+
+def test_global_metrics_skip_reduction(monkeypatch):
+    reduce = Mock(side_effect=lambda value, group=None: value + 1)
+    monkeypatch.setattr(trace_callback_module, "all_reduce", reduce)
+    callback = _environ_meter_callback()
+    callback.trainer.step_global_metrics = {"source/main/sample_count": 8}
+    state = TrainerState(global_step=1)
+    callback.on_step_end(state, loss=2.0, loss_dict={}, grad_norm=0.5, aux_metrics={"local": 3})
+    assert reduce.call_count == 3
+    assert callback.trainer.step_env_metrics["training/source/main/sample_count"] == 8
+    assert callback.trainer.step_train_metrics["training/local"] == 4
+    callback.trainer.step_global_metrics = {"total_loss": 3}
+    with pytest.raises(ValueError, match="Duplicate global metric"):
+        callback.on_step_end(state, loss=2.0, loss_dict={}, grad_norm=0.5)

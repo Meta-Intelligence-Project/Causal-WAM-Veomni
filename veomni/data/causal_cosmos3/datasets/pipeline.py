@@ -24,6 +24,7 @@ from ..readers.lerobot import ActionColumns
 from ..transforms.processing import ActionProcessor, Geometry
 from .dataset import ActionDataset, CandidateConfig, StatefulConcatDataset, UniformSource, VideoDataset
 from .frame_dataset import ActionFrameDataset, FrameCandidateConfig, VideoFrameDataset
+from .replay import ReplayDataset, ReplaySampler
 
 
 logger = logging.get_logger(__name__)
@@ -41,15 +42,20 @@ def collate_action_pack(samples):
 def get_samples_per_pack(config):
     """Resolve opt-in finite frame packing, leaving legacy sampling unchanged."""
     count = config.get("samples_per_pack")
+    if "epoch_reference_sources" in config and (not count or config.get("sampling") != "source_weighted"):
+        raise ValueError("epoch_reference_sources requires source_weighted fixed packs")
     if count is None:
         return None
     if type(count) is not int or count < 1:
         raise ValueError("samples_per_pack must be a positive integer")
-    if config.get("sampling", "sample_uniform") != "sample_uniform" or any(
+    allowed = ("sample_uniform", "source_weighted") if "epoch_reference_sources" in config else ("sample_uniform",)
+    if config.get("sampling", "sample_uniform") not in allowed or any(
         (config.get("candidates", {}) | source.get("candidates", {})).get("mode") != "frame_anchor"
         for source in config["sources"]
     ):
-        raise ValueError("samples_per_pack requires frame_anchor with sampling='sample_uniform'")
+        raise ValueError(
+            "samples_per_pack requires frame_anchor and sample_uniform or source_weighted with epoch_reference_sources"
+        )
     return count
 
 
@@ -77,7 +83,9 @@ def build_frame_epoch_dataloader(
     """Read each frame candidate once, repeating shuffled candidates to fill the tail."""
     parallel = get_parallel_state()
     batch_size = samples_per_pack * grad_accum_iter
-    sampler = FrameEpochSampler(
+    replay = isinstance(dataset, ReplayDataset)
+    sampler_cls = partial(ReplaySampler, pack_size=samples_per_pack) if replay else FrameEpochSampler
+    sampler = sampler_cls(
         dataset,
         samples_per_rank_step=batch_size,
         num_replicas=parallel.dp_size,
@@ -200,6 +208,9 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
     Geometry must match the chosen VAE/network, supplied by the caller's config.
     stage defaults to action; video construction never loads action statistics.
     """
+    replay = "epoch_reference_sources" in config
+    if replay:
+        get_samples_per_pack(config)
     stage = config.get("stage", "action")
     if stage not in ("action", "video"):
         raise ValueError("stage must be action or video")
@@ -211,13 +222,22 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
     rank, seed = parallel.dp_rank, config.get("seed", 0)
     sample_options = dict(config.get("sample", {}))
     subtask_mode = sample_options.pop("subtask_mode", "subtask_concat")
+    if replay and stage == "action":
+        if sample_options.setdefault("mode", "policy") != "policy":
+            raise ValueError("Action replay requires sample.mode=policy")
     if stage == "action":
         geometry = Geometry(**config.get("geometry", {}))
     groups, names, weights = [], [], []
     subset_number = 0
     with get_context("fork").Pool(processes=8) as pool:
         for source in config["sources"]:
-            if stage == "action":
+            default = "policy" if stage == "action" else "video"
+            objective = source.get("objective", default)
+            if objective not in ("policy", "video") or (objective != default and not (stage == "action" and replay)):
+                raise ValueError(
+                    "Mixed objectives require action stage and fixed weighted packs with epoch_reference_sources"
+                )
+            if objective == "policy":
                 processors = {}
                 subset_processors = []
                 columns = ActionColumns(**source.get("columns", {}))
@@ -248,11 +268,11 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
                         seed=seed + subset_number,
                         rank=rank,
                         prompt_formatter=None,
-                        color_jitter=config.get("color_jitter"),
-                        image_augmentation=config.get("image_augmentation"),
+                        color_jitter=source.get("color_jitter", config.get("color_jitter")),
+                        image_augmentation=source.get("image_augmentation", config.get("image_augmentation")),
                         **read_options,
                     )
-                    if stage == "action":
+                    if objective == "policy":
                         statistics = source["statistics"]
                         if isinstance(statistics, str):
                             statistics = statistics.replace("{root}", root)
@@ -287,13 +307,23 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
                             )
                     else:
                         if isinstance(candidates, FrameCandidateConfig):
+                            video_geometry = dict(config.get("geometry", {}))
+                            video_options = sample_options.copy()
+                            if stage == "action":
+                                video_geometry.pop("actions_per_block", None)
+                                video_geometry["latent_block_size"] = (
+                                    geometry.actions_per_block // geometry.actions_per_latent
+                                )
+                                video_geometry.pop("video_stride", None)
+                                video_options.pop("mode", None)
+                                video_options.pop("mode_weights", None)
                             dataset_class = VideoFrameDataset
                             kwargs = dict(
                                 **common,
                                 labels=source.get("labels"),
-                                **config.get("geometry", {}),
+                                **video_geometry,
                                 subtask_mode=subtask_mode,
-                                **sample_options,
+                                **video_options,
                             )
                         else:
                             dataset_class = VideoDataset
@@ -303,7 +333,7 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
                 for i, subset in enumerate(pool.imap(_build_subset, tasks)):
                     subset.tokenize = tokenize
                     subset.prompt_formatter = prompt_formatter
-                    if stage == "action":
+                    if objective == "policy":
                         subset.processor = subset_processors[i]
                     subsets.append(subset)
                     progress.update(1)
@@ -311,6 +341,8 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
             names.append(source["name"])
             weights.append(source.get("weight", 1.0))
     mode = config.get("sampling", "sample_uniform")
+    if replay:
+        return ReplayDataset(groups, config)
     if mode == "sample_uniform":
         dataset = StatefulConcatDataset([subset for group in groups for subset in group.datasets])
     elif mode == "source_weighted":

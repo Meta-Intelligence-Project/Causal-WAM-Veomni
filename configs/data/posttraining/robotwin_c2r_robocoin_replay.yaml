@@ -1,0 +1,43 @@
+# RoboTwin C2R: all 50 tasks x 50 Clean demonstrations; Randomized is evaluation-only.
+# No held-out episode split: all 2,500 Clean demonstrations are used for training.
+# Geometry, window construction, task text selection and packing live in the DiT recipe.
+sampling: source_weighted
+epoch_reference_sources: [robotwin_clean]
+sources:
+  - name: robotwin_clean
+    objective: policy
+    weight: 7
+    roots:
+      - /path/to/robotwin_processed/RoboTwin__*/clean
+    statistics: "/path/to/causal_action_stats.json"
+    resolution: "256"
+    viewpoint: concat_view
+    read:
+      decode_threads: 1  # One decoder thread per DataLoader worker.
+
+  # Pool all RoboCOIN roots to sample uniformly over candidate windows.
+  # Keep the EFS paths for the training host. No RoboCOIN action statistics are needed.
+  - name: robocoin_replay
+    objective: video
+    weight: 1
+    roots:
+      - /efs-mi-east4-4/EmbodiedDatasets/openwam/RoboCOIN/RoboCOIN/AI2_Alphabot_2_*
+      - /efs-mi-east4-4/EmbodiedDatasets/openwam/RoboCOIN/RoboCOIN/AgiBot-g1_*
+      - /efs-mi-east4-4/EmbodiedDatasets/openwam/RoboCOIN/RoboCOIN/Agilex_Cobot_Magic_*
+      - /efs-mi-east4-4/EmbodiedDatasets/openwam/RoboCOIN/RoboCOIN/Agilex_Split_Aloha_*
+      - /efs-mi-east4-4/EmbodiedDatasets/openwam/RoboCOIN/RoboCOIN/Galaxea_R1_Lite_*
+      - /efs-mi-east4-4/EmbodiedDatasets/openwam/RoboCOIN/RoboCOIN/Galbot_g1_*
+      - /efs-mi-east4-4/EmbodiedDatasets/openwam/RoboCOIN/RoboCOIN/R1_Lite_*
+      - /efs-mi-east4-4/EmbodiedDatasets/openwam/RoboCOIN/RoboCOIN/RMC-AIDA-L_*
+      - /efs-mi-east4-4/EmbodiedDatasets/openwam/RoboCOIN/RoboCOIN/Realman_RMC_AIDA_L_*
+      - /efs-mi-east4-4/EmbodiedDatasets/openwam/RoboCOIN/RoboCOIN/Tianqin_A2_*
+      - /efs-mi-east4-4/EmbodiedDatasets/openwam/RoboCOIN/RoboCOIN/alpha_bot_2_*
+    resolution: "256"
+    viewpoint: concat_view
+    image_augmentation:
+      enabled: false
+    color_jitter:
+      enabled: false
+    read:
+      video_stride: 4
+      decode_threads: 1

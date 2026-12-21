@@ -273,7 +273,7 @@ Core files:
   Never append predicted pixels/actions to the real observation history.
   Explicit reset/disconnect/inference failure also release VAE session state.
 - `data.samples_per_pack` is a Cosmos3 recipe-local opt-in for all-frame_anchor,
-  sample_uniform finite epochs, overriding max_seq_len/buffer. micro_batch_size=1
+  sample_uniform or source_weighted (with epoch_reference_sources) finite epochs, overriding max_seq_len/buffer. micro_batch_size=1
   and global_batch_size still count packs; pad sampler indices to B*D*A samples
   per complete update by repeating the epoch shuffle prefix with ordinary loss.
   Compute steps from training candidates after episode validation splits. Keep
@@ -313,7 +313,7 @@ Core files:
   resampling. Dataset[index] silently skips EmptyTemporalSampleError and logs other
   failures before advancing. Retry iteratively for at most one full dataset pass;
   raise RuntimeError if no candidate succeeds.
-  Trainer retains its restart-data checkpoint policy. Frame model validation
+  Fixed weighted replay uses native loader cursor recovery. Other recipes retain restart-data recovery. Frame model validation
   requires full_history=True. Before DP sharding, screen frame anchors once with
   validate_candidate, sharing training's probe, block sampler, timestamp/mask and
   label-ID checks. Exclude EmptyTemporalSampleError; log other candidate errors

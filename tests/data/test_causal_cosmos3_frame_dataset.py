@@ -2494,3 +2494,148 @@ def test_subtask_single_crosses_subtasks_in_training_and_validation(long_root, s
     assert sample["anchor_labels"]["subtask_index"] == -1
     assert sample["caption"] == "second" and sample["subtask_index"] == 1
     assert [i for _, i in build_validation_indices(ds)] == [i for _, i in build_validation_indices(task_ds)]
+
+
+@pytest.mark.parametrize("workers", [0, 2])
+def test_replay_epoch_pack_resume(long_root, monkeypatch, workers):
+    from veomni.data.causal_cosmos3.datasets import pipeline
+
+    monkeypatch.setattr(pipeline, "get_parallel_state", lambda: SimpleNamespace(dp_size=1, dp_rank=0, sp_size=1))
+    cfg = config(long_root)
+    cfg.update(stage="action", sampling="source_weighted", samples_per_pack=4, epoch_reference_sources=["fixture"])
+    cfg["num_workers"] = workers
+    cfg["sample"]["mode"] = "policy"
+    cfg["candidates"]["anchor_stride"] = 1
+    main = cfg["sources"][0]
+    cfg["sources"].append(
+        dict(main, name="replay", objective="video", weight=1, image_augmentation=dict(enabled=False))
+    )
+    main.update(statistics=block_statistics(), weight=3, objective="policy")
+    cfg["image_augmentation"] = dict(enabled=True)
+    loader = build_action_dataloader(cfg, tokenize, collate_fn=collate_action_pack)
+    assert len(loader) == (len(loader.dataset.datasets[0]) + 2) // 3
+    from veomni.trainer.causal_cosmos3 import format_dataset_summary
+
+    summary = format_dataset_summary(loader.dataset)
+    assert "epoch_reference_sources=['fixture']" in summary
+    assert "source=replay objective=video weight=1 target_fraction=25.00%" in summary
+    assert f"candidates={len(loader.dataset.datasets[1])} anchor_stride=1" in summary
+    assert not loader.dataset.datasets[1].datasets[0].image_augmentation.enabled
+    it = iter(loader)
+    pack = next(it)[0]["samples"]
+    assert [s["mode"] for s in pack] == ["policy"] * 3 + ["video"]
+    assert "action" not in pack[-1] and "states" not in pack[-1]
+    state = copy.deepcopy(loader.state_dict())
+    expected = next(it)[0]["samples"]
+    loader.load_state_dict(state)
+    actual = next(iter(loader))[0]["samples"]
+    assert [(s["source"], s["candidate_index"], s["history_blocks"]) for s in actual] == [
+        (s["source"], s["candidate_index"], s["history_blocks"]) for s in expected
+    ]
+
+
+def test_replay_quota_across_epochs_and_ranks():
+    from veomni.data.causal_cosmos3.datasets.replay import ReplayDataset, ReplaySampler
+
+    cfg = dict(
+        samples_per_pack=4,
+        epoch_reference_sources=["a", "b"],
+        sources=[
+            dict(name=n, objective=o, weight=w)
+            for n, o, w in (("a", "policy", 6), ("b", "policy", 3), ("c", "video", 1))
+        ],
+    )
+    ds = ReplayDataset([range(4), range(2), range(100)], cfg)
+    assert len(ds) == 7
+    counts = [0, 0, 0]
+    for epoch in range(10):
+        ranks = []
+        for rank in (0, 1):
+            sampler = ReplaySampler(ds, 4, pack_size=4, rank=rank, num_replicas=2, seed=2)
+            sampler.set_epoch(epoch)
+            rows = list(sampler)
+            assert len(rows) == 4
+            ranks.append(rows)
+            for source, _, _ in rows:
+                counts[source] += 1
+        assert all(a[0] == b[0] and a[1] != b[1] for a, b in zip(*ranks, strict=True))
+    assert counts == [48, 24, 8]
+
+
+def test_replay_auto_split_rejects_duplicate_root(long_root):
+    cfg = config(long_root)
+    cfg.update(stage="action", validation=dict(split_ratio=0.5), epoch_reference_sources=["fixture"])
+    cfg["sources"].insert(0, dict(cfg["sources"][0], name="other", objective="video"))
+    with pytest.raises(ValueError, match="unique roots"):
+        split_dataset_config(cfg)
+
+
+def test_replay_rejects_joint(long_root, monkeypatch):
+    from veomni.data.causal_cosmos3.datasets import pipeline
+
+    monkeypatch.setattr(pipeline, "get_parallel_state", lambda: SimpleNamespace(dp_size=1, dp_rank=0, sp_size=1))
+    cfg = config(long_root)
+    cfg.update(stage="action", sampling="source_weighted", samples_per_pack=4, epoch_reference_sources=["fixture"])
+    cfg["sample"]["mode"] = "joint"
+    with pytest.raises(ValueError, match="sample.mode=policy"):
+        pipeline.build_dataset(cfg, tokenize)
+
+
+def test_sparse_replay_sharding_and_resume(monkeypatch):
+    from veomni.data.causal_cosmos3.datasets import replay
+
+    rng = np.random.default_rng
+    assert sorted(replay._sparse_permutation(100, rng(5))) == list(range(100))
+    cfg = dict(
+        samples_per_pack=4,
+        epoch_reference_sources=["main"],
+        sources=[dict(name="main", weight=3), dict(name="aux", objective="video", weight=1)],
+    )
+    ds = replay.ReplayDataset([range(120), range(100_000_000)], cfg)
+
+    def guarded(seed):
+        generator = rng(seed)
+
+        def permutation(size):
+            assert size == 120
+            return generator.permutation(size)
+
+        return SimpleNamespace(permutation=permutation, integers=generator.integers)
+
+    monkeypatch.setattr(replay.np.random, "default_rng", guarded)
+    seen = []
+    for rank in range(4):
+        sampler = replay.ReplaySampler(ds, 4, pack_size=4, rank=rank, num_replicas=4, seed=7)
+        sampler.set_epoch(3)
+        stream = iter(sampler)
+        prefix = [next(stream) for _ in range(13)]
+        state = sampler.state_dict()
+        tail = list(stream)
+        restored = replay.ReplaySampler(ds, 4, pack_size=4, rank=rank, num_replicas=4, seed=7)
+        restored.load_state_dict(state)
+        assert list(restored) == tail
+        seen.extend(i for source, i, _ in prefix + tail if source == 1)
+    assert len(set(seen)) == len(seen) == 40
+    expected = list(islice(replay._sparse_permutation(100_000_000, rng([7, 3, 1])), 40))
+    assert seen == [i for rank in range(4) for i in expected[rank::4]]
+
+
+def test_replay_resume_pre_sparse_cursor():
+    from veomni.data.causal_cosmos3.datasets.replay import ReplayDataset, ReplaySampler
+
+    cfg = dict(
+        samples_per_pack=2,
+        epoch_reference_sources=["main"],
+        sources=[dict(name="main"), dict(name="aux", objective="video")],
+    )
+    ds = ReplayDataset([range(10), range(100_000)], cfg)
+    sampler = ReplaySampler(ds, 2, pack_size=2, rank=0, num_replicas=1, seed=1)
+    cursor = sampler.state_dict()
+    del cursor["allow_sparse"]
+    cursor["yielded"] = 4
+    sampler.load_state_dict(cursor)
+    assert [i for source, i, _ in sampler if source] == np.random.default_rng([1, 0, 1]).permutation(100_000)[
+        2:10
+    ].tolist()
+    sampler.set_epoch(1)
+    assert sampler.state_dict()["allow_sparse"]

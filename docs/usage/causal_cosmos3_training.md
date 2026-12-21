@@ -122,8 +122,8 @@ and raw reads, `make_sample()` and inference keep the original pixels.
   appearance alone. Set `image_augmentation.enabled: false` to disable the
   entire transform. The recipe lists all ranges and probabilities.
 
-Cosmos3 action/video data recovery always uses **restart**, without a mode flag
-or YAML switch. Model, optimizer, scheduler, training step and training RNG
+Ordinary Cosmos3 recipes use **restart**. Fixed weighted replay uses the native
+stateful loader as described below. For ordinary recipes, model, optimizer, scheduler, training step and training RNG
 state are restored; data starts from a fresh stream in the resumed epoch.
 Sample order and losses after resume need not match uninterrupted training.
 The Cosmos3-specific dataloader adapter returns no cursor state, so background
@@ -507,8 +507,59 @@ LR scheduler receives the effective updates per epoch times the epoch count.
 Set `data.samples_per_pack` in the YAML. This option is extracted
 locally by the Cosmos3 entry point and saved in `dataset_config.yaml`.
 Without it, existing `source_weighted` sampling and token-budget packing retain
-their behavior. Configuring it with `source_weighted` or a source whose effective
-candidate mode is not `frame_anchor` raises a configuration error.
+their behavior. Fixed weighted packs require frame anchors and an explicit
+`epoch_reference_sources` list.
+
+### Policy training with video replay
+
+Start from [the example data template](../../configs/data/posttraining/robotwin_c2r_robocoin_replay.yaml).
+Replace the data roots, manifest and action statistics with local paths.
+For a pretrained strided WAM, run
+
+```bash
+DIT_CONFIG=configs/dit/posttraining/causal_cosmos3_edge_action_frame_robotwin_c2r.yaml \
+DATA_CONFIG=configs/data/posttraining/robotwin_c2r_robocoin_replay.yaml \
+MODEL_PATH=/path/to/strided-wam OUTPUT_DIR=outputs/c2r_video_replay \
+bash scripts/causal_cosmos3/training_scripts/train_action_expert_strided.sh
+```
+
+Use `sampling: source_weighted` and unique source names. Action replay defaults
+to `sample.mode: policy` and rejects other modes. Set `objective: policy`
+for sources with state, actions and normalization statistics. Set `objective: video`
+for sources with only video and captions. Each source can override the two
+augmentation sections independently. Disable inherited augmentation when
+switching transforms. Replay video uses the policy latent block length and
+the video reader's FPS-based stride unless `read.video_stride` is set.
+Set `read.video_stride: 4` to match a stride-4 pretraining run.
+Automatic validation splits hold out policy episodes only. Video replay stays
+training-only and must have separate roots from validation sources.
+
+Weights are relative sample counts. With 7 and 1 and eight samples per pack,
+each rank sees seven policy windows and one video window. Fractional quotas
+accumulate across packs and epochs. Action-stage packs need at least one policy
+window per rank, so the policy fraction times pack size must reach one.
+The epoch budget is the combined candidate count of the reference sources
+divided by their combined normalized weight, rounded up to a full DP update.
+Multiple references set a combined budget. Individual coverage depends on their
+weights. Each source shuffles independently and repeats when exhausted.
+Large sources with low sampling fractions use lazy Fisher-Yates shuffling.
+All ranks shard the same permutation. The startup summary shows the epoch
+references, raw weights, target fractions, objectives, candidate counts and
+anchor strides. Compare target fractions with per-step sample fractions over
+multiple packs to account for rounding.
+
+Video loss averages all windows. Action loss averages only policy windows
+across accumulated packs. Under `training/`, `total_loss`, `video_loss` and `action_loss` include
+loss coefficients. `source/<name>/{video_loss,action_loss,sample_count,sample_fraction}`
+and `objective/<policy|video>/{video_loss,action_loss}` use global step counts
+and unweighted per-sample means. Absent modalities have no loss entry.
+`grad_norm/<expert>` reports pre-clipping norms for active parameter groups.
+With the shared architecture, shared transformer parameters count toward video.
+
+Replay checkpoints save the native dataloader cursor and dataset RNG state.
+Keep source order, manifests, weights, pack size, worker count, seed and DP
+topology unchanged when resuming. Start a new run from model weights when
+switching from ordinary post-training to replay.
 
 Cosmos3 source YAML has its own schema; the causal trainer disables the
 generic text multisource tracker that expects a `names` field.
@@ -577,7 +628,7 @@ are excluded using the registered masks.
 Use the native DCP manager. `train.checkpoint.load_path` points to a
 `checkpoints/global_step_N` directory. Full non-LoRA restoration skips HF
 initialization and restores model, optimizer, scheduler, training state,
-and the condition model's timestep/noise generators. The Cosmos3 dataloader
+and the condition model's timestep/noise generators. Outside fixed weighted replay, the Cosmos3 dataloader
 restarts its stream in the restored epoch instead of restoring a data cursor.
 Frozen parameters remain in full DCP checkpoints; restoring does not initialize
 action/state heads again. Preserve the same GEN selection and optimizer

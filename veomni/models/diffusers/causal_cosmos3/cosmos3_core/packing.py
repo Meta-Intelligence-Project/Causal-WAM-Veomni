@@ -120,7 +120,8 @@ def build_packed_layout(samples, *, has_action=True, patch_size=2):
         return slice(start, cursor)
 
     for sample_id, sample in enumerate(samples):
-        if has_action:
+        include_action = has_action and sample.get("replay_objective") != "video"
+        if include_action:
             if sample.get("mode") == "video" or "action" not in sample or "states" not in sample:
                 raise ValueError("Action packing requires action and states")
         elif sample.get("mode") not in (None, "video") or "action" in sample or "states" in sample:
@@ -149,7 +150,7 @@ def build_packed_layout(samples, *, has_action=True, patch_size=2):
         clean_span = register_span(1, video_blocks, [0] * video_length, sample_id, video_frames)
         current_span = register_span(1, video_blocks, current_roles, sample_id, video_frames)
         action_span = state_span = slice(cursor, cursor)
-        if has_action:
+        if include_action:
             action, states = sample["action"], sample["states"]
             if action.ndim != 2 or not len(action) or states.ndim != 2:
                 raise ValueError("action and states must be [steps, features] tensors with nonempty action")
@@ -262,7 +263,7 @@ def build_position_ids(
             positions[:, span.clean_video] = video_positions
             positions[:, span.current_video] = video_positions
 
-            if has_action:
+            if has_action and span.action.start != span.action.stop:
                 action_fps = sample["conditioning_fps_action"]
                 if not math.isfinite(action_fps) or action_fps <= 0:
                     raise ValueError("Action conditioning FPS must be finite and positive")
@@ -385,7 +386,7 @@ def pack_model_inputs(
                 video_loss_mask=video_loss,
             ),
         )
-        if has_action:
+        if has_action and span.action.start != span.action.stop:
             action, states, current_action = sample["action"], sample["states"], current_actions[i]
             if current_action.shape != action.shape:
                 raise ValueError("Current video/action shapes must match the corresponding clean payloads")

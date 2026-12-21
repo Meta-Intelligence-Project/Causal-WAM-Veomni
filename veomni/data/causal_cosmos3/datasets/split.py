@@ -62,6 +62,7 @@ def split_dataset_config(config):
     if len(set(names)) != len(names):
         raise ValueError("Automatic episode split requires unique source names")
     training, evaluation = copy.deepcopy(config), copy.deepcopy(config)
+    evaluation.pop("epoch_reference_sources", None)
     evaluation["color_jitter"] = {**(evaluation.get("color_jitter") or {}), "enabled": False}
     if "image_augmentation" in evaluation:
         evaluation["image_augmentation"] = {**(evaluation["image_augmentation"] or {}), "enabled": False}
@@ -70,6 +71,14 @@ def split_dataset_config(config):
     evaluation["validation"].pop("max_episodes_per_source", None)
     records, source_records, seen = [], [], set()
     for source in config["sources"]:
+        if stage == "action" and source.get("objective") == "video":
+            replay_source = resolve_source_roots(source)
+            for root in replay_source["roots"]:
+                if root in seen:
+                    raise ValueError(f"Automatic episode split requires unique roots across sources: {root}")
+                seen.add(root)
+            training["sources"].append(replay_source)
+            continue
         source = resolve_source_roots(source)
         roots = source["roots"]
         partitions = {"train": {}, "validation": {}}
@@ -141,6 +150,9 @@ def split_dataset_config(config):
         for name, destination in (("train", training), ("validation", evaluation)):
             if partitions[name]:
                 child = copy.deepcopy(source)
+                if name == "validation":
+                    child.pop("color_jitter", None)
+                    child.pop("image_augmentation", None)
                 child["roots"] = list(partitions[name])
                 child["episodes"] = partitions[name]
                 if "read" in child:

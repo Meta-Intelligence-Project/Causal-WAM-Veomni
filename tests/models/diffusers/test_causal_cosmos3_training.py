@@ -1815,3 +1815,129 @@ def test_validation_restores_state_after_persistence_failure(validation_loss_har
     assert validator.runtime.model.training
     assert torch.equal(before_cpu, torch.get_rng_state())
     assert all(torch.equal(value, condition.rng_state_dict()[key]) for key, value in before_condition.items())
+
+
+@pytest.mark.parametrize("backend", ["dense", "grouped"])
+def test_replay_mixed_pack_isolation(backend):
+    policy = dict(training_sample(), source="main", replay_objective="policy")
+    video = dict(video_payload_sample(), resolution="256", source="replay", replay_objective="video")
+    model = training_model(action_expert_mode="strided", num_hidden_layers=4)
+    cond = CausalCosmos3ConditionModel(device="cpu", dtype=torch.float32, stage="action", seed=73)
+
+    def run(samples):
+        inputs, targets = cond.prepare(
+            samples,
+            sigmas=[torch.tensor([0.5]) for _ in samples],
+            epsilon_video=[torch.zeros_like(s["video_latents"]) for s in samples],
+            epsilon_action=[torch.zeros_like(policy["action"])],
+        )
+        return model(**inputs, targets=targets, attention_backend=backend), targets
+
+    mixed, t = run([video, policy, video])
+    single, _ = run([policy])
+    assert [span.action_rows is not None for span in t["spans"]] == [False, True, False]
+    assert len(t["action"]) == 1
+    torch.testing.assert_close(mixed.action, single.action, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(mixed.loss["action_loss"], single.loss["action_loss"])
+    mixed.video[t["spans"][0].current_video_rows].square().mean().backward()
+    assert model.proj_out.weight.grad.abs().sum() > 0
+    for name, p in model.named_parameters():
+        if "action" in name or "state_proj" in name:
+            assert p.grad is None or p.grad.count_nonzero() == 0, name
+
+
+def test_replay_metrics_by_source_and_objective():
+    from veomni.trainer.causal_cosmos3_replay import replay_metrics
+
+    dataset = SimpleNamespace(names=["x", "y", "z"], policy=np.array([True, True, False]))
+    records = [
+        (["x", "z", "x"], torch.tensor([2.0, 6.0, 4.0]), torch.tensor([1.0, 3.0])),
+        (["y", "x", "z"], torch.tensor([4.0, 2.0, 8.0]), torch.tensor([2.0, 6.0])),
+    ]
+    metrics = replay_metrics(records, dataset, SimpleNamespace(dp_size=1))
+    assert metrics["source/x/sample_fraction"] == 0.5
+    assert metrics["source/x/action_loss"] == pytest.approx(10 / 3)
+    assert metrics["objective/policy/action_loss"] == 3
+    assert metrics["objective/video/video_loss"] == 7
+    assert "source/z/action_loss" not in metrics
+
+
+def test_replay_accumulation_counts_policy_windows():
+    trainer = CausalCosmos3Trainer.__new__(CausalCosmos3Trainer)
+    trainer.replay = True
+    trainer.base = SimpleNamespace(num_micro_batches=2, on_step_begin=lambda **kw: None)
+    batches = [
+        {"samples": [dict(replay_objective="policy")] * n + [dict(replay_objective="video")] * (4 - n)} for n in (3, 2)
+    ]
+    trainer.on_step_begin(batches)
+    losses = []
+    for count, value in ((3, 4.0), (2, 9.0)):
+        outputs = SimpleNamespace(loss={"video_loss": torch.tensor(1.0), "action_loss": torch.tensor(value)})
+
+        class Result(dict):
+            loss = outputs.loss
+
+        output = Result(video_per_sample=torch.ones(4), action_per_sample=torch.ones(count))
+        losses.append(trainer.postforward(output, dict(targets=dict(sources=["a"] * 4, action=[None] * count)))[0])
+    torch.testing.assert_close(sum(losses), torch.tensor(1.0 + (3 * 4.0 + 2 * 9.0) / 5))
+
+
+def test_replay_native_step_with_video_and_policy(raw_condition_pack, monkeypatch):
+    import veomni.trainer.dit_trainer as dit
+
+    condition, samples, _ = raw_condition_pack
+    parallel = SimpleNamespace(dp_size=1, sp_enabled=False)
+    monkeypatch.setattr(dit, "use_parallel_state", lambda state: nullcontext())
+    monkeypatch.setattr(dit, "get_parallel_state", lambda: parallel)
+    policy = dict(samples[0], source="main", replay_objective="policy")
+    video = dict(video_payload_sample(), resolution="256", source="aux", replay_objective="video")
+    video["video"] = torch.ones(3, *video.pop("video_latents").shape[1:], dtype=torch.uint8)
+    packs = [collate_action_pack([policy, video]), collate_action_pack([policy, policy])]
+    net = training_model(action_expert_mode="strided", num_hidden_layers=4, train_generation_only=True)
+    net.freeze_model()
+
+    class Runtime:
+        model = net
+        parallel_state = parallel
+        condition_model = condition
+        optimizer = torch.optim.SGD(net.parameters(), lr=0.001)
+        lr_scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1)
+
+        def __call__(self, **kw):
+            return net(**kw)
+
+        def clip_grad_norm(self):
+            return torch.nn.utils.clip_grad_norm_(net.parameters(), 1.0)
+
+    trainer = CausalCosmos3Trainer.__new__(CausalCosmos3Trainer)
+    trainer.replay = True
+    trainer.training_task = "online_training"
+    metrics = {}
+    trainer.base = SimpleNamespace(
+        train_dataset=SimpleNamespace(names=["main", "aux"], policy=np.array([True, False])),
+        device="cpu",
+        LOG_SAMPLE=False,
+        state=SimpleNamespace(global_step=0),
+        model=Runtime(),
+        model_fwd_context=nullcontext(),
+        model_bwd_context=nullcontext(),
+        _reset_async_activation_offload_if_enabled=lambda runtime: None,
+        sync_before_train_step=lambda: None,
+        on_step_begin=lambda **kwargs: None,
+        on_step_end=lambda **kwargs: metrics.update(kwargs, diagnostics=trainer.base.step_global_metrics),
+        model_reshard=lambda *args: None,
+        _configure_hsdp_allreduce=lambda *args: None,
+    )
+    trainer.train_step(iter([packs]))
+    assert not trainer.base.step_global_metrics
+    assert not any(k.startswith("loss/") for k in (metrics["aux_metrics"] or {}))
+    aux = metrics["diagnostics"]
+    assert aux["grad_norm/action_expert"] > 0 and aux["grad_norm/video_expert"] > 0
+    assert "grad_norm/text_reasoner" not in aux
+    assert aux["source/main/sample_count"] == 3 and aux["source/aux/sample_count"] == 1
+    assert metrics["loss_dict"]["action_loss"] == pytest.approx(
+        net.config.action_loss_weight * aux["source/main/action_loss"]
+    )
+    assert metrics["loss_dict"]["video_loss"] == pytest.approx(
+        net.config.video_loss_weight * (3 * aux["source/main/video_loss"] + aux["source/aux/video_loss"]) / 4
+    )

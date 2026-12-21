@@ -147,17 +147,21 @@ class CausalCosmos3ConditionModel(PreTrainedModel):
         if not samples:
             raise ValueError("A nonempty pack is required")
         has_action = self.config.stage == "action"
-        for sample in samples:
+        action_ids = []
+        for i, sample in enumerate(samples):
             mode = sample.get("mode")
-            if has_action:
+            if has_action and sample.get("replay_objective") != "video":
+                action_ids.append(i)
                 if mode == "video" or "action" not in sample:
                     raise ValueError("Action stage requires action samples")
             elif mode not in (None, "video") or "action" in sample or "states" in sample:
                 raise ValueError("Video stage requires video-only samples")
+        if has_action and not action_ids:
+            raise ValueError("Action stage requires action samples")
         if not has_action and epsilon_action is not None:
             raise ValueError("Video stage does not accept epsilon_action")
         for name, values in (("sigmas", sigmas), ("epsilon_video", epsilon_video), ("epsilon_action", epsilon_action)):
-            if values is not None and len(values) != len(samples):
+            if values is not None and len(values) != (len(action_ids) if name == "epsilon_action" else len(samples)):
                 raise ValueError(f"One {name} tensor per sample is required")
         sigmas = self.sample_sigmas(samples) if sigmas is None else sigmas
         prepared_samples = [
@@ -187,9 +191,10 @@ class CausalCosmos3ConditionModel(PreTrainedModel):
         current_actions = None
         # 整包动作处理；Video 不读取动作字段、不消耗动作噪声 RNG。
         if has_action:
-            actions = [s["action"].to(device=self.device, dtype=torch.float32) for s in samples]
+            action_samples = [prepared_samples[i] for i in action_ids]
+            actions = [s["action"].to(device=self.device, dtype=torch.float32) for s in action_samples]
             all_actions_conditioned = all(
-                len(s["condition_frame_indexes_action"]) == len(s["action"]) for s in samples
+                len(s["condition_frame_indexes_action"]) == len(s["action"]) for s in action_samples
             )
             if epsilon_action is None:
                 epsilon_action = [
@@ -198,17 +203,16 @@ class CausalCosmos3ConditionModel(PreTrainedModel):
                     else torch.randn(a.shape, dtype=torch.float32, device=self.device, generator=self.generator)
                     for a in actions
                 ]
-            current_actions, targets_action, action_times = [], [], []
-            for sample, action, noise, sigma in zip(
-                prepared_samples, actions, epsilon_action, frame_sigmas, strict=True
-            ):
+            current_actions, targets_action, action_times = [None] * len(samples), [], []
+            for i, action, noise in zip(action_ids, actions, epsilon_action, strict=True):
+                sample, sigma = prepared_samples[i], frame_sigmas[i]
                 if noise.dtype != torch.float32 or noise.shape != action.shape:
                     raise ValueError("epsilon_action must be float32 and match the clean payload shape")
                 action_frames = torch.as_tensor(sample["action_frame_ids"], device=self.device, dtype=torch.long)
                 action_sigma = sigma.index_select(0, action_frames)
                 noise = noise.to(device=self.device)
                 sa = action_sigma[:, None]
-                current_actions.append(noise * sa + action * (1 - sa))
+                current_actions[i] = noise * sa + action * (1 - sa)
                 mask = sample["action_mask"].to(device=self.device, non_blocking=True)
                 targets_action.append(
                     (torch.zeros_like(action) if all_actions_conditioned else noise - action).masked_fill(~mask, 0)
@@ -233,5 +237,7 @@ class CausalCosmos3ConditionModel(PreTrainedModel):
         # 条件还原之后统一清零无效 action 通道。
         if "action_tokens" in inputs:
             inputs["action_tokens"] = inputs["action_tokens"].masked_fill(~inputs["action_mask"], 0)
+        if "replay_objective" in samples[0]:
+            targets["sources"] = [s["source"] for s in samples]
         targets.update(spans=spans, loss_masks=loss_masks)
         return inputs, targets

@@ -272,6 +272,12 @@ class EnvironMeterCallback(Callback):
             lr = max(self.trainer.model.lr_scheduler.get_last_lr())
             step_train_metrics["training/lr"] = lr
 
+        # Trainer diagnostics already aggregated over the data-parallel group.
+        for key, value in getattr(self.trainer, "step_global_metrics", {}).items():
+            name = f"training/{key}"
+            if key in RESERVED_TRAINING_METRIC_NAMES or name in step_train_metrics or name in step_env_metrics:
+                raise ValueError(f"Duplicate global metric: {name}")
+            step_train_metrics[name] = value
         step_env_metrics.update(step_train_metrics)
         # Timings are local to rank zero and must bypass the loss reductions.
         step_env_metrics.update(getattr(self.trainer, "step_timing_metrics", {}))
