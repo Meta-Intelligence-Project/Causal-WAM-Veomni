@@ -38,6 +38,7 @@ data/causal_cosmos3/dense_subtask_caption_handoff.md
 usage/causal_cosmos3_inference.md
 usage/causal_cosmos3_robotwin.md
 usage/causal_policy_client.md
+usage/causal_cosmos3_piper_rtc.md
 usage/support_new_models/guide_and_checklist.md
 usage/support_new_models/qwen3_vl_example.md
 usage/support_new_models/qwen3_omni_moe_example.md

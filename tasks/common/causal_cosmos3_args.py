@@ -31,6 +31,23 @@ _SAMPLING_OPTIONS = (
 )
 
 
+def parse_async_infer(options):
+    """Validate server-owned asynchronous execution settings (also sent in metadata)."""
+    allowed = {"rtc_enabled", "rtc_delay", "rtc_action_prefix"}
+    if not isinstance(options, dict) or options.keys() - allowed:
+        raise ValueError("async_infer must be a mapping containing only rtc_enabled, rtc_delay, and rtc_action_prefix")
+    enabled = options.get("rtc_enabled", False)
+    delay = options.get("rtc_delay", 16)
+    action_prefix = options.get("rtc_action_prefix", True)
+    if type(enabled) is not bool:
+        raise ValueError("async_infer.rtc_enabled must be boolean")
+    if type(delay) is not int or delay <= 0:
+        raise ValueError("async_infer.rtc_delay must be a positive integer")
+    if type(action_prefix) is not bool:
+        raise ValueError("async_infer.rtc_action_prefix must be boolean")
+    return dict(rtc_enabled=enabled, rtc_delay=delay, rtc_action_prefix=action_prefix)
+
+
 def _positive_int(value):
     value = int(value)
     if value < 1:

@@ -11,7 +11,7 @@ from pathlib import Path
 import yaml
 
 from tasks.client_server.wire import packb, unpackb
-from tasks.common.causal_cosmos3_args import add_inference_arguments, apply_cli_overrides
+from tasks.common.causal_cosmos3_args import add_inference_arguments, apply_cli_overrides, parse_async_infer
 
 
 logger = logging.getLogger(__name__)
@@ -79,7 +79,14 @@ class InferenceServer:
                 pass
             finally:
                 try:
-                    self.session.reset()
+                    try:
+                        finalize = getattr(self.session, "finish_prediction_recordings", None)
+                        if finalize is not None:
+                            finalize()
+                    except Exception:
+                        logger.exception("Prediction export failed; saved latents remain on disk")
+                    finally:
+                        self.session.reset()
                 finally:
                     self._reservation.release()
         finally:
@@ -147,6 +154,7 @@ def main():
         raise ValueError("Server task must be policy")
     config["task"] = task
     apply_cli_overrides(config, args)
+    async_infer = parse_async_infer(config.get("async_infer", {}))
     if args.adapter_config:
         import json
 
@@ -162,11 +170,12 @@ def main():
     if max_blocks is not None and (type(max_blocks) is not int or max_blocks < 1):
         raise ValueError("max_blocks must be None or a positive integer matching training candidates.max_blocks")
     logger.info(
-        "Inference fps=%s, task=%s, kv_cache=%s, max_blocks=%s",
+        "Inference fps=%s, task=%s, kv_cache=%s, max_blocks=%s, async_infer=%s",
         fps,
         task,
         config.get("sampling", {}).get("kv_cache", True),
         max_blocks,
+        async_infer,
     )
     import torch
 

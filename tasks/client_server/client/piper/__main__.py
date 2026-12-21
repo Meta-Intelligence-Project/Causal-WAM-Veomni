@@ -10,6 +10,7 @@ import importlib.util
 import json
 import logging
 import math
+import re
 import signal
 import sys
 import time
@@ -91,6 +92,8 @@ def stop_requested(path, report=None):
 def configuration(args, hardware):
     raw = json.loads(Path(args.config_file).read_text()) if args.config_file else {}
     values = dict(raw.get("client", raw))
+    if {"async_infer", "rtc_enabled", "rtc_delay", "rtc_mode", "rtc_stride", "rtc_action_prefix"} & values.keys():
+        raise ValueError("Move RTC settings from client JSON to the server YAML async_infer section")
     aliases = {"left_can": "can_left", "right_can": "can_right", "fps": "model_fps"}
     aliases["dagger_fps"] = "real_video_fps"  # Archived DAgger runs.
     values = {aliases.get(k, k): v for k, v in values.items()}
@@ -99,6 +102,8 @@ def configuration(args, hardware):
     if hardware_mode not in hardware.CONFIG_MAP:
         raise ValueError("Invalid control mode")
     cfg = SimpleNamespace(**vars(hardware.CONFIG_MAP[hardware_mode]()))
+    for key in ("rtc_enabled", "rtc_delay", "rtc_mode", "rtc_stride", "rtc_action_prefix", "async_infer"):
+        vars(cfg).pop(key, None)
     cfg.__dict__.update(
         model_family="causal-cosmos",
         model_fps=30.0,
@@ -231,6 +236,8 @@ def run(cfg, hardware, stop_file, loop=None):
                 **options,
             )
         logger = hardware.InferenceLogger(directory, cfg.prompt)
+        sanitized_run = re.sub(r"[^A-Za-z0-9_-]+", "_", Path(directory).name).lstrip("_-")[:96]
+        cfg.prediction_run_id = sanitized_run or None
         client = PiperPolicyClient(
             f"ws://{cfg.server_host}:{cfg.server_port}",
             control_mode="eef" if cfg.control_mode == "eef" else "joint",
@@ -241,7 +248,17 @@ def run(cfg, hardware, stop_file, loop=None):
             raise ValueError("Piper requires six joints per arm")
         protocol = CosmosProtocol(client, cfg)
         report.update(
-            observation_upload_mode="async_groups" if protocol.stream_observations else "full_block",
+            async_infer=dict(
+                rtc_enabled=protocol.rtc_enabled,
+                rtc_delay=protocol.rtc_delay,
+                rtc_action_prefix=protocol.rtc_action_prefix,
+            ),
+            rtc_history=client.metadata.get("rtc_history"),
+            observation_upload_mode="rtc_async"
+            if protocol.rtc_stride
+            else "async_groups"
+            if protocol.stream_observations
+            else "full_block",
             observation_chunk_steps=protocol.observation_group if protocol.stream_observations else None,
         )
         piper = hardware.PiperController(can_left=cfg.can_left, can_right=cfg.can_right)
@@ -350,17 +367,19 @@ def run(cfg, hardware, stop_file, loop=None):
         for resource, method, args in [
             (camera, "stop", ()),
             (piper, "close", ()),
-            (logger if logger_started else None, "finish", (report.data["robot_commands_sent"], not code, error)),
         ]:
             if resource is not None:
                 try:
                     getattr(resource, method)(*args)
                 except Exception:
                     traceback.print_exc()
-        save_video = protocol is not None and getattr(cfg, "save_prediction_video", False)
+        save_video = protocol is not None and getattr(cfg, "save_prediction_video", False) and not protocol.rtc_enabled
         export_video = save_video and (protocol.predicted_chunks or protocol._request is not None)
         # The worker shares the inference socket: no video/close RPC may overlap it.
         if protocol is not None:
+            if protocol.prediction_debug_dir:
+                report.update(prediction_debug_dir=protocol.prediction_debug_dir, prediction_decode="on_disconnect")
+                print("RTC 预测已记录，断开连接后服务端解码：" + protocol.prediction_debug_dir, flush=True)
             try:
                 protocol.close(abort=bool(code) and not save_video)
             except Exception as exc:
@@ -369,6 +388,33 @@ def run(cfg, hardware, stop_file, loop=None):
                     report.update(status="failed", error=error)
                 else:
                     report.update(observation_upload_error=str(exc))
+                traceback.print_exc()
+        if protocol is not None and logger is not None:
+            try:
+                timing_path = logger.save_dir / "piper_timings.json"
+                summary = protocol.timings.save(timing_path)
+                # Populate the legacy logger too, so it does not report a misleading zero.
+                if hasattr(logger, "timings"):
+                    events = protocol.timings.snapshot()["events"]
+                    logger.timings["server_infer_s"] = [
+                        row["server_infer_ms"] / 1000
+                        for row in events
+                        if row["event"] == "request_completed" and row["server_infer_ms"] is not None
+                    ]
+                    starts = {row["round"]: row["at_s"] for row in events if row["event"] == "execution_start"}
+                    logger.timings["action_exec_s"] = [
+                        row["at_s"] - starts[row["round"]]
+                        for row in events
+                        if row["event"] == "execution_end" and row["round"] in starts
+                    ]
+                report.update(timing_path=str(timing_path), timing_summary=summary)
+                print("PIPER_TIMINGS " + json.dumps(summary), flush=True)
+            except Exception:
+                traceback.print_exc()
+        if logger is not None and logger_started:
+            try:
+                logger.finish(report.data["robot_commands_sent"], not code, error)
+            except Exception:
                 traceback.print_exc()
         if export_video:
             previous_status = report.data["status"]

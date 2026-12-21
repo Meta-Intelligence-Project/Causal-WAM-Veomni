@@ -54,3 +54,7 @@ sampling:
   fixed_step_sampler_config: null
   seed: 42
   negative_prompt: ''
+async_infer:
+  rtc_enabled: false  # Set true for Piper async RTC (requires smooth_method: "none" in client JSON).
+  rtc_delay: 16  # Old-plan action steps executed after submitting the next request.
+  rtc_action_prefix: true  # Condition each prefetched RTC forecast on the d upcoming old-plan actions.

@@ -43,3 +43,7 @@ sampling:
   fixed_step_sampler_config: null
   seed: 42
   negative_prompt: ''
+async_infer:
+  rtc_enabled: false
+  rtc_delay: 16
+  rtc_action_prefix: true

@@ -319,7 +319,9 @@ def compact_prediction_sample(sample, measured, block, *, actions_per_block, pat
     compact.update(
         cache_revision=block,
         video_latents=video,
-        action=measured.new_zeros((actions_per_block, sample["action"].shape[1])),
+        action=torch.zeros(
+            (actions_per_block, sample["action"].shape[1]), device=measured.device, dtype=sample["action"].dtype
+        ),
         states=sample["states"][block : block + 1].to(measured.device).clone(),
         action_mask=sample["action_mask"].to(measured.device),
         state_mask=sample["state_mask"].to(measured.device),
@@ -333,6 +335,17 @@ def compact_prediction_sample(sample, measured, block, *, actions_per_block, pat
     if sample.get("mode") == "forward_dynamics":
         compact["action"] = sample["action"][begin : begin + actions_per_block].to(measured.device).clone()
         compact["condition_frame_indexes_action"] = list(range(actions_per_block))
+    else:
+        action_conditions = [
+            idx - begin
+            for idx in sample.get("condition_frame_indexes_action", ())
+            if begin <= idx < begin + actions_per_block
+        ]
+        if action_conditions:
+            compact["condition_frame_indexes_action"] = action_conditions
+            compact["action"][action_conditions] = sample["action"][[begin + idx for idx in action_conditions]].to(
+                measured.device
+            )
     patches = ((video.shape[2] + patch_size - 1) // patch_size) * ((video.shape[3] + patch_size - 1) // patch_size)
     compact["token_length"] = len(compact["text_token_ids"]) + 2 * (1 + size) * patches + actions_per_block + 1
     return compact

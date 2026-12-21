@@ -117,6 +117,50 @@ class Unified55Adapter:
             result[mode] = np.concatenate(parts, axis=1)
         return result
 
+    def assemble_actions(self, actions):
+        """Map split joint/EEF action prefix back to canonical unified55 [T,55] physical actions."""
+        if isinstance(actions, Mapping):
+            payload = {key: value for key, value in actions.items() if value is not None}
+        else:
+            payload = {"joint": actions}
+        missing = [mode for mode in self.available_control_modes if mode not in payload]
+        if missing:
+            raise ValueError(f"action_prefix is missing required control mode(s): {', '.join(missing)}")
+        steps = None
+        parsed = {}
+        for mode in self.available_control_modes:
+            array = np.asarray(payload[mode], dtype=np.float32)
+            expected_cols = (
+                sum(self.dofs.values()) + len(self.dofs) if mode == "joint" else 7 * len(self.dofs) + len(self.dofs)
+            )
+            if (
+                array.ndim != 2
+                or array.shape[0] < 1
+                or array.shape[1] != expected_cols
+                or not np.isfinite(array).all()
+            ):
+                raise ValueError(f"action_prefix[{mode!r}] must be finite [T,{expected_cols}] with T >= 1")
+            if steps is not None and array.shape[0] != steps:
+                raise ValueError("action_prefix modes must share the same horizon")
+            steps = array.shape[0]
+            parsed[mode] = array
+        result = np.zeros((steps, 55), dtype=np.float32)
+        for mode, array in parsed.items():
+            offset = 0
+            for side in self.dofs:
+                if mode == "joint":
+                    slots = self.joint_slots[side]
+                    width = len(slots)
+                else:
+                    slots = self.template.fields[f"{side}_eef"]
+                    width = 7
+                result[:, slots] = array[:, offset : offset + width]
+                offset += width
+                result[:, self.template.fields[f"{side}_gripper"]] = array[:, offset : offset + 1]
+                offset += 1
+        result[:, ~self.action_mask.numpy()] = 0
+        return result
+
     def state_for_replay(self, unified):
         """Pack a training observation for replay, preserving dataset EEF values."""
         unified = np.asarray(unified, dtype=np.float32)

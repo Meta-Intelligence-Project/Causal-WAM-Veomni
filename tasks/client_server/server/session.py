@@ -9,16 +9,21 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 
+from tasks.common.causal_cosmos3_args import parse_async_infer
 from veomni.data.causal_cosmos3.readers.observation import InitialObservation
 from veomni.data.causal_cosmos3.transforms.layout import camera_layout
 from veomni.models.diffusers.causal_cosmos3.inference import (
     ObservationSequence,
+    compact_prediction_sample,
+    create_observation_caches,
     rollout_sample,
+    sample_block,
     sample_rollout_block,
     sample_window_block,
     validate_rollout_task,
     write_video,
 )
+from veomni.utils.device import is_nvidia_cuda_device
 
 from .adapter import Unified55Adapter
 
@@ -61,6 +66,10 @@ class CausalInferenceSession:
     """One session per connection, with full-block real camera/state feedback."""
 
     def __init__(self, pipe, *, fps, adapter=None, task="policy", max_blocks=None):
+        async_infer = parse_async_infer(pipe.config.get("async_infer", {}))
+        self.rtc_enabled = async_infer["rtc_enabled"]
+        self.rtc_delay = async_infer["rtc_delay"]
+        self.rtc_action_prefix = async_infer["rtc_action_prefix"]
         validate_rollout_task(task)
         if max_blocks is not None and (type(max_blocks) is not int or max_blocks < 1):
             raise ValueError("max_blocks must be None or a positive integer matching training candidates.max_blocks")
@@ -72,12 +81,22 @@ class CausalInferenceSession:
         self.pipe, self.fps, self.max_blocks = pipe, float(fps), max_blocks
         self.adapter = adapter or build_adapter(pipe)
         self.size = pipe.geometry.actions_per_block
+        if self.rtc_enabled and self.rtc_delay > self.size // 2:
+            raise ValueError("async_infer.rtc_delay must not exceed actions_per_block / 2")
         latent_block = self.size // pipe.geometry.actions_per_latent
         self.history_latents = (
             min(pipe.history, 1 + (max_blocks - 1) * latent_block) if max_blocks is not None else pipe.history
         )
-        self.history_limit = 1 + math.ceil(self.history_latents / latent_block) * self.size // pipe.geometry.video_stride
+        self.history_limit = (
+            1 + math.ceil(self.history_latents / latent_block) * self.size // pipe.geometry.video_stride
+        )
+        self.prediction_recordings = []
         self.reset()
+        if self.rtc_enabled and not self.metadata["rtc_async"]:
+            raise ValueError(
+                "async_infer.rtc_enabled requires a Policy session on CPU/CUDA, "
+                "an even actions_per_block horizon and grouped/dense attention"
+            )
 
     @property
     def metadata(self):
@@ -88,6 +107,15 @@ class CausalInferenceSession:
             observation_streaming=self.observations is not None,
             observation_chunk_steps=self.pipe.geometry.actions_per_latent,
             kv_cache=self.pipe.kv_cache,
+            async_infer=dict(
+                rtc_enabled=self.rtc_enabled,
+                rtc_delay=self.rtc_delay,
+                rtc_action_prefix=self.rtc_action_prefix,
+            ),
+            rtc_async=self.task == "policy"
+            and self.size % 2 == 0
+            and (self.pipe.device.type == "cpu" or is_nvidia_cuda_device(self.pipe.device))
+            and self.pipe.sampling_options.get("attention_backend", "grouped") in ("grouped", "dense"),
             mode=self.task,
             action_dim=55,
             actions_per_block=self.size,
@@ -98,6 +126,8 @@ class CausalInferenceSession:
             video_stride=self.pipe.geometry.video_stride,
             video_fps=self.fps / self.pipe.geometry.video_stride,
             video_decode_mode="whole_sequence",
+            rtc_prediction_video="per_request_on_disconnect",
+            rtc_history="current_frame" if self.rtc_enabled else None,
             prediction_video_fps=self.fps / self.pipe.geometry.video_stride,
             camera_keys=list(CAMERA_KEYS),
             history_latents=self.history_latents,
@@ -119,6 +149,7 @@ class CausalInferenceSession:
         self.revision = self.observation_step = 0
         self.needs_reset = self.record_video = False
         self.video_latents = []
+        self.prediction_recording = None
         self.pending_frame = None
         self.pending_latents = []
         self.pending_steps = 0
@@ -216,6 +247,8 @@ class CausalInferenceSession:
         return torch.from_numpy(result)
 
     def finish_video(self):
+        if self.rtc_enabled:
+            raise ValueError("RTC prediction recordings are decoded on disconnect; do not call finish_video")
         if not self.record_video or len(self.video_latents) < 2:
             raise ValueError("No prediction video recorded; reset with record_video=True before inference")
         pixels = self.pipe.vae.decode(torch.cat(self.video_latents, dim=1))
@@ -228,19 +261,161 @@ class CausalInferenceSession:
         self.record_video = False
         return result
 
+    def finish_prediction_recordings(self):
+        """Decode all RTC recordings collected during this client connection."""
+        try:
+            for recording in self.prediction_recordings:
+                recording.finish(self.pipe.vae)
+        finally:
+            self.prediction_recordings.clear()
+
+    def _rtc(self, request, prompt, mode):
+        """Treat the current observation frame as a fresh initial frame for each RTC forecast."""
+        if (
+            not self.metadata["rtc_async"]
+            or mode != "joint"
+            or self.pending_steps
+            or request.get("observe_only", False)
+        ):
+            raise ValueError("RTC requires a fresh joint Policy session on CPU/CUDA with an even horizon")
+        step = request.get("observation_step")
+        stride = self.size // 2
+        if type(step) is not int or step != (self.observation_step + stride if self.revision else 0):
+            raise ValueError("Out-of-order RTC decision")
+        raw_prefix = request.get("action_prefix")
+        if self.rtc_action_prefix:
+            if self.revision == 0 and raw_prefix is not None:
+                raise ValueError("Initial RTC request must not include action_prefix")
+            if self.revision > 0 and raw_prefix is None:
+                raise ValueError("RTC with rtc_action_prefix=true requires action_prefix after the initial step")
+        elif raw_prefix is not None:
+            raise ValueError("Server has rtc_action_prefix=false; do not send action_prefix")
+        cameras, shapes = self._observation_cameras(request, 1, initial=True)
+        pixels = self._compose(cameras)
+        state = torch.from_numpy(self.adapter.assemble_state(request.get("state")))
+        state = self.pipe.processor.template.sanitize(state, self.adapter.state_mask)
+        mask = self.adapter.action_mask
+        initial = InitialObservation(
+            pixels[:, :1], state, self.adapter.state_mask, mask, prompt, self.fps, self.size, 0.0, {}
+        )
+        sample, block = rollout_sample(
+            initial,
+            state,
+            pixels,
+            source=self.pipe.source,
+            processor=self.pipe.processor,
+            geometry=self.pipe.geometry,
+            tokenize=self.pipe.tokenize,
+            history_blocks=self.pipe.history,
+            valid=self.size,
+            task=self.task,
+        )
+        prefix_len = 0
+        if raw_prefix is not None:
+            prefix_phys = torch.from_numpy(self.adapter.assemble_actions(raw_prefix))
+            if len(prefix_phys) != self.rtc_delay:
+                raise ValueError(f"action_prefix length ({len(prefix_phys)}) must equal rtc_delay ({self.rtc_delay})")
+            prefix_phys = self.pipe.processor.template.sanitize(prefix_phys, mask)
+            prefix_delta = self.pipe.processor.template.encode_action_delta(
+                prefix_phys, state.expand(self.rtc_delay, -1), mask
+            )
+            prefix_norm, _ = self.pipe.processor.normalize(prefix_delta, mask, "action")
+            sample["action"][: self.rtc_delay] = prefix_norm
+            sample["condition_frame_indexes_action"] = list(range(self.rtc_delay))
+            prefix_len = self.rtc_delay
+        # Stateless current-frame RTC: encode only the current frame and sample block 0.
+        measured = self.pipe.vae.encode_pack([dict(video=pixels)])[0]["video_latents"].to(self.pipe.device)
+        if measured.shape[1] != 1:
+            raise ValueError("RTC current-frame VAE encoding must produce one initial latent")
+        latent_block = self.size // self.pipe.geometry.actions_per_latent
+        caches = (
+            create_observation_caches(
+                self.pipe,
+                measured,
+                text_ids=sample["text_token_ids"],
+                conditioning_fps=sample["conditioning_fps"],
+                conditioning_fps_action=sample["conditioning_fps_action"],
+            )
+            if self.pipe.kv_cache
+            else None
+        )
+        encoded = compact_prediction_sample(
+            sample, measured, 0, actions_per_block=self.size, patch_size=self.pipe.model.config.patch_size
+        )
+        for key in ("action", "states", "action_mask", "state_mask"):
+            encoded[key] = encoded[key].to(self.pipe.device)
+        generated = sample_block(
+            self.pipe.model,
+            encoded,
+            block,
+            seed_block=self.revision,
+            kv_cache=caches,
+            **self.pipe.sampling_options,
+        )
+        action = self.pipe.processor.decode(generated["action"][-self.size :].cpu(), state.expand(self.size, -1), mask)
+        split = self.adapter.split_actions(action.numpy())
+        if self.prediction_recording is not None:
+            self.prediction_recording.capture(
+                step=step,
+                latents=torch.cat((measured, generated["video_latents"][:, -latent_block:]), dim=1),
+                pixels=pixels,
+                state=state,
+                actions=split,
+                action_prefix_steps=prefix_len,
+            )
+        context_reset = bool(self.revision)
+        self.camera_shapes = shapes
+        self.prompt, self.control_mode, self.observation_step = prompt, mode, step
+        self.segment_start_step = step
+        self.segment_block = 1
+        self.revision += 1
+        response = dict(
+            action=split,
+            execute_steps=self.size,
+            observation_step=step,
+            revision=self.revision,
+            available_control_modes=self.adapter.available_control_modes,
+            segment_start_step=step,
+            segment_block=0,
+            context_reset=context_reset,
+            action_prefix_steps=prefix_len,
+        )
+        if self.revision == 1:
+            response["structured_prompt"] = json.loads(sample["prompt"])
+        return response
+
     @torch.no_grad()
     def infer(self, request):
         if not isinstance(request, dict):
             raise ValueError("Request must be a dictionary")
         if "state_mask" in request or "action_mask" in request:
             raise ValueError("Masks are configured on the server")
+        if {"async_infer", "rtc_enabled", "rtc_delay", "rtc_stride", "rtc_mode", "rtc_action_prefix"} & request.keys():
+            raise ValueError("RTC is configured by the server YAML async_infer; client overrides are not supported")
         if request.get("reset", False):
             self.reset()
             self.prompt = request.get("prompt")
             self.control_mode = request.get("control_mode")
             self.record_video = bool(request.get("record_video", False))
+            if self.record_video and self.rtc_enabled:
+                from .prediction_video import PredictionRecording
+
+                self.prediction_recording = PredictionRecording(
+                    self.pipe.config.get("prediction_debug_root", "outputs/predictions"),
+                    request.get("prediction_run_id"),
+                    fps=self.fps,
+                    video_stride=self.pipe.geometry.video_stride,
+                    horizon=self.size,
+                    delay=self.rtc_delay,
+                    prompt=self.prompt,
+                    action_prefix=self.rtc_action_prefix,
+                )
+                self.prediction_recordings.append(self.prediction_recording)
             if "obs" not in request:
-                return dict(reset=True, observation_step=0)
+                response = dict(reset=True, observation_step=0)
+                if self.prediction_recording is not None:
+                    response["prediction_debug_dir"] = str(self.prediction_recording.directory)
+                return response
         if self.needs_reset:
             raise ValueError("Previous inference failed; send reset before continuing")
         if request.get("finish_video", False):
@@ -253,6 +428,13 @@ class CausalInferenceSession:
             raise ValueError("A nonempty prompt is required")
         if self.revision and (prompt != self.prompt or mode != self.control_mode):
             raise ValueError("Changing prompt/control_mode requires reset")
+        if self.rtc_enabled:
+            try:
+                return self._rtc(request, prompt, mode)
+            except Exception:
+                self.reset()
+                self.needs_reset = True
+                raise
         if request.get("observe_only", False):
             return self._observe(request)
         expected = self.observation_step + (self.size if self.revision else 0)

@@ -15,7 +15,9 @@ from pathlib import Path
 import numpy as np
 
 from tasks.client_server.client.piper.eef import eef_actions_to_pose, wait_eef_target
+from tasks.client_server.client.piper.timing import PiperTimings
 from tasks.client_server.client.runtime import save_structured_prompt
+from tasks.common.causal_cosmos3_args import parse_async_infer
 
 
 def validate_actions(actions):
@@ -177,6 +179,7 @@ def cosmos_state(piper, position_scale=1.0):
 class CosmosProtocol:
     def __init__(self, client, cfg):
         self.client, self.cfg = client, cfg
+        self.timings = PiperTimings()
         meta = client.metadata
         self.block = meta["actions_per_block"]
         if (
@@ -194,7 +197,28 @@ class CosmosProtocol:
         if type(self.video_stride) is not int or self.video_stride <= 0:
             raise ValueError("Invalid Cosmos video stride")
         self.stream_observations = meta.get("observation_mode") == "streaming"
+        async_infer = parse_async_infer(meta.get("async_infer", {}))
+        self.rtc_enabled = async_infer["rtc_enabled"]
+        self.rtc_delay = async_infer["rtc_delay"]
+        self.rtc_action_prefix = async_infer["rtc_action_prefix"]
+        self.rtc_stride = self.block // 2 if self.rtc_enabled else 0
         self.observation_group = meta.get("observation_chunk_steps")
+        if self.rtc_enabled:
+            if not meta.get("rtc_async"):
+                raise ValueError(
+                    "Server does not support pure asynchronous RTC; set async_infer.rtc_enabled=false in server YAML"
+                )
+            if self.rtc_delay > self.block // 2:
+                raise ValueError("rtc_delay must not exceed actions_per_block / 2")
+            if self.block % 2 or getattr(cfg, "smooth_method", "none") != "none" or cfg.control_mode == "eef":
+                raise ValueError("RTC requires an even horizon, joint controls and smooth_method=none")
+            if (
+                getattr(cfg, "save_prediction_video", False)
+                and meta.get("rtc_prediction_video") != "per_request_on_disconnect"
+            ):
+                raise ValueError("RTC prediction recording requires an updated server")
+            self.stream_observations = False
+        self.rtc_future = None
         if self.stream_observations and (
             not meta.get("observation_streaming", False)
             or type(self.observation_group) is not int
@@ -210,6 +234,7 @@ class CosmosProtocol:
         self.observation_step = 0
         self.feedback = None
         self.predicted_chunks = 0
+        self.prediction_debug_dir = None
 
     def _submit(self, function, *args, **kwargs):
         if self._sender is None:
@@ -236,12 +261,17 @@ class CosmosProtocol:
         self._submitted_steps = 0
         self.feedback = None
         self.predicted_chunks = 0
-        self._call(
+        extra = {}
+        if self.rtc_enabled and getattr(self.cfg, "save_prediction_video", False):
+            extra["prediction_run_id"] = getattr(self.cfg, "prediction_run_id", None)
+        response = self._call(
             self.client.reset,
             prompt=self.cfg.prompt,
             record_video=getattr(self.cfg, "save_prediction_video", False),
             stop_check=stop_check,
+            **extra,
         )
+        self.prediction_debug_dir = (response or {}).get("prediction_debug_dir")
 
     def observe(self, piper, frames, feedback_only=False):
         import cv2
@@ -254,7 +284,57 @@ class CosmosProtocol:
             return dict(images=images)
         return dict(images=images, state=cosmos_state(piper, self.cfg.eef_position_scale))
 
+    def _timed_infer(self, request):
+        started = self.timings.now()
+        step = request["observation_step"]
+        try:
+            result = self.client.infer(request)
+        except BaseException as exc:
+            self.timings.record("request_failed", observation_step=step, error=type(exc).__name__)
+            raise
+        self.timings.record(
+            "request_completed",
+            observation_step=step,
+            client_round_trip_ms=(self.timings.now() - started) * 1000,
+            server_infer_ms=result.get("server_timing", {}).get("infer_ms"),
+        )
+        return result
+
+    def _rtc_request(self, observation, step, action_prefix=None):
+        request = dict(
+            state=observation["state"],
+            obs=observation["images"],
+            observation_step=step,
+        )
+        if action_prefix is not None:
+            request["action_prefix"] = action_prefix
+        result = self._timed_infer(request)
+        if result.get("observation_step") != step:
+            raise ValueError("RTC result belongs to a different decision")
+        return result
+
+    def prefetch(self, observation, action_prefix=None):
+        if self.rtc_future is not None:
+            raise RuntimeError("RTC prefetch is already in flight")
+        self.observation_step += self.rtc_stride
+        self.timings.record("request_submitted", observation_step=self.observation_step)
+        self.rtc_future = self._submit(self._rtc_request, observation, self.observation_step, action_prefix)
+
     def infer(self, observation, stop_check=None):
+        if self.rtc_stride:
+            if self.rtc_future is None:
+                self.timings.record("request_submitted", observation_step=0)
+                self.rtc_future = self._submit(self._rtc_request, observation, 0)
+            waited = self.timings.now()
+            result = wait_request(self.rtc_future, stop_check)
+            self.timings.record(
+                "handoff_received",
+                observation_step=self.observation_step,
+                wait_ms=(self.timings.now() - waited) * 1000,
+            )
+            self.rtc_future = None
+            self.predicted_chunks += 1
+            return result
         if self._uploads:
             raise ValueError("Finish the observation block before inference")
         request = dict(
@@ -264,12 +344,15 @@ class CosmosProtocol:
         )
         if not self.stream_observations or self.observation_step == 0:
             request["obs"] = self.feedback if self.feedback is not None else observation["images"]
-        result = self._call(self.client.infer, request, stop_check=stop_check)
+        self.timings.record("request_submitted", observation_step=self.observation_step)
+        result = self._call(self._timed_infer, request, stop_check=stop_check)
         self.predicted_chunks += 1
         return result
 
     def check_feedback(self):
         """Surface background failures before sending another robot command."""
+        if self.rtc_future is not None and self.rtc_future.done():
+            self.rtc_future.result()
         for upload in self._uploads:
             if upload.done() and not upload.cancelled():
                 upload.result()
@@ -313,6 +396,9 @@ class CosmosProtocol:
         request, self._request = self._request, None
         if not abort and request is not None and not request.cancelled():
             request.result()
+        future, self.rtc_future = self.rtc_future, None
+        if not abort and future is not None and not future.cancelled():
+            future.result()
         uploads, self._uploads = self._uploads, []
         for upload in uploads:
             if not abort and not upload.cancelled():
@@ -327,6 +413,10 @@ class CosmosProtocol:
             raise ValueError("Server returned unexpected Cosmos horizon")
         # Match Lingbot: clip grippers at execution, after trajectory smoothing.
         keep = self.execute_steps
+        if self.rtc_stride:
+            skip = 0 if first else self.rtc_delay
+            keep = self.block if remaining == 1 else self.rtc_stride + self.rtc_delay
+            return actions, skip, keep
         return actions, 0, keep
 
     def finish_block(self, observations, *, stop_check=None):
@@ -365,10 +455,17 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
         check_stop()
         wait = wait_eef_target if cfg.control_mode == "eef" else wait_robot_target
         tolerance = np.radians(cfg.wait_tol_deg)
+        started = time.perf_counter()
         if guard is None:
             feedback = wait(piper, left, right, tolerance, stop_check)
         else:
             feedback = guard.wait(np.asarray(left + right), tolerance, sent_at, stop_check)
+        protocol.timings.record(
+            "arrival_wait",
+            command_step=total,
+            duration_ms=(time.perf_counter() - started) * 1000,
+            reached=feedback.get("reached"),
+        )
         report.data["last_motion_feedback"] = feedback
         with (logger.save_dir / "motion_feedback.jsonl").open("a") as stream:
             stream.write(json.dumps(dict(command_step=total, **feedback)) + "\n")
@@ -389,6 +486,7 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
     initial, _ = observe()
     completed = total = 0
     first = True
+    rtc = protocol.rtc_stride
     while not cfg.max_chunks or completed < cfg.max_chunks:
         check_stop()
         report.update(status="inferring", completed_chunks=completed, round=completed)
@@ -418,9 +516,24 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
             **action_log,
             original_indices=mapping,
             retained_steps=keep - skip,
+            prediction_observation_step=result.get("observation_step", -1),
+            retained_model_start=skip,
+            retained_model_stop=keep,
         )
         report.update(status="executing", planned_steps=end_idx - start_idx)
         observations = []
+        rtc_prefix = (
+            {
+                key: np.asarray(val)[rtc : rtc + protocol.rtc_delay]
+                for key, val in result["action"].items()
+                if val is not None
+            }
+            if rtc and protocol.rtc_action_prefix
+            else None
+        )
+        if rtc and skip == rtc and remaining != 1:
+            protocol.prefetch(initial, action_prefix=rtc_prefix)
+        protocol.timings.record("execution_start", round=completed, command_step=total)
         for step_idx in range(start_idx, end_idx):
             check_stop()
             step_start = time.monotonic()
@@ -435,6 +548,7 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
             if guard is not None:
                 guard.read()
             report.data["motion_started"] = True
+            protocol.timings.record("command", round=completed, command_step=total + 1)
             send_action(piper, left, right, gl, gr, cfg.control_mode, first)
             sent_at = time.time()
             total += 1
@@ -446,7 +560,15 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
                 observation, frames = observe(feedback_only=True)
                 observations.extend([observation] * feedback_at[step_idx])
                 check_stop()
-                protocol.submit_feedback(observations)
+                if rtc:
+                    if step_idx + 1 == rtc and remaining != 1:
+                        snapshot = dict(
+                            images=observation["images"],
+                            state=cosmos_state(piper, cfg.eef_position_scale),
+                        )
+                        protocol.prefetch(snapshot, action_prefix=rtc_prefix)
+                else:
+                    protocol.submit_feedback(observations)
                 if step_idx in wait_at:
                     if getattr(cfg, "save_key_frame_media", True):
                         logger.log_key_frame(completed, total, *frames, action)
@@ -455,12 +577,18 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
                         cv2.imwrite(str(frame_dir / ("step_%04d.jpg" % total)), np.hstack(frames))
                     else:
                         logger.log_key_action(action)
-            if step_idx not in wait_at:
+            if rtc or step_idx not in wait_at:
                 time.sleep(max(0, cfg.action_dt - (time.monotonic() - step_start)))
-        wait_target(left, right)
+        # A keyframe already waited on this target inside the action loop.
+        if end_idx - 1 not in wait_at:
+            wait_target(left, right)
+        protocol.timings.record("execution_end", round=completed, command_step=total)
+        if protocol.rtc_future is not None:
+            protocol.timings.record("handoff_due", observation_step=protocol.observation_step)
         final, _ = observe()
         report.update(status="updating_cache")
-        protocol.finish_block(observations, stop_check=stop_check)
+        if not rtc:
+            protocol.finish_block(observations, stop_check=stop_check)
         initial = final
         first = False
         completed += 1

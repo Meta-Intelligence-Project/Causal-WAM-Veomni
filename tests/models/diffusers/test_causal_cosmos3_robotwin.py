@@ -895,3 +895,209 @@ def test_segmented_max_blocks_reset_matches_preencoded_and_direct(cached):
         actions.append(np.concatenate(outputs))
     np.testing.assert_array_equal(*actions)
 
+
+@pytest.mark.parametrize("cached", [False, True])
+def test_rtc_current_frame_server_matches_fresh_initial_forecast(cached):
+    from tasks.client_server.client.runtime import run_episode
+
+    session = policy_fixture(history=3, cached=cached, real_model=True)
+    session.pipe.config["async_infer"] = dict(rtc_enabled=True, rtc_delay=16, rtc_action_prefix=False)
+    rtc = CausalInferenceSession(session.pipe, fps=30, task="policy", max_blocks=4)
+    rtc._compose = session._compose
+    assert rtc.metadata["rtc_async"] is True
+    assert rtc.metadata["rtc_history"] == "current_frame"
+    assert rtc.metadata["max_blocks"] == 4
+    assert rtc.metadata["async_infer"] == dict(rtc_enabled=True, rtc_delay=16, rtc_action_prefix=False)
+
+    fresh = policy_fixture(history=3, cached=cached, real_model=True)
+    fresh.pipe.model.load_state_dict(rtc.pipe.model.state_dict())
+
+    rtc.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
+    with pytest.raises(ValueError, match="client overrides are not supported"):
+        rtc.infer(dict(rtc_enabled=False, observation_step=0))
+    with pytest.raises(ValueError, match="client overrides are not supported"):
+        rtc.infer(dict(rtc_action_prefix=True, observation_step=0))
+
+    keys = ("cam_high", "cam_left_wrist", "cam_right_wrist")
+    for rev, step in enumerate((0, 16, 32)):
+        frame_obs = {key: np.full((4, 6, 3), step + 5, dtype=np.uint8) for key in keys}
+        state = dict(
+            joint_action=dict(left_arm=[step / 10] * 6, right_arm=[0] * 6, left_gripper=0.1, right_gripper=0.2)
+        )
+        rtc_out = rtc.infer(dict(obs=frame_obs, state=state, observation_step=step))
+        assert rtc_out["observation_step"] == step
+        assert rtc_out["revision"] == rev + 1
+        assert rtc_out["action_prefix_steps"] == 0
+        assert rtc_out["segment_start_step"] == step
+        assert rtc_out["segment_block"] == 0
+        assert rtc.pipe.vae.inputs[-1].shape[1] == 1
+
+        # A fresh session using the same single current frame (and matching seed_block=rev)
+        # must produce identical actions, confirming no cross-request history is retained.
+        fresh.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
+        fresh.pipe.config["async_infer"] = dict(rtc_enabled=True, rtc_delay=16, rtc_action_prefix=False)
+        fresh.rtc_enabled, fresh.rtc_delay, fresh.rtc_action_prefix = True, 16, False
+        fresh.revision = rev
+        fresh.observation_step = step - 16 if rev else 0
+        fresh_out = fresh.infer(dict(obs=frame_obs, state=state, observation_step=step))
+        np.testing.assert_allclose(rtc_out["action"]["joint"], fresh_out["action"]["joint"], atol=1e-6, rtol=1e-6)
+
+    with pytest.raises(ValueError, match="Out-of-order RTC decision"):
+        rtc.infer(dict(obs=frame_obs, state=state, observation_step=64))
+
+    class RtcClient:
+        metadata = rtc.metadata
+
+    with pytest.raises(ValueError, match="run_episode requires async_infer.rtc_enabled=false"):
+        run_episode(SimpleNamespace(), RtcClient(), prompt="Move.")
+
+
+@pytest.mark.parametrize("rtc_delay", [8, 16])
+def test_rtc_action_prefix_server_conditioning_and_cache_parity(rtc_delay):
+    cached_base = policy_fixture(history=3, cached=True, real_model=True)
+    cached_base.pipe.config["async_infer"] = dict(rtc_enabled=True, rtc_delay=rtc_delay, rtc_action_prefix=True)
+    rtc_cached = CausalInferenceSession(cached_base.pipe, fps=30, task="policy", max_blocks=4)
+    rtc_cached._compose = cached_base._compose
+
+    uncached_base = policy_fixture(history=3, cached=False, real_model=True)
+    uncached_base.pipe.model.load_state_dict(rtc_cached.pipe.model.state_dict())
+    uncached_base.pipe.config["async_infer"] = dict(rtc_enabled=True, rtc_delay=rtc_delay, rtc_action_prefix=True)
+    rtc_uncached = CausalInferenceSession(uncached_base.pipe, fps=30, task="policy", max_blocks=4)
+    rtc_uncached._compose = uncached_base._compose
+
+    keys = ("cam_high", "cam_left_wrist", "cam_right_wrist")
+    frame0 = {key: np.full((4, 6, 3), 5, dtype=np.uint8) for key in keys}
+    state0 = dict(joint_action=dict(left_arm=[0.1] * 6, right_arm=[0.0] * 6, left_gripper=0.05, right_gripper=0.05))
+
+    # Validation checks on initial and subsequent requests.
+    rtc_cached.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
+    with pytest.raises(ValueError, match="Initial RTC request must not include action_prefix"):
+        rtc_cached.infer(
+            dict(
+                obs=frame0, state=state0, observation_step=0, action_prefix=np.zeros((rtc_delay, 14), dtype=np.float32)
+            )
+        )
+
+    rtc_cached.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
+    rtc_uncached.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
+
+    out0_c = rtc_cached.infer(dict(obs=frame0, state=state0, observation_step=0))
+    out0_u = rtc_uncached.infer(dict(obs=frame0, state=state0, observation_step=0))
+    assert out0_c["action_prefix_steps"] == 0
+    np.testing.assert_allclose(out0_c["action"]["joint"], out0_u["action"]["joint"], atol=1e-5, rtol=1e-5)
+
+    # Missing action_prefix on step > 0 must raise.
+    frame1 = {key: np.full((4, 6, 3), 21, dtype=np.uint8) for key in keys}
+    state1 = dict(joint_action=dict(left_arm=[0.15] * 6, right_arm=[0.02] * 6, left_gripper=0.06, right_gripper=0.04))
+    with pytest.raises(ValueError, match="requires action_prefix"):
+        rtc_cached.infer(dict(obs=frame1, state=state1, observation_step=16))
+
+    # Reset and run a full 3-round sequence with exact action prefix conditioning.
+    rtc_cached.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
+    rtc_uncached.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
+    prev_action = None
+    for rev, step in enumerate((0, 16, 32)):
+        frame = {key: np.full((4, 6, 3), step + 5, dtype=np.uint8) for key in keys}
+        state = dict(
+            joint_action=dict(
+                left_arm=[0.1 + step * 0.002] * 6, right_arm=[0.0] * 6, left_gripper=0.05, right_gripper=0.05
+            )
+        )
+        req = dict(obs=frame, state=state, observation_step=step)
+        if rev > 0:
+            # Use an in-range physical prefix (within normalized [-1.5, 1.5] bounds) so round-trip is exact.
+            base_joint = np.clip(prev_action["joint"][16 : 16 + rtc_delay], -0.5, 0.5)
+            prefix = dict(joint=base_joint)
+            req["action_prefix"] = prefix
+        res_c = rtc_cached.infer(req)
+        res_u = rtc_uncached.infer(req)
+        assert res_c["action_prefix_steps"] == (0 if rev == 0 else rtc_delay)
+        np.testing.assert_allclose(res_c["action"]["joint"], res_u["action"]["joint"], atol=1e-5, rtol=1e-5)
+        if rev > 0:
+            # Conditioned prefix steps must remain pinned to the supplied physical prefix.
+            np.testing.assert_allclose(res_c["action"]["joint"][:rtc_delay], prefix["joint"], atol=1e-4, rtol=1e-4)
+        prev_action = res_c["action"]
+
+
+def test_rtc_with_4step_distilled_sampler_and_max_blocks():
+    fixed_cfg = dict(t_list=[1.0, 0.75, 0.5, 0.25], sample_type="ode")
+    cached_base = policy_fixture(history=3, cached=True, real_model=True)
+    cached_base.pipe.sampling_options.update(
+        steps=4, residual_reuse_full_steps=None, fixed_step_sampler_config=fixed_cfg
+    )
+    cached_base.pipe.config["async_infer"] = dict(rtc_enabled=True, rtc_delay=16, rtc_action_prefix=True)
+    rtc_cached = CausalInferenceSession(cached_base.pipe, fps=30, task="policy", max_blocks=2)
+    rtc_cached._compose = cached_base._compose
+
+    uncached_base = policy_fixture(history=3, cached=False, real_model=True)
+    uncached_base.pipe.model.load_state_dict(rtc_cached.pipe.model.state_dict())
+    uncached_base.pipe.sampling_options.update(
+        steps=4, residual_reuse_full_steps=None, fixed_step_sampler_config=fixed_cfg
+    )
+    uncached_base.pipe.config["async_infer"] = dict(rtc_enabled=True, rtc_delay=16, rtc_action_prefix=True)
+    rtc_uncached = CausalInferenceSession(uncached_base.pipe, fps=30, task="policy", max_blocks=2)
+    rtc_uncached._compose = uncached_base._compose
+
+    rtc_cached.infer(dict(reset=True, prompt="Pick tape.", control_mode="joint"))
+    rtc_uncached.infer(dict(reset=True, prompt="Pick tape.", control_mode="joint"))
+
+    keys = ("cam_high", "cam_left_wrist", "cam_right_wrist")
+    prev_action = None
+    # Run 5 RTC requests (steps 0..64, exceeding max_blocks=2) to confirm stateless rollover compatibility.
+    for rev, step in enumerate((0, 16, 32, 48, 64)):
+        frame = {key: np.full((4, 6, 3), step + 3, dtype=np.uint8) for key in keys}
+        state = dict(
+            joint_action=dict(left_arm=[0.05] * 6, right_arm=[0.0] * 6, left_gripper=0.05, right_gripper=0.05)
+        )
+        req = dict(obs=frame, state=state, observation_step=step)
+        if rev > 0:
+            req["action_prefix"] = dict(joint=np.clip(prev_action["joint"][16:32], -0.5, 0.5))
+        res_c = rtc_cached.infer(req)
+        res_u = rtc_uncached.infer(req)
+        np.testing.assert_allclose(res_c["action"]["joint"], res_u["action"]["joint"], atol=1e-5, rtol=1e-5)
+        if rev > 0:
+            np.testing.assert_allclose(
+                res_c["action"]["joint"][:16], req["action_prefix"]["joint"], atol=1e-4, rtol=1e-4
+            )
+        prev_action = res_c["action"]
+
+
+def test_rtc_prediction_recording_decodes_on_disconnect(tmp_path):
+    import json
+
+    session = policy_fixture(history=3, cached=True, real_model=True)
+    session.pipe.config["async_infer"] = dict(rtc_enabled=True, rtc_delay=16, rtc_action_prefix=True)
+    session.pipe.config["prediction_debug_root"] = str(tmp_path)
+    rtc = CausalInferenceSession(session.pipe, fps=30, task="policy", max_blocks=4)
+    rtc._compose = session._compose
+
+    reset_reply = rtc.infer(
+        dict(reset=True, prompt="Move.", control_mode="joint", record_video=True, prediction_run_id="rtc_diag")
+    )
+    debug_dir = Path(reset_reply["prediction_debug_dir"])
+    assert debug_dir.is_dir()
+
+    keys = ("cam_high", "cam_left_wrist", "cam_right_wrist")
+    prev_action = None
+    for rev, step in enumerate((0, 16)):
+        frame_obs = {key: np.full((4, 6, 3), step + 1, dtype=np.uint8) for key in keys}
+        state = dict(joint_action=dict(left_arm=[0.1] * 6, right_arm=[0.0] * 6, left_gripper=0.1, right_gripper=0.2))
+        req = dict(obs=frame_obs, state=state, observation_step=step)
+        if rev > 0:
+            req["action_prefix"] = dict(joint=np.clip(prev_action["joint"][16:32], -0.5, 0.5))
+        prev_action = rtc.infer(req)["action"]
+
+    manifest = json.loads((debug_dir / "manifest.json").read_text())
+    assert manifest["status"] == "recording"
+    assert manifest["history"] == "current_frame"
+    assert manifest["action_prefix"] is True
+    assert [c["action_prefix_steps"] for c in manifest["clips"]] == [0, 16]
+    assert [c["observation_frame_control_steps"] for c in manifest["clips"]] == [[0], [16]]
+
+    rtc.finish_prediction_recordings()
+    manifest = json.loads((debug_dir / "manifest.json").read_text())
+    assert manifest["status"] == "complete"
+    for clip in manifest["clips"]:
+        assert clip["status"] == "complete"
+        assert (debug_dir / clip["prediction"]).is_file()
+        assert (debug_dir / clip["observation"]).is_file()

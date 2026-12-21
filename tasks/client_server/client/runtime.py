@@ -202,6 +202,7 @@ class InferenceClient:
             and observation.get("observation_step", 0) > 0
             and not observation.get("reset", False)
             and "observation_stride" not in observation
+            and self.metadata.get("rtc_history") != "current_frame"
         ):
             observation = dict(
                 observation,
@@ -235,8 +236,11 @@ class InferenceClient:
             raise ValueError("Observations must contain complete video_stride groups")
         return sampled
 
-    def reset(self, *, prompt, record_video=False):
-        return self.infer(dict(reset=True, prompt=prompt, control_mode=self.control_mode, record_video=record_video))
+    def reset(self, *, prompt, record_video=False, prediction_run_id=None):
+        request = dict(reset=True, prompt=prompt, control_mode=self.control_mode, record_video=record_video)
+        if prediction_run_id is not None:
+            request["prediction_run_id"] = prediction_run_id
+        return self.infer(request)
 
     def observe(self, observations, *, observation_step):
         """Send complete control-step groups ahead of inference, in connection order.
@@ -391,6 +395,8 @@ def run_episode(
     during a chunk, no further inference is requested or observations padded.
     The server observation mode selects streamed VAE groups or full-block feedback.
     """
+    if client.metadata.get("async_infer", {}).get("rtc_enabled", False):
+        raise ValueError("run_episode requires async_infer.rtc_enabled=false in server YAML; use Piper for RTC")
     stream_observations = client.metadata.get("observation_mode") == "streaming"
     group = client.metadata.get("observation_chunk_steps")
     if stream_observations and (
@@ -460,6 +466,8 @@ def run_episode(
                 block_start = executed
                 try:
                     for action in actions[:count]:
+                        if pending_observation is not None and pending_observation.done():
+                            pending_observation.result()
                         device.execute(action)
                         images, state = device.observe()
                         video.append(images)

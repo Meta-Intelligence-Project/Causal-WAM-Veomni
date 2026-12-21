@@ -779,3 +779,156 @@ def test_web_recording_configuration(tmp_path, record_real, save_prediction):
     path.write_text(json.dumps(dict(prompt="pick cable", client=client)))
     with pytest.raises(ValueError, match="Unknown client configuration"):
         configuration(args, hardware)
+
+
+@pytest.mark.parametrize("rtc_delay", [8, 16])
+@pytest.mark.parametrize("rtc_action_prefix", [False, True])
+def test_piper_rtc_current_frame_loop_prefetch_and_timings(
+    tmp_path, monkeypatch, measured_piper, rtc_delay, rtc_action_prefix
+):
+    import json
+    import sys
+
+    from tasks.client_server.client.piper.__main__ import configuration
+    from tasks.client_server.client.piper.protocol import CosmosProtocol, RunReport, run_loop
+
+    monkeypatch.setitem(
+        sys.modules,
+        "cv2",
+        SimpleNamespace(
+            COLOR_BGR2RGB=0, cvtColor=lambda image, code: image[..., ::-1].copy(), imwrite=lambda *_: True
+        ),
+    )
+
+    # Client JSON must reject legacy RTC keys.
+    for bad_key in ("rtc_enabled", "rtc_action_prefix"):
+        bad_cfg = tmp_path / f"bad_{bad_key}.json"
+        bad_cfg.write_text(json.dumps(dict(prompt="pick", client={bad_key: True})))
+        args = SimpleNamespace(
+            config_file=str(bad_cfg),
+            control_mode=None,
+            prompt=None,
+            max_chunks=None,
+            host=None,
+            port=None,
+            output=None,
+        )
+        hw = SimpleNamespace(
+            CONFIG_MAP=dict(
+                movej=lambda: SimpleNamespace(
+                    can_left="l", can_right="r", max_chunks=4, action_dt=0.01, wait_tol_deg=3
+                )
+            )
+        )
+        with pytest.raises(ValueError, match="Move RTC settings"):
+            configuration(args, hw)
+
+    requests = []
+
+    class FakeRtcClient:
+        metadata = dict(
+            actions_per_block=32,
+            execute_steps=32,
+            fps=30.0,
+            video_stride=4,
+            observation_mode="streaming",
+            observation_streaming=True,
+            observation_chunk_steps=16,
+            async_infer=dict(rtc_enabled=True, rtc_delay=rtc_delay, rtc_action_prefix=rtc_action_prefix),
+            rtc_async=True,
+            rtc_history="current_frame",
+            rtc_prediction_video="per_request_on_disconnect",
+            left_arm_dof=6,
+            right_arm_dof=6,
+        )
+
+        def reset(self, **kwargs):
+            return dict(reset=True, observation_step=0)
+
+        def infer(self, req):
+            requests.append(req)
+            step = req["observation_step"]
+            # Each action row encodes (step + row_index) in joint 0 for exact slicing checks.
+            joint = np.zeros((32, 14), dtype=np.float64)
+            joint[:, 0] = step + np.arange(32)
+            return dict(
+                action=dict(joint=joint),
+                execute_steps=32,
+                observation_step=step,
+                server_timing=dict(infer_ms=5.0),
+            )
+
+        def close(self):
+            pass
+
+    cfg = SimpleNamespace(
+        model_family="causal-cosmos",
+        control_mode="cpv",
+        smooth_method="none",
+        model_fps=30.0,
+        action_dt=0.0001,
+        max_chunks=3,
+        wait_tol_deg=3,
+        left_gripper_scale=1.0,
+        right_gripper_scale=1.0,
+        gripper_close_threshold=0.02,
+        eef_position_scale=1.0,
+        save_prediction_video=False,
+        save_key_frame_media=False,
+        prompt="pick cable",
+        report_dir=str(tmp_path),
+    )
+    sent_joint0 = []
+
+    class FakeCamera:
+        def get_frames(self):
+            frame = np.zeros((4, 6, 3), dtype=np.uint8)
+            return frame, frame, frame
+
+    class FakeLogger:
+        save_dir = tmp_path
+
+        def log_key_action(self, action):
+            pass
+
+    monkeypatch.setattr(
+        "tasks.client_server.client.piper.protocol.wait_robot_target",
+        lambda *a, **k: dict(reached=True, max_error_deg=0.0),
+    )
+    monkeypatch.setattr("tasks.client_server.client.piper.protocol.time.sleep", lambda *_: None)
+
+    protocol = CosmosProtocol(FakeRtcClient(), cfg)
+    report = RunReport(cfg)
+    total = run_loop(
+        measured_piper,
+        FakeCamera(),
+        protocol,
+        cfg,
+        FakeLogger(),
+        None,
+        lambda piper, left, right, gl, gr, mode, first: sent_joint0.append(left[0]),
+        lambda: False,
+        report,
+    )
+    protocol.close()
+
+    # 3 chunks: chunk 0 executes [0:16+d], chunk 1 executes [d:16+d], chunk 2 (last) executes [d:32].
+    expected_steps = (16 + rtc_delay) + 16 + (32 - rtc_delay)
+    assert total == expected_steps
+    assert sent_joint0 == list(range(expected_steps))
+    assert [r["observation_step"] for r in requests] == [0, 16, 32]
+    assert "action_prefix" not in requests[0]
+    for req, prev_step in zip(requests[1:], (0, 16), strict=True):
+        if rtc_action_prefix:
+            assert "action_prefix" in req
+            prefix = req["action_prefix"]["joint"]
+            assert prefix.shape == (rtc_delay, 14)
+            np.testing.assert_array_equal(prefix[:, 0], prev_step + np.arange(16, 16 + rtc_delay))
+        else:
+            assert "action_prefix" not in req
+
+    summary = protocol.timings.save(tmp_path / "piper_timings.json")
+    assert summary["completed_requests"] == 3
+    assert summary["evaluated_handoffs"] == 2
+    assert summary["arrival_wait_ms"]["count"] > 0
+    assert (tmp_path / "piper_timings.json").is_file()

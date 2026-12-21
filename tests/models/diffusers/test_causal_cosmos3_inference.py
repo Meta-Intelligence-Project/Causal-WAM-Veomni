@@ -312,7 +312,9 @@ def test_policy_cache_rejects_training_and_conditioned_tasks():
         model.eval()
         caches = branch_caches(model, sample)
         for conditions in (
-            dict(condition_frame_indexes_action=[0]),
+            dict(condition_frame_indexes_action=list(range(32))),
+            dict(condition_frame_indexes_action=[1]),
+            dict(condition_frame_indexes_action=[0, 2]),
             dict(condition_frame_indexes_vision=[0, 1]),
         ):
             with pytest.raises(ValueError, match="task conditions"):
@@ -332,6 +334,50 @@ def test_policy_cache_rejects_training_and_conditioned_tasks():
             sample_block(model, sample, 0, steps=1, kv_cache={})
         with pytest.raises(ValueError, match="compact block zero"):
             sample_block(model, sample, 1, steps=1, kv_cache={})
+
+
+@pytest.mark.parametrize("prefix_len", [4, 16])
+@pytest.mark.parametrize("sampler_kind", ["unipc", "residual_reuse", "fixed_step_ode", "fixed_step_sde"])
+def test_policy_cache_action_prefix_matches_full_pack(prefix_len, sampler_kind):
+    sample = compact_prediction_sample(payload_sample("policy"), 0)
+    gen = torch.Generator().manual_seed(123 + prefix_len)
+    prefix = torch.randn((prefix_len, sample["action"].shape[1]), generator=gen) * 0.25
+    sample["action"] = sample["action"].clone()
+    sample["action"][:prefix_len] = prefix.masked_fill(~sample["action_mask"], 0)
+    sample["condition_frame_indexes_action"] = list(range(prefix_len))
+
+    with ops_config_scope(eager_ops_config()):
+        model = Cosmos3Model(tiny_config()).eval()
+
+    kwargs = dict(steps=4, shift=3.0, guidance=1.0, seed=7, blockwise_noise=True)
+    if sampler_kind == "fixed_step_ode":
+        kwargs["fixed_step_sampler_config"] = dict(t_list=[1.0, 0.75, 0.5, 0.25], sample_type="ode")
+    elif sampler_kind == "fixed_step_sde":
+        kwargs["fixed_step_sampler_config"] = dict(t_list=[1.0, 0.75, 0.5, 0.25], sample_type="sde")
+
+    with torch.no_grad():
+        caches = branch_caches(model, sample)
+        if sampler_kind == "residual_reuse":
+            # Residual reuse requires KV cache; verify it succeeds, preserves prefix, and stays finite.
+            cached_out = sample_block(model, sample, 0, kv_cache=caches, residual_reuse_full_steps=[0, 2], **kwargs)
+            assert torch.isfinite(cached_out["video_latents"]).all()
+            assert torch.isfinite(cached_out["action"]).all()
+            torch.testing.assert_close(
+                cached_out["action"][:prefix_len], sample["action"][:prefix_len], atol=0, rtol=0
+            )
+            return
+
+        cached_out = sample_block(model, sample, 0, kv_cache=caches, **kwargs)
+        full_out = sample_block(model, sample, 0, kv_cache=None, **kwargs)
+        torch.testing.assert_close(cached_out["video_latents"], full_out["video_latents"], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(cached_out["action"], full_out["action"], atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(cached_out["action"][:prefix_len], sample["action"][:prefix_len], atol=0, rtol=0)
+
+        # Changing the conditioned prefix must influence the predicted suffix actions.
+        alt = dict(sample, action=sample["action"].clone())
+        alt["action"][:prefix_len] = (-sample["action"][:prefix_len] + 0.5).masked_fill(~sample["action_mask"], 0)
+        alt_out = sample_block(model, alt, 0, kv_cache=branch_caches(model, alt), **kwargs)
+        assert not torch.allclose(cached_out["action"][prefix_len:], alt_out["action"][prefix_len:], atol=1e-4)
 
 
 @pytest.mark.parametrize("change", ["negative_text", "position", "backend", "revision", "geometry", "action_frames"])
@@ -1418,8 +1464,6 @@ def test_rollout_both_tasks_cache_switch_and_partial_tail(task, cached):
         assert [v.shape[1] for v in encoded_pixels] == [9, 17, 25]
         assert all(v[:, -8:].eq(0).all() for v in encoded_pixels)
     assert ("inverse_dynamics" in result.semantics) == (task == "inverse_dynamics")
-
-
 
 
 @torch.no_grad()

@@ -189,10 +189,16 @@ class ObservationKVCache:
         expected_action_frames = tuple(
             1 + i // (self.actions_per_block // self.block_size) for i in range(self.actions_per_block)
         )
+        action_cond = list(sample["condition_frame_indexes_action"])
+        valid_action_prefix = (
+            len(action_cond) < self.actions_per_block
+            and all(type(idx) is int for idx in action_cond)
+            and action_cond == list(range(len(action_cond)))
+        )
         if (
             sample.get("mode") != mode
             or list(sample["condition_frame_indexes_vision"]) != [0]
-            or len(sample["condition_frame_indexes_action"])
+            or not valid_action_prefix
             or tuple(video.shape) != expected_shape
             or video.device != self.device
             or sample["block_size"] != self.block_size
@@ -389,34 +395,47 @@ class ObservationKVCache:
 
 @dataclass
 class PredictionKV:
-    """Pass-owned packed KV; only the contiguous noisy target span is overwritten."""
+    """Pass-owned packed KV; only noisy target spans are overwritten."""
 
     key: torch.Tensor
     value: torch.Tensor
-    start: int
-    stop: int
+    video_start: int
+    video_stop: int
+    action_start: int
+    action_stop: int
 
     @classmethod
-    def prepare(cls, entry, key, value):
+    def prepare(cls, entry, key, value, *, video_len, prefix_len):
         start = len(entry.text_k) + len(entry.video_k)
+        total = len(key) - 1  # Exclude trailing state token.
         return cls(
             torch.cat((entry.text_k, entry.video_k, key)),
             torch.cat((entry.text_v, entry.video_v, value)),
             start,
-            start + len(key) - 1,
+            start + video_len,
+            start + video_len + prefix_len,
+            start + total,
         )
 
     def update(self, key, value):
-        self.key[self.start : self.stop].copy_(key)
-        self.value[self.start : self.stop].copy_(value)
+        video_len = self.video_stop - self.video_start
+        if self.video_stop == self.action_start:
+            self.key[self.video_start : self.action_stop].copy_(key)
+            self.value[self.video_start : self.action_stop].copy_(value)
+        else:
+            self.key[self.video_start : self.video_stop].copy_(key[:video_len])
+            self.value[self.video_start : self.video_stop].copy_(value[:video_len])
+            self.key[self.action_start : self.action_stop].copy_(key[video_len:])
+            self.value[self.action_start : self.action_stop].copy_(value[video_len:])
         return self.key, self.value
 
 
 class PolicyBlockKVCache:
-    """One policy denoising pass; state and packed KV never survive this request.
+    """One policy denoising pass; state, action prefix and packed KV never survive this request.
 
-    The first step evaluates targets and state jointly, retaining the original
-    projection shapes. Subsequent steps evaluate only noisy video/action rows.
+    The first step evaluates noisy targets, optional clean action prefix (role 2)
+    and state (role 3) jointly with exact packed key order. Subsequent steps
+    evaluate only noisy video and unconditioned target action rows.
     Measured episode history remains read-only, including on failed sampling.
     """
 
@@ -427,9 +446,23 @@ class PolicyBlockKVCache:
         self.state = (
             sample["states"].to(history.device, history.dtype).masked_fill(~sample["state_mask"].to(history.device), 0)
         )
+        self.prefix_len = len(sample["condition_frame_indexes_action"])
+        self.video_len = history.block_size * history.patches
+        self.prefix_action = (
+            sample["action"][: self.prefix_len].to(history.device, history.dtype).masked_fill(~self.action_mask, 0)
+            if self.prefix_len
+            else None
+        )
         self.layers = []
         self.residual = ResidualCache()
-        self.tables = tuple(table[:-1] for table in history.prediction_tables)
+        if self.prefix_len:
+            v_end = self.video_len
+            p_end = v_end + self.prefix_len
+            self.tables = tuple(
+                torch.cat((table[:v_end], table[p_end:-1]), dim=0) for table in history.prediction_tables
+            )
+        else:
+            self.tables = tuple(table[:-1] for table in history.prediction_tables)
 
     def predict(self, video, action, timestep, *, residual_refresh=None):
         history = self.history
@@ -438,37 +471,70 @@ class PolicyBlockKVCache:
             raise ValueError("Policy condition cache expired after history advanced")
         model = history.model
         vt = patchify_video(video, history.patch_size).to(history.dtype)
-        at = action.to(history.dtype).masked_fill(~self.action_mask, 0)
+        target_action = action[self.prefix_len :].to(history.dtype).masked_fill(~self.action_mask, 0)
         gv = model.proj_in(vt) + model.time_embedder(timestep.float().expand(len(vt)) * model.config.timestep_scale)
         ga = (
-            model.action_proj_in(at)
+            model.action_proj_in(target_action)
             + model.action_modality_embed
-            + model.time_embedder(timestep.float().expand(len(at)) * model.config.timestep_scale)
+            + model.time_embedder(timestep.float().expand(len(target_action)) * model.config.timestep_scale)
         )
         gen = torch.cat((gv, ga))
-        gen = self.residual.run(gen, self._forward_layers, refresh=residual_refresh, owner=self, layout=self.revision)
+        gen = self.residual.run(
+            gen,
+            self._forward_layers,
+            refresh=residual_refresh,
+            owner=self,
+            layout=(self.revision, self.prefix_len),
+        )
         gen = model.norm_moe_gen(gen)
         pred_v = unpatchify_video(model.proj_out(gen[: len(vt)]), video.shape, history.patch_size)
-        pred_a = model.action_proj_out(gen[len(vt) :]).masked_fill(~self.action_mask, 0)
+        pred_target_a = model.action_proj_out(gen[len(vt) :]).masked_fill(~self.action_mask, 0)
+        if self.prefix_len:
+            pred_a = pred_target_a.new_zeros((history.actions_per_block, pred_target_a.shape[1]))
+            pred_a[self.prefix_len :] = pred_target_a
+        else:
+            pred_a = pred_target_a
         return pred_v, pred_a
 
     def _forward_layers(self, gen):
         history = self.history
         model = history.model
         cold = not self.layers
+        v_end = self.video_len
+        p_len = self.prefix_len
         if cold:
             state = model.state_proj_in(self.state) + model.state_modality_embed
-            gen = torch.cat((gen, state))
+            if p_len:
+                # Match Cosmos3Model.forward: only role-1 targets receive time_embedder, never role-2 conditions.
+                prefix = model.action_proj_in(self.prefix_action) + model.action_modality_embed
+                gen = torch.cat((gen[:v_end], prefix, gen[v_end:], state))
+            else:
+                gen = torch.cat((gen, state))
         tables = history.prediction_tables if cold else self.tables
         staged = []
         for index, (layer, entry) in enumerate(zip(model.layers, history.layers, strict=True)):
             attn = layer.self_attn
             q, k, v = attn.project_generation(layer.input_layernorm_moe_gen(gen), tables)
             if cold:
-                packed = PredictionKV.prepare(entry, k, v)
-                target = history.attend(q[:-1], packed.key, packed.value)
-                state = history.attend(q[-1:], torch.cat((entry.text_k, k[-1:])), torch.cat((entry.text_v, v[-1:])))
-                output = torch.cat((target, state))
+                packed = PredictionKV.prepare(entry, k, v, video_len=v_end, prefix_len=p_len)
+                if p_len:
+                    p_end = v_end + p_len
+                    q_target = torch.cat((q[:v_end], q[p_end:-1]))
+                    target_out = history.attend(q_target, packed.key, packed.value)
+                    # Role 2 (conditioned action prefix) attends only to text, clean history, role 2 and state.
+                    prefix_k = torch.cat((entry.text_k, entry.video_k, k[v_end:p_end], k[-1:]))
+                    prefix_v = torch.cat((entry.text_v, entry.video_v, v[v_end:p_end], v[-1:]))
+                    prefix_out = history.attend(q[v_end:p_end], prefix_k, prefix_v)
+                    state_out = history.attend(
+                        q[-1:], torch.cat((entry.text_k, k[-1:])), torch.cat((entry.text_v, v[-1:]))
+                    )
+                    output = torch.cat((target_out[:v_end], prefix_out, target_out[v_end:], state_out))
+                else:
+                    target = history.attend(q[:-1], packed.key, packed.value)
+                    state = history.attend(
+                        q[-1:], torch.cat((entry.text_k, k[-1:])), torch.cat((entry.text_v, v[-1:]))
+                    )
+                    output = torch.cat((target, state))
                 staged.append(packed)
             else:
                 key, value = self.layers[index].update(k, v)
@@ -477,5 +543,5 @@ class PolicyBlockKVCache:
             gen = gen + layer.mlp_moe_gen(layer.post_attention_layernorm_moe_gen(gen))
         if cold:
             self.layers = staged
-            gen = gen[:-1]
+            gen = torch.cat((gen[:v_end], gen[v_end + p_len : -1])) if p_len else gen[:-1]
         return gen
