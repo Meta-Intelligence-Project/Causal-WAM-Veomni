@@ -2,13 +2,13 @@
 仅用于独立诊断作业。训练会按原配置继续更新、保存。使用新的输出目录和 W&B run。
 train.profile.enable=true 时复用 VeOmni 原生 Profiler，按本次启动的相对步数采集，输出到 trace_dir。
 此时默认遵循 rank0_only，显式设置 COSMOS_PROFILE_RANKS 可覆盖选卡。原生模式只支持一个窗口并自动解析。
-train.profile.enable=false 时沿用独立采集，默认第 29 步预热，第 30～32 步采集每机第 0 卡。
+train.profile.enable=false 时沿用独立采集，默认第 29 步预热，第 30～32 步采集所有 rank。
 两种模式均在所有 rank 记录前 200 步取数等待，COSMOS_WAIT_STEPS 可调整步数。
-每节点使用新的本地目录 COSMOS_PROFILE_DIR，退出前收集各机文件，保留 raw 下 *_ascend_pt 目录。
+所有节点直接写入 train.checkpoint.output_dir 下的 node_<节点编号>，启动脚本通过 OUTPUT_DIR 设置根目录。
 COSMOS_PROFILE_RANKS 可设为 local0、逗号分隔的全局 rank、all 或 none。
 独立采集支持 COSMOS_PROFILE_STARTS=30,90,150 和 COSMOS_PROFILE_ACTIVE=3。
 离线解析用 python cosmos3_ascend_profile.py --analyse /path/to/raw
-汇总所有节点用 python cosmos3_ascend_profile.py --summary /path/to/collected > waits.csv
+汇总所有节点用 python cosmos3_ascend_profile.py --summary "$OUTPUT_DIR" > "$OUTPUT_DIR/waits.csv"
 """
 
 import csv
@@ -69,11 +69,6 @@ def instrument(parent):
     limit = int(os.getenv("COSMOS_WAIT_STEPS", "200"))
     if limit < 1:
         raise ValueError("COSMOS_WAIT_STEPS 必须为正整数")
-    root = Path(os.environ.get("COSMOS_PROFILE_DIR", "/tmp/cosmos3_profile")).resolve()
-    root.mkdir(exist_ok=True, parents=True)
-    report = root / f"wait_rank{rank}.jsonl"
-    if report.exists():
-        raise FileExistsError(f"请选择新的 COSMOS_PROFILE_DIR，已有 {report}")
 
     class RelativeProfileCallback(ProfileTraceCallback):
         relative_step = 0
@@ -95,11 +90,18 @@ def instrument(parent):
         def _configure_profile(self):
             train = self.base.args.train
             profile = train.profile
-            # 原生 YAML 解析器保留变量字面量，在启动采集和 W&B 前填入本次运行路径和名称。
-            profile.trace_dir = profile.trace_dir.replace("${COSMOS_PROFILE_DIR}", str(root))
+            output = Path(train.checkpoint.output_dir).resolve()
+            node = os.getenv("NODE_RANK", os.getenv("GROUP_RANK", "0"))
+            self._root = output / f"node_{node}"
+            self._root.mkdir(exist_ok=True, parents=True)
+            self._report = self._root / f"wait_rank{rank}.jsonl"
+            if self._report.exists():
+                raise FileExistsError(f"请选择新的 OUTPUT_DIR，已有 {self._report}")
+            profile.trace_dir = str(self._root / profile.trace_dir)
+            os.environ["WANDB_DIR"] = str(output)
             if train.wandb.name:
                 train.wandb.name = train.wandb.name.replace(
-                    "${PROFILE_RUN_ID}", os.getenv("PROFILE_RUN_ID", root.name)
+                    "${PROFILE_RUN_ID}", os.getenv("PROFILE_RUN_ID", output.name)
                 )
             self._native = profile.enable
             if self._native:
@@ -117,7 +119,7 @@ def instrument(parent):
                     or any(b - a <= self._active for a, b in zip(self._starts, self._starts[1:]))
                 ):
                     raise ValueError("步数必须为正，起点至少为 2，每个窗口前需保留 1 步预热")
-                selection = os.getenv("COSMOS_PROFILE_RANKS", "local0")
+                selection = os.getenv("COSMOS_PROFILE_RANKS", "all")
 
             self._enabled = selection != "none"
             if selection == "local0":
@@ -139,7 +141,7 @@ def instrument(parent):
             if rank == 0:
                 print(
                     f"[cosmos3] native={self._native} ranks={selection} starts={self._starts} "
-                    f"active={self._active} waits={root} traces={profile.trace_dir if self._native else root}",
+                    f"active={self._active} waits={self._root} traces={profile.trace_dir if self._native else self._root}",
                     flush=True,
                 )
 
@@ -174,7 +176,7 @@ def instrument(parent):
                     activities=[prof.ProfilerActivity.CPU, prof.ProfilerActivity.NPU],
                     schedule=prof.schedule(wait=0, warmup=1, active=active, repeat=1),
                     on_trace_ready=prof.tensorboard_trace_handler(
-                        str(root / f"window_{start}" / "raw"), analyse_flag=False
+                        str(self._root / f"window_{start}" / "raw"), analyse_flag=False
                     ),
                     record_shapes=False,
                     profile_memory=False,
@@ -213,7 +215,7 @@ def instrument(parent):
                 )
                 if rank == 0 and self._record_step_timing:
                     row["backward"] = self.base.step_timing_metrics.get("timing/backward_s")
-                with report.open("a") as stream:
+                with self._report.open("a") as stream:
                     print(json.dumps(row), file=stream)
             return result
 

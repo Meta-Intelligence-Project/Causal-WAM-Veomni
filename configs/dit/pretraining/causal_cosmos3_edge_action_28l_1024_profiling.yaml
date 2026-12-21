@@ -93,9 +93,9 @@ train:
     # 第 29 步预热，采集第 30～32 步。结束步不包含在采集窗口内。
     start_step: 30
     end_step: 33
-    trace_dir: ${COSMOS_PROFILE_DIR}/traces
-    # train_profile.sh 默认用 COSMOS_PROFILE_RANKS=local0 选取每机第一张卡。
-    rank0_only: true
+    # 每个 rank 都采集，路径相对于 OUTPUT_DIR/node_<节点编号>。
+    trace_dir: traces
+    rank0_only: false
     record_shapes: false
     profile_memory: false
     with_stack: false
