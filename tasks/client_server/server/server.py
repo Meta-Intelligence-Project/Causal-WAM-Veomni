@@ -6,6 +6,7 @@ import math
 import os
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 import yaml
@@ -29,6 +30,8 @@ class InferenceServer:
         self._lifecycle = threading.Condition()
         self._connections = set()
         self._stopping = False
+        self._worker = ThreadPoolExecutor(max_workers=1, thread_name_prefix="cosmos-infer")
+        self._run_on_worker(self._init_worker_device)
         self._server = serve(
             self._handler,
             host,
@@ -39,6 +42,25 @@ class InferenceServer:
             ping_timeout=20,
             close_timeout=5,
         )
+
+    def _init_worker_device(self):
+        pipe = getattr(self.session, "pipe", None)
+        device = getattr(pipe, "device", None)
+        if device is not None and device.type != "cpu":
+            import torch
+
+            torch.get_device_module(device).set_device(device)
+
+    def _run_on_worker(self, fn, *args, **kwargs):
+        return self._worker.submit(fn, *args, **kwargs).result()
+
+    def warmup(self):
+        """Run session warmup on the same persistent worker thread that serves all clients."""
+        warmup_fn = getattr(self.session, "warmup", None)
+        if warmup_fn is None:
+            return
+        with self._reservation:
+            self._run_on_worker(warmup_fn)
 
     @property
     def socket(self):
@@ -59,22 +81,26 @@ class InferenceServer:
                 connection.close(code=1013, reason="An inference client is already connected")
                 return
             try:
-                # Device selection is thread-local on accelerators.
-                if self.session.pipe.device.type != "cpu":
-                    import torch
-
-                    torch.get_device_module(self.session.pipe.device).set_device(self.session.pipe.device)
-                self.session.reset()
+                self._run_on_worker(self.session.reset)
                 connection.send(packb(self.session.metadata))
                 for message in connection:
+                    payload = unpackb(message)
                     started = time.perf_counter()
                     try:
-                        result = self.session.infer(unpackb(message))
+                        result = self._run_on_worker(self.session.infer, payload)
                         result["server_timing"] = dict(infer_ms=(time.perf_counter() - started) * 1000)
                     except Exception as error:
                         logger.exception("Inference request failed")
                         result = dict(error=str(error), reset_required=self.session.needs_reset)
                     connection.send(packb(result))
+                    post_infer = getattr(self.session, "run_post_infer", None)
+                    if post_infer is not None and "error" not in result:
+                        try:
+                            self._run_on_worker(post_infer)
+                        except Exception:
+                            logger.exception("Deferred post-inference work failed")
+                            self._run_on_worker(self.session.reset)
+                            self.session.needs_reset = True
             except ConnectionClosed:
                 pass
             finally:
@@ -82,11 +108,11 @@ class InferenceServer:
                     try:
                         finalize = getattr(self.session, "finish_prediction_recordings", None)
                         if finalize is not None:
-                            finalize()
+                            self._run_on_worker(finalize)
                     except Exception:
                         logger.exception("Prediction export failed; saved latents remain on disk")
                     finally:
-                        self.session.reset()
+                        self._run_on_worker(self.session.reset)
                 finally:
                     self._reservation.release()
         finally:
@@ -110,6 +136,8 @@ class InferenceServer:
             connection.close(code=1001, reason="Server shutting down")
         with self._lifecycle:
             self._lifecycle.wait_for(lambda: not self._connections)
+        if first_shutdown:
+            self._worker.shutdown(wait=True)
 
     def __enter__(self):
         return self
@@ -191,6 +219,11 @@ def main():
     pipe = CausalCosmos3Pipeline.from_pretrained(args.checkpoint, config)
     session = CausalInferenceSession(pipe, fps=fps, task=task, max_blocks=max_blocks)
     with create_server(session, host=args.host, port=args.port) as server:
+        if device.type == "cuda" and config.get("compile_model", False) and async_infer["rtc_enabled"]:
+            started = time.perf_counter()
+            logger.info("Running RTC CUDA startup warmup on inference worker thread...")
+            server.warmup()
+            logger.info("RTC CUDA startup warmup completed in %.2fs", time.perf_counter() - started)
         logger.info("Causal inference listening on ws://%s:%s", args.host, server.socket.getsockname()[1])
         server.serve_forever()
 

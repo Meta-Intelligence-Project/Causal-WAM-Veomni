@@ -44,10 +44,10 @@ def test_help_without_pythonpath(entry):
 def test_parse_async_infer_validation():
     from tasks.common.causal_cosmos3_args import parse_async_infer
 
-    assert parse_async_infer({}) == dict(rtc_enabled=False, rtc_delay=16, rtc_action_prefix=True)
-    assert parse_async_infer(dict(rtc_enabled=True, rtc_delay=8, rtc_action_prefix=False)) == dict(
-        rtc_enabled=True, rtc_delay=8, rtc_action_prefix=False
-    )
+    assert parse_async_infer({}) == dict(rtc_enabled=False, rtc_delay=16, rtc_action_prefix=True, rtc_history_blocks=0)
+    assert parse_async_infer(
+        dict(rtc_enabled=True, rtc_delay=8, rtc_action_prefix=False, rtc_history_blocks=2)
+    ) == dict(rtc_enabled=True, rtc_delay=8, rtc_action_prefix=False, rtc_history_blocks=2)
     for bad in (
         None,
         dict(unknown=1),
@@ -56,6 +56,8 @@ def test_parse_async_infer_validation():
         dict(rtc_delay=True),
         dict(rtc_action_prefix="yes"),
         dict(rtc_action_prefix=1),
+        dict(rtc_history_blocks=-1),
+        dict(rtc_history_blocks=True),
     ):
         with pytest.raises(ValueError):
             parse_async_infer(bad)

@@ -12,7 +12,7 @@ export TOKENIZERS_PARALLELISM=false
 export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 
 PYTHON_BIN="${PYTHON_BIN:-python}"
-INFER_CONFIG="${INFER_CONFIG:-configs/server/causal_cosmos3_server_poc_4step.yaml}"
+INFER_CONFIG="${INFER_CONFIG:-configs/server/causal_cosmos3_server_poc.yaml}"
 CHECKPOINT_PATH="${CHECKPOINT_PATH:-ckpts/1230poc_4step_from_step2847/global_step_950/model/ckpt}"
 
 exec "$PYTHON_BIN" -m tasks.client_server.server.server \

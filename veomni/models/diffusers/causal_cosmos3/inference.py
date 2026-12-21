@@ -40,6 +40,7 @@ from .cosmos3_core.fixed_step import FixedStepSampler
 from .cosmos3_core.inference_cache import (
     ObservationKVCache,
     PolicyBlockKVCache,
+    compile_generation_layers,
     residual_refresh_steps,
 )
 from .cosmos3_core.packing import cast_packed_payload_inputs, pack_model_inputs
@@ -206,6 +207,12 @@ class CausalCosmos3Pipeline:
         )
         if model.config.patch_size != self.geometry.patch_size:
             raise ValueError("Model and source patch sizes differ")
+        if self.device.type == "cuda" and self.config.get("compile_model", False):
+            torch.backends.cudnn.benchmark = True
+            compile_generation_layers(self.model)
+            inner_vae = getattr(self.vae, "vae", None)
+            if inner_vae is not None and hasattr(inner_vae, "encoder"):
+                inner_vae.encoder = torch.compile(inner_vae.encoder, mode="default")
 
     @classmethod
     def from_pretrained(cls, checkpoint, config):

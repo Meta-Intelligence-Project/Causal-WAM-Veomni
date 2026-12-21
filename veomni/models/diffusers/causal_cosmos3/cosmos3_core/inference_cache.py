@@ -12,6 +12,43 @@ from .layers import rotary_tables
 from .patching import patchify_video, unpatchify_video
 
 
+def compile_generation_layers(model):
+    """Attach dynamic-shape torch.compile helpers for generation pre/post-attention on CUDA."""
+    for layer in model.layers:
+        attn = layer.self_attn
+
+        def _pre(gen, cos, sin, _ln=layer.input_layernorm_moe_gen, _proj=attn.project_generation):
+            return _proj(_ln(gen), (cos, sin))
+
+        def _post(
+            gen,
+            output,
+            _out=attn.to_add_out,
+            _ln2=layer.post_attention_layernorm_moe_gen,
+            _mlp=layer.mlp_moe_gen,
+        ):
+            gen = gen + _out(output.flatten(1))
+            return gen + _mlp(_ln2(gen))
+
+        layer._compiled_gen_pre = torch.compile(_pre, dynamic=True)
+        layer._compiled_gen_post = torch.compile(_post, dynamic=True)
+
+
+def _run_gen_pre(layer, gen, tables):
+    compiled = getattr(layer, "_compiled_gen_pre", None)
+    if compiled is not None:
+        return compiled(gen, tables[0], tables[1])
+    return layer.self_attn.project_generation(layer.input_layernorm_moe_gen(gen), tables)
+
+
+def _run_gen_post(layer, gen, output):
+    compiled = getattr(layer, "_compiled_gen_post", None)
+    if compiled is not None:
+        return compiled(gen, output)
+    gen = gen + layer.self_attn.to_add_out(output.flatten(1))
+    return gen + layer.mlp_moe_gen(layer.post_attention_layernorm_moe_gen(gen))
+
+
 def residual_refresh_steps(full_steps, steps):
     """Resolve a refresh count or explicit indices without changing solver updates."""
     if isinstance(full_steps, (list, tuple)):
@@ -268,12 +305,10 @@ class ObservationKVCache:
         staged = []
         keep = self.history * self.patches
         for layer, entry in zip(self.model.layers, self.layers, strict=True):
-            attn = layer.self_attn
-            q, k, v = attn.project_generation(layer.input_layernorm_moe_gen(gen), tables)
+            q, k, v = _run_gen_pre(layer, gen, tables)
             keys = torch.cat((entry.text_k, entry.video_k, k))
             values = torch.cat((entry.text_v, entry.video_v, v))
-            gen = gen + attn.to_add_out(self.attend(q, keys, values).flatten(1))
-            gen = gen + layer.mlp_moe_gen(layer.post_attention_layernorm_moe_gen(gen))
+            gen = _run_gen_post(layer, gen, self.attend(q, keys, values))
             staged.append(
                 LayerKV(
                     entry.text_k,
@@ -446,7 +481,13 @@ class PolicyBlockKVCache:
         self.state = (
             sample["states"].to(history.device, history.dtype).masked_fill(~sample["state_mask"].to(history.device), 0)
         )
-        self.prefix_len = len(sample["condition_frame_indexes_action"])
+        cond_indices = list(sample["condition_frame_indexes_action"])
+        self.prefix_len = len(cond_indices)
+        if cond_indices != list(range(self.prefix_len)) or self.prefix_len >= history.actions_per_block:
+            raise ValueError(
+                "PolicyBlockKVCache requires condition_frame_indexes_action to be a contiguous prefix "
+                f"[0..d-1] with d < {history.actions_per_block}, got {cond_indices}"
+            )
         self.video_len = history.block_size * history.patches
         self.prefix_action = (
             sample["action"][: self.prefix_len].to(history.device, history.dtype).masked_fill(~self.action_mask, 0)
@@ -513,8 +554,7 @@ class PolicyBlockKVCache:
         tables = history.prediction_tables if cold else self.tables
         staged = []
         for index, (layer, entry) in enumerate(zip(model.layers, history.layers, strict=True)):
-            attn = layer.self_attn
-            q, k, v = attn.project_generation(layer.input_layernorm_moe_gen(gen), tables)
+            q, k, v = _run_gen_pre(layer, gen, tables)
             if cold:
                 packed = PredictionKV.prepare(entry, k, v, video_len=v_end, prefix_len=p_len)
                 if p_len:
@@ -539,8 +579,7 @@ class PolicyBlockKVCache:
             else:
                 key, value = self.layers[index].update(k, v)
                 output = history.attend(q, key, value)
-            gen = gen + attn.to_add_out(output.flatten(1))
-            gen = gen + layer.mlp_moe_gen(layer.post_attention_layernorm_moe_gen(gen))
+            gen = _run_gen_post(layer, gen, output)
         if cold:
             self.layers = staged
             gen = torch.cat((gen[:v_end], gen[v_end + p_len : -1])) if p_len else gen[:-1]

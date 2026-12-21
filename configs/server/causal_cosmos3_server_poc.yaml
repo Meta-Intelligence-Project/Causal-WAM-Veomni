@@ -1,19 +1,19 @@
-# Trained native/HF or DCP checkpoint supplied with --checkpoint.
-# Save the matching trained config.json inside the checkpoint directory for both DCP and HF weights.
+# 4-step ODE distilled policy server config.
+# Residual reuse is disabled; fixed_step_sampler_config is loaded automatically from
+# the distilled checkpoint's config.json (or can be overridden here).
 device: cuda:0
 task: policy
 max_blocks: 4  # Match training candidates.max_blocks; 4 x 32 = 128 executed steps per segment.
 dtype: bfloat16
+compile_model: true  # Enable cudnn.benchmark, DiT/VAE torch.compile, and CUDA startup warmup.
 attention_backend: grouped
-# Portable CUDA ops; BF16 rounding can differ from the Ascend training kernels.
 ops_implementation:
   attn_implementation: eager
   rotary_pos_emb_implementation: eager
   rms_norm_implementation: eager
 tokenizer: /home/agilex/models/causal-cosmos/ckpts/shared_assets/Cosmos3-Edge/text_tokenizer
 vae: pretrains/Wan2.2-TI2V-5B-Diffusers/vae
-statistics: ckpts/1230poc_posttrain_joint_mode_action_prefix/stats.json
-# Actual action/control FPS after dataset alignment, before video subsampling.
+statistics: ckpts/1230poc_4step_from_step2847/stats.json
 fps: 30.0
 base_fps: 24.0
 temporal_modality_margin: 15000
@@ -43,18 +43,19 @@ source:
     target_mask: mask_action
     target_offset: 0
 sampling:
-  observation_mode: streaming  # Independent of kv_cache; window re-encodes the input window.
-  kv_cache: true  # Session-owned text/video KV persists across real feedback requests.
-  steps: 10
-  residual_reuse_full_steps: [0, 3, 6, 9]  # Zero-based decoder refresh steps; null disables reuse.
+  observation_mode: streaming
+  kv_cache: true
+  steps: 4
+  residual_reuse_full_steps: null  # Disabled for 4-step distilled inference.
   shift: 5.0
   guidance: 1.0
   guidance_interval: null
   normalize_cfg: false
-  fixed_step_sampler_config: null
+  fixed_step_sampler_config: null  # Inherited from distilled checkpoint config.json.
   seed: 42
   negative_prompt: ''
 async_infer:
-  rtc_enabled: false  # Set true for Piper async RTC (requires smooth_method: "none" in client JSON).
-  rtc_delay: 16  # Old-plan action steps executed after submitting the next request.
+  rtc_enabled: true  # Set true for Piper async RTC (supports joint smoothers such as spline).
+  rtc_delay: 8  # Old-plan action steps executed after submitting the next request.
   rtc_action_prefix: true  # Condition each prefetched RTC forecast on the d upcoming old-plan actions.
+  rtc_history_blocks: 2  # Retain up to 2 historical visual blocks via dual-parity streaming KV (0 = stateless current_frame).

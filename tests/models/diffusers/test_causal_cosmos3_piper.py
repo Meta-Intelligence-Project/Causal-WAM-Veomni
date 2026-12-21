@@ -930,5 +930,319 @@ def test_piper_rtc_current_frame_loop_prefetch_and_timings(
     summary = protocol.timings.save(tmp_path / "piper_timings.json")
     assert summary["completed_requests"] == 3
     assert summary["evaluated_handoffs"] == 2
-    assert summary["arrival_wait_ms"]["count"] > 0
+    # Current-frame RTC skips intermediate per-keyframe arrival waits and settles once on the final chunk.
+    assert summary["arrival_wait_ms"]["count"] == 1
     assert (tmp_path / "piper_timings.json").is_file()
+
+
+@pytest.mark.parametrize("rtc_delay", [8, 16])
+@pytest.mark.parametrize("upsample", [1, 2])
+def test_piper_rtc_with_smoother_prefetch_prefix_and_handoff_blend(
+    tmp_path, monkeypatch, measured_piper, rtc_delay, upsample
+):
+    import sys
+
+    from tasks.client_server.client.piper.protocol import CosmosProtocol, RunReport, run_loop
+
+    monkeypatch.setitem(
+        sys.modules,
+        "cv2",
+        SimpleNamespace(
+            COLOR_BGR2RGB=0, cvtColor=lambda image, code: image[..., ::-1].copy(), imwrite=lambda *_: True
+        ),
+    )
+
+    requests = []
+
+    class FakeRtcClient:
+        metadata = dict(
+            actions_per_block=32,
+            execute_steps=32,
+            fps=30.0,
+            video_stride=4,
+            observation_mode="streaming",
+            observation_streaming=True,
+            observation_chunk_steps=16,
+            async_infer=dict(rtc_enabled=True, rtc_delay=rtc_delay, rtc_action_prefix=True),
+            rtc_async=True,
+            rtc_history="current_frame",
+            rtc_prediction_video="per_request_on_disconnect",
+            left_arm_dof=6,
+            right_arm_dof=6,
+        )
+
+        def reset(self, **kwargs):
+            return dict(reset=True, observation_step=0)
+
+        def infer(self, req):
+            requests.append(req)
+            step = req["observation_step"]
+            joint = np.zeros((32, 14), dtype=np.float64)
+            # Introduce a deliberate 0.5 rad jump on joint 0 for chunks > 0 to verify handoff blending.
+            jump = 0.5 if step > 0 else 0.0
+            joint[:, 0] = (step + np.arange(32)) * 0.01 + jump
+            joint[:, 6] = 0.05  # Left gripper must not be modified by joint handoff blending.
+            return dict(
+                action=dict(joint=joint),
+                execute_steps=32,
+                observation_step=step,
+                server_timing=dict(infer_ms=5.0),
+            )
+
+        def close(self):
+            pass
+
+    cfg = SimpleNamespace(
+        model_family="causal-cosmos",
+        control_mode="cpv",
+        smooth_method="spline",
+        model_fps=30.0,
+        action_dt=0.0001,
+        max_chunks=3,
+        wait_tol_deg=3,
+        left_gripper_scale=1.0,
+        right_gripper_scale=1.0,
+        gripper_close_threshold=0.02,
+        eef_position_scale=1.0,
+        save_prediction_video=False,
+        save_key_frame_media=False,
+        prompt="pick tape",
+        report_dir=str(tmp_path),
+    )
+
+    class FakeSmoother:
+        def smooth_full_action(self, raw):
+            # Shift joint 0 by +0.002 to distinguish smoothed output from raw, and optionally upsample.
+            base = raw.copy()
+            base[:, 0] += 0.002
+            if upsample == 1:
+                return base, np.arange(len(raw))
+            t_in = np.arange(len(raw), dtype=np.float64)
+            t_out = np.linspace(0.0, len(raw) - 1, (len(raw) - 1) * upsample + 1)
+            out = np.column_stack([np.interp(t_out, t_in, base[:, j]) for j in range(14)])
+            return out, np.arange(len(raw)) * upsample
+
+    sent_joint0, sent_gl = [], []
+
+    class FakeCamera:
+        def get_frames(self):
+            frame = np.zeros((4, 6, 3), dtype=np.uint8)
+            return frame, frame, frame
+
+    class FakeLogger:
+        save_dir = tmp_path
+
+        def log_key_action(self, action):
+            pass
+
+    monkeypatch.setattr(
+        "tasks.client_server.client.piper.protocol.wait_robot_target",
+        lambda *a, **k: dict(reached=True, max_error_deg=0.0),
+    )
+    monkeypatch.setattr("tasks.client_server.client.piper.protocol.time.sleep", lambda *_: None)
+
+    protocol = CosmosProtocol(FakeRtcClient(), cfg)
+    report = RunReport(cfg)
+    total = run_loop(
+        measured_piper,
+        FakeCamera(),
+        protocol,
+        cfg,
+        FakeLogger(),
+        FakeSmoother(),
+        lambda piper, left, right, gl, gr, mode, first: (sent_joint0.append(left[0]), sent_gl.append(gl)),
+        lambda: False,
+        report,
+    )
+    protocol.close()
+
+    assert [r["observation_step"] for r in requests] == [0, 16, 32]
+    assert "action_prefix" not in requests[0]
+    for req in requests[1:]:
+        prefix = req["action_prefix"]["joint"]
+        assert prefix.shape == (rtc_delay, 14)
+    # Chunk 0 prefix must come from smoothed output (+0.002 shift relative to raw).
+    expected_prefix0 = (np.arange(16, 16 + rtc_delay) * 0.01) + 0.002
+    np.testing.assert_allclose(requests[1]["action_prefix"]["joint"][:, 0], expected_prefix0, atol=1e-12)
+    # Handoff blend must absorb the 0.5 rad chunk-1 jump smoothly (no single-step 0.5 rad spike).
+    diffs = np.abs(np.diff(sent_joint0))
+    assert diffs.max() < 0.25
+    assert total == len(sent_joint0)
+    assert all(np.isclose(g, 0.05) for g in sent_gl)
+
+
+@pytest.mark.parametrize("rtc_delay", [8, 16])
+def test_piper_rtc_history_blocks_sends_stride_keyframes(tmp_path, monkeypatch, measured_piper, rtc_delay):
+    import sys
+
+    from tasks.client_server.client.piper.protocol import CosmosProtocol, RunReport, run_loop
+
+    monkeypatch.setitem(
+        sys.modules,
+        "cv2",
+        SimpleNamespace(
+            COLOR_BGR2RGB=0, cvtColor=lambda image, code: image[..., ::-1].copy(), imwrite=lambda *_: True
+        ),
+    )
+
+    requests = []
+
+    class FakeRtcHistoryClient:
+        metadata = dict(
+            actions_per_block=32,
+            execute_steps=32,
+            fps=30.0,
+            video_stride=4,
+            observation_mode="streaming",
+            observation_streaming=True,
+            observation_chunk_steps=16,
+            async_infer=dict(
+                rtc_enabled=True, rtc_delay=rtc_delay, rtc_action_prefix=True, rtc_history_blocks=2
+            ),
+            rtc_async=True,
+            rtc_history="streaming_blocks",
+            rtc_prediction_video="per_request_on_disconnect",
+            left_arm_dof=6,
+            right_arm_dof=6,
+        )
+
+        def reset(self, **kwargs):
+            return dict(reset=True, observation_step=0)
+
+        def infer(self, req):
+            requests.append(req)
+            step = req["observation_step"]
+            joint = np.zeros((32, 14), dtype=np.float64)
+            joint[:, 0] = (step + np.arange(32)) * 0.01
+            return dict(
+                action=dict(joint=joint),
+                execute_steps=32,
+                observation_step=step,
+                server_timing=dict(infer_ms=5.0),
+            )
+
+        def close(self):
+            pass
+
+    cfg = SimpleNamespace(
+        model_family="causal-cosmos",
+        control_mode="movejs",
+        smooth_method="none",
+        model_fps=30.0,
+        action_dt=0.0001,
+        max_chunks=4,
+        wait_tol_deg=3,
+        left_gripper_scale=1.0,
+        right_gripper_scale=1.0,
+        gripper_close_threshold=0.02,
+        eef_position_scale=1.0,
+        save_prediction_video=False,
+        save_key_frame_media=False,
+        prompt="pick tape",
+        report_dir=str(tmp_path),
+    )
+
+    class FakeCamera:
+        def __init__(self):
+            self.counter = 0
+
+        def get_frames(self):
+            self.counter += 1
+            frame = np.full((4, 6, 3), self.counter % 250, dtype=np.uint8)
+            return frame, frame, frame
+
+    class FakeLogger:
+        save_dir = tmp_path
+
+        def log_key_action(self, action):
+            pass
+
+    guard_reads = []
+    monkeypatch.setattr(
+        "tasks.client_server.client.piper.protocol.MoveJGuard",
+        lambda _: SimpleNamespace(
+            read=lambda: guard_reads.append(True),
+            wait=lambda *a, **k: dict(reached=True, max_error_deg=0.0),
+        ),
+    )
+    monkeypatch.setattr("tasks.client_server.client.piper.protocol.time.sleep", lambda *_: None)
+
+    protocol = CosmosProtocol(FakeRtcHistoryClient(), cfg)
+    report = RunReport(cfg)
+    run_loop(
+        measured_piper,
+        FakeCamera(),
+        protocol,
+        cfg,
+        FakeLogger(),
+        None,
+        lambda *args: None,
+        lambda: False,
+        report,
+    )
+    protocol.close()
+
+    assert len(guard_reads) > 0  # MoveJGuard CAN health check is active for movejs too.
+    assert [r["observation_step"] for r in requests] == [0, 16, 32, 48]
+    assert isinstance(requests[0]["obs"], dict)
+    assert "observation_stride" not in requests[0]
+    for req in requests[1:]:
+        assert isinstance(req["obs"], list)
+        assert len(req["obs"]) == 4
+        assert req["observation_stride"] == 4
+
+
+def test_piper_handoff_blend_steps_config_and_disable(tmp_path):
+    import json
+
+    from tasks.client_server.client.piper.__main__ import configuration
+    from tasks.client_server.client.piper.protocol import _blend_rtc_handoff
+
+    hw = SimpleNamespace(
+        CONFIG_MAP=dict(
+            movej=lambda: SimpleNamespace(
+                can_left="l", can_right="r", max_chunks=4, action_dt=0.033, wait_tol_deg=3
+            )
+        )
+    )
+    path = tmp_path / "client.json"
+    path.write_text(json.dumps(dict(prompt="pick tape", client=dict(handoff_blend_steps=0))))
+    args = SimpleNamespace(
+        config_file=str(path), control_mode=None, prompt=None, max_chunks=None, host=None, port=None, output=None
+    )
+    cfg = configuration(args, hw)
+    assert cfg.handoff_blend_steps == 0
+
+    for bad in (-1, True, 1.5):
+        path.write_text(json.dumps(dict(prompt="pick tape", client=dict(handoff_blend_steps=bad))))
+        with pytest.raises(ValueError, match="handoff_blend_steps"):
+            configuration(args, hw)
+
+    prev = np.zeros((4, 14), dtype=np.float64)
+    cur = np.ones((16, 14), dtype=np.float64)
+    np.testing.assert_array_equal(_blend_rtc_handoff(cur, 0, 16, prev, blend_steps=0), cur)
+    blended = _blend_rtc_handoff(cur, 0, 16, prev, blend_steps=8)
+    assert blended[0, 0] == 0.0 and blended[8, 0] == 1.0
+
+
+def test_piper_rtc_rejects_smoother_with_dual_joint_and_eef_prefix():
+    from tasks.client_server.client.piper.protocol import CosmosProtocol, _build_rtc_prefix
+
+    client = SimpleNamespace(
+        metadata=dict(
+            actions_per_block=32,
+            execute_steps=32,
+            fps=30.0,
+            video_stride=4,
+            async_infer=dict(rtc_enabled=True, rtc_delay=8, rtc_action_prefix=True, rtc_history_blocks=0),
+            rtc_async=True,
+            available_control_modes=["joint", "eef"],
+        )
+    )
+    cfg = SimpleNamespace(model_fps=30.0, control_mode="movejs", smooth_method="spline")
+    with pytest.raises(ValueError, match="EEF"):
+        CosmosProtocol(client, cfg)
+
+    result = dict(action=dict(joint=np.zeros((32, 14)), eef=np.zeros((32, 16))))
+    with pytest.raises(ValueError, match="EEF"):
+        _build_rtc_prefix(result, np.zeros((32, 14)), np.arange(32), 16, 8, smoother=object())

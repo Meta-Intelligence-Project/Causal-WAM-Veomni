@@ -29,7 +29,7 @@ export WANDB_MODE=offline
 TRAIN_CONFIG="${TRAIN_CONFIG:-configs/dit/posttraining/causal_cosmos3_edge_action_frame.yaml}"
 MODEL_PATH="${MODEL_PATH:-/mnt/sfs_turbo/public/ckpts/BaseModel/1215/posttraining_init_120k_step}"
 DATA_CONFIG="${DATA_CONFIG:-configs/data/action_datasets.yaml}"
-OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/outputs/posttrain/pick_up_cable_posttrain}"
+OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/outputs/posttrain/1230poc_posttrain_action_prefix_1222}"
 
 export WANDB_DIR="${WANDB_DIR:-$OUTPUT_DIR}"
 LOG_DIR="$OUTPUT_DIR/logs"

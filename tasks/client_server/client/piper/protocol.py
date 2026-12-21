@@ -20,6 +20,43 @@ from tasks.client_server.client.runtime import save_structured_prompt
 from tasks.common.causal_cosmos3_args import parse_async_infer
 
 
+_JOINT_INDICES = (0, 1, 2, 3, 4, 5, 7, 8, 9, 10, 11, 12)
+
+
+def _blend_rtc_handoff(actions, start_idx, end_idx, prev_executed, blend_steps=12):
+    """Smoothly absorb any residual joint offset at an RTC chunk handoff."""
+    if prev_executed is None or len(prev_executed) == 0 or start_idx >= end_idx or blend_steps <= 0:
+        return actions
+    expected = (
+        prev_executed[-1] + (prev_executed[-1] - prev_executed[-2])
+        if len(prev_executed) >= 2
+        else prev_executed[-1]
+    )
+    offset = expected - actions[start_idx]
+    steps = min(blend_steps, end_idx - start_idx)
+    weights = 0.5 * (1.0 + np.cos(np.pi * np.arange(steps, dtype=np.float64) / steps))
+    blended = actions.copy()
+    blended[start_idx : start_idx + steps, _JOINT_INDICES] += weights[:, None] * offset[None, _JOINT_INDICES]
+    return blended
+
+
+def _build_rtc_prefix(result, actions, mapping, rtc_stride, rtc_delay, smoother):
+    """Build the upcoming d-step action_prefix for the next prefetched RTC request."""
+    prefix = {
+        key: np.asarray(val)[rtc_stride : rtc_stride + rtc_delay]
+        for key, val in result["action"].items()
+        if val is not None
+    }
+    if smoother is not None and "joint" in prefix:
+        if "eef" in prefix:
+            raise ValueError(
+                "RTC with joint smoothing and action_prefix is unsupported when server also requires EEF actions; "
+                "set smooth_method='none'"
+            )
+        prefix["joint"] = actions[mapping[rtc_stride : rtc_stride + rtc_delay]]
+    return prefix
+
+
 def validate_actions(actions):
     """Check the Cosmos wire shape; execution limits come from Lingbot hardware."""
     actions = np.asarray(actions, dtype=np.float64)
@@ -201,6 +238,7 @@ class CosmosProtocol:
         self.rtc_enabled = async_infer["rtc_enabled"]
         self.rtc_delay = async_infer["rtc_delay"]
         self.rtc_action_prefix = async_infer["rtc_action_prefix"]
+        self.rtc_history_blocks = async_infer["rtc_history_blocks"]
         self.rtc_stride = self.block // 2 if self.rtc_enabled else 0
         self.observation_group = meta.get("observation_chunk_steps")
         if self.rtc_enabled:
@@ -210,8 +248,17 @@ class CosmosProtocol:
                 )
             if self.rtc_delay > self.block // 2:
                 raise ValueError("rtc_delay must not exceed actions_per_block / 2")
-            if self.block % 2 or getattr(cfg, "smooth_method", "none") != "none" or cfg.control_mode == "eef":
-                raise ValueError("RTC requires an even horizon, joint controls and smooth_method=none")
+            if self.block % 2 or cfg.control_mode == "eef":
+                raise ValueError("RTC requires an even horizon and joint controls")
+            if (
+                self.rtc_action_prefix
+                and getattr(cfg, "smooth_method", "none") != "none"
+                and "eef" in (meta.get("available_control_modes") or ())
+            ):
+                raise ValueError(
+                    "RTC with joint smoothing and action_prefix is unsupported when server also requires EEF actions; "
+                    "set smooth_method='none'"
+                )
             if (
                 getattr(cfg, "save_prediction_video", False)
                 and meta.get("rtc_prediction_video") != "per_request_on_disconnect"
@@ -300,12 +347,23 @@ class CosmosProtocol:
         )
         return result
 
-    def _rtc_request(self, observation, step, action_prefix=None):
-        request = dict(
-            state=observation["state"],
-            obs=observation["images"],
-            observation_step=step,
-        )
+    def _rtc_request(self, observation, step, action_prefix=None, keyframes=None):
+        if self.rtc_history_blocks > 0 and step > 0:
+            expected_frames = self.rtc_stride // self.video_stride
+            if not isinstance(keyframes, list) or len(keyframes) != expected_frames:
+                raise ValueError(f"RTC history requires {expected_frames} keyframes per stride")
+            request = dict(
+                state=observation["state"],
+                obs=keyframes,
+                observation_step=step,
+                observation_stride=self.video_stride,
+            )
+        else:
+            request = dict(
+                state=observation["state"],
+                obs=observation["images"],
+                observation_step=step,
+            )
         if action_prefix is not None:
             request["action_prefix"] = action_prefix
         result = self._timed_infer(request)
@@ -313,12 +371,14 @@ class CosmosProtocol:
             raise ValueError("RTC result belongs to a different decision")
         return result
 
-    def prefetch(self, observation, action_prefix=None):
+    def prefetch(self, observation, action_prefix=None, keyframes=None):
         if self.rtc_future is not None:
             raise RuntimeError("RTC prefetch is already in flight")
         self.observation_step += self.rtc_stride
         self.timings.record("request_submitted", observation_step=self.observation_step)
-        self.rtc_future = self._submit(self._rtc_request, observation, self.observation_step, action_prefix)
+        self.rtc_future = self._submit(
+            self._rtc_request, observation, self.observation_step, action_prefix, keyframes
+        )
 
     def infer(self, observation, stop_check=None):
         if self.rtc_stride:
@@ -448,7 +508,7 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
         frames = camera.get_frames()
         return protocol.observe(piper, frames, feedback_only=feedback_only), frames
 
-    guard = MoveJGuard(piper) if cfg.control_mode == "movej" else None
+    guard = MoveJGuard(piper) if cfg.control_mode in ("movej", "movejs") else None
     sent_at = None
 
     def wait_target(left, right):
@@ -487,6 +547,16 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
     completed = total = 0
     first = True
     rtc = protocol.rtc_stride
+    prev_executed = None
+    rtc_keyframes = []
+
+    def pop_rtc_keyframes():
+        if protocol.rtc_history_blocks <= 0:
+            return None
+        frames_to_send = list(rtc_keyframes)
+        rtc_keyframes.clear()
+        return frames_to_send
+
     while not cfg.max_chunks or completed < cfg.max_chunks:
         check_stop()
         report.update(status="inferring", completed_chunks=completed, round=completed)
@@ -500,10 +570,15 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
         actions = validate_actions(actions)
         mapping = np.asarray(mapping)
         start_idx, end_idx = int(mapping[skip]), int(mapping[keep - 1]) + 1
+        if rtc and smoother is not None:
+            blend_steps = getattr(cfg, "handoff_blend_steps", 12)
+            actions = _blend_rtc_handoff(actions, start_idx, end_idx, prev_executed, blend_steps=blend_steps)
         # Duplicate nearest indices are valid: preserve one observation for each
         # original model step even when multiple indices map to the same sample.
         feedback_at = Counter(int(mapping[i]) for i in range(skip, keep))
-        wait_at = {int(mapping[i]) for i in range(skip, keep) if (i + 1) % protocol.video_stride == 0}
+        keyframe_counts = Counter(int(mapping[i]) for i in range(skip, keep) if (i + 1) % protocol.video_stride == 0)
+        # In RTC, avoid per-keyframe arrival_wait stops that cause periodic 4-step stutter.
+        wait_at = set() if rtc else set(keyframe_counts)
         action_log = (
             {"raw_eef_pose": raw, "executed_eef_pose": actions[start_idx:end_idx]}
             if cfg.control_mode == "eef"
@@ -523,16 +598,13 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
         report.update(status="executing", planned_steps=end_idx - start_idx)
         observations = []
         rtc_prefix = (
-            {
-                key: np.asarray(val)[rtc : rtc + protocol.rtc_delay]
-                for key, val in result["action"].items()
-                if val is not None
-            }
+            _build_rtc_prefix(result, actions, mapping, rtc, protocol.rtc_delay, smoother)
             if rtc and protocol.rtc_action_prefix
             else None
         )
+        prefetch_at = int(mapping[rtc - 1]) if (rtc and skip < rtc and remaining != 1) else None
         if rtc and skip == rtc and remaining != 1:
-            protocol.prefetch(initial, action_prefix=rtc_prefix)
+            protocol.prefetch(initial, action_prefix=rtc_prefix, keyframes=pop_rtc_keyframes())
         protocol.timings.record("execution_start", round=completed, command_step=total)
         for step_idx in range(start_idx, end_idx):
             check_stop()
@@ -556,40 +628,53 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
             if step_idx in wait_at:
                 wait_target(left, right)
             if step_idx in feedback_at:
-                # Cosmos needs one image per model action, even between keyframes.
-                observation, frames = observe(feedback_only=True)
-                observations.extend([observation] * feedback_at[step_idx])
-                check_stop()
-                if rtc:
-                    if step_idx + 1 == rtc and remaining != 1:
-                        snapshot = dict(
-                            images=observation["images"],
-                            state=cosmos_state(piper, cfg.eef_position_scale),
-                        )
-                        protocol.prefetch(snapshot, action_prefix=rtc_prefix)
-                else:
-                    protocol.submit_feedback(observations)
-                if step_idx in wait_at:
-                    if getattr(cfg, "save_key_frame_media", True):
-                        logger.log_key_frame(completed, total, *frames, action)
-                        frame_dir = logger.save_dir / "key_frames"
-                        frame_dir.mkdir(exist_ok=True)
-                        cv2.imwrite(str(frame_dir / ("step_%04d.jpg" % total)), np.hstack(frames))
+                need_observe = (
+                    (not rtc)
+                    or (step_idx in keyframe_counts)
+                    or (prefetch_at is not None and step_idx == prefetch_at)
+                )
+                if need_observe:
+                    # Cosmos needs one image per model action in serial mode, and
+                    # only prefetch/keyframe images in current-frame RTC mode.
+                    observation, frames = observe(feedback_only=True)
+                    if not rtc:
+                        observations.extend([observation] * feedback_at[step_idx])
+                    check_stop()
+                    if rtc:
+                        if protocol.rtc_history_blocks > 0 and step_idx in keyframe_counts:
+                            rtc_keyframes.extend([observation["images"]] * keyframe_counts[step_idx])
+                        if prefetch_at is not None and step_idx == prefetch_at:
+                            snapshot = dict(
+                                images=observation["images"],
+                                state=cosmos_state(piper, cfg.eef_position_scale),
+                            )
+                            protocol.prefetch(snapshot, action_prefix=rtc_prefix, keyframes=pop_rtc_keyframes())
+                            prefetch_at = None
                     else:
-                        logger.log_key_action(action)
+                        protocol.submit_feedback(observations)
+                    if step_idx in keyframe_counts:
+                        if getattr(cfg, "save_key_frame_media", True):
+                            logger.log_key_frame(completed, total, *frames, action)
+                            frame_dir = logger.save_dir / "key_frames"
+                            frame_dir.mkdir(exist_ok=True)
+                            cv2.imwrite(str(frame_dir / ("step_%04d.jpg" % total)), np.hstack(frames))
+                        else:
+                            logger.log_key_action(action)
             if rtc or step_idx not in wait_at:
                 time.sleep(max(0, cfg.action_dt - (time.monotonic() - step_start)))
-        # A keyframe already waited on this target inside the action loop.
-        if end_idx - 1 not in wait_at:
+        # Wait on the final target in serial mode or on the last RTC chunk so the arm settles cleanly.
+        if (not rtc or remaining == 1) and end_idx - 1 not in wait_at:
             wait_target(left, right)
         protocol.timings.record("execution_end", round=completed, command_step=total)
         if protocol.rtc_future is not None:
             protocol.timings.record("handoff_due", observation_step=protocol.observation_step)
-        final, _ = observe()
+        if not rtc or protocol.rtc_delay == rtc:
+            final, _ = observe()
+            initial = final
         report.update(status="updating_cache")
         if not rtc:
             protocol.finish_block(observations, stop_check=stop_check)
-        initial = final
+        prev_executed = actions[start_idx:end_idx]
         first = False
         completed += 1
         report.update(completed_chunks=completed, round=completed, robot_commands_sent=total)

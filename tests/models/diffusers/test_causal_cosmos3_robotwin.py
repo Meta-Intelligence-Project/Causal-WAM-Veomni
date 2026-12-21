@@ -907,7 +907,9 @@ def test_rtc_current_frame_server_matches_fresh_initial_forecast(cached):
     assert rtc.metadata["rtc_async"] is True
     assert rtc.metadata["rtc_history"] == "current_frame"
     assert rtc.metadata["max_blocks"] == 4
-    assert rtc.metadata["async_infer"] == dict(rtc_enabled=True, rtc_delay=16, rtc_action_prefix=False)
+    assert rtc.metadata["async_infer"] == dict(
+        rtc_enabled=True, rtc_delay=16, rtc_action_prefix=False, rtc_history_blocks=0
+    )
 
     fresh = policy_fixture(history=3, cached=cached, real_model=True)
     fresh.pipe.model.load_state_dict(rtc.pipe.model.state_dict())
@@ -950,6 +952,69 @@ def test_rtc_current_frame_server_matches_fresh_initial_forecast(cached):
 
     with pytest.raises(ValueError, match="run_episode requires async_infer.rtc_enabled=false"):
         run_episode(SimpleNamespace(), RtcClient(), prompt="Move.")
+
+
+def test_rtc_streaming_history_blocks_dual_parity_and_cache_parity():
+    cached_base = policy_fixture(history=8, cached=True, real_model=True)
+    cached_base.pipe.config["async_infer"] = dict(
+        rtc_enabled=True, rtc_delay=8, rtc_action_prefix=True, rtc_history_blocks=2
+    )
+    rtc_cached = CausalInferenceSession(cached_base.pipe, fps=30, task="policy", max_blocks=4)
+    rtc_cached._compose = cached_base._compose
+
+    uncached_base = policy_fixture(history=8, cached=False, real_model=True)
+    uncached_base.pipe.model.load_state_dict(rtc_cached.pipe.model.state_dict())
+    uncached_base.pipe.config["async_infer"] = dict(
+        rtc_enabled=True, rtc_delay=8, rtc_action_prefix=True, rtc_history_blocks=2
+    )
+    rtc_uncached = CausalInferenceSession(uncached_base.pipe, fps=30, task="policy", max_blocks=4)
+    rtc_uncached._compose = uncached_base._compose
+
+    assert rtc_cached.metadata["rtc_history"] == "streaming_blocks"
+    assert rtc_cached.metadata["async_infer"]["rtc_history_blocks"] == 2
+
+    # Warmup must run cleanly and leave the session completely reset for the first client.
+    rtc_cached.warmup(image_shape=(4, 6, 3))
+    assert rtc_cached.revision == 0
+    assert rtc_cached.rtc_streams == [None, None]
+    assert rtc_cached._post_infer_tasks == []
+
+    rtc_cached.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
+    rtc_uncached.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
+
+    keys = ("cam_high", "cam_left_wrist", "cam_right_wrist")
+    expected_blocks = [0, 0, 1, 1, 2, 2, 0, 0]
+    expected_resets = [False, False, False, False, False, False, True, True]
+    prev_action = None
+    for idx, step in enumerate(range(0, 128, 16)):
+        state = dict(
+            joint_action=dict(left_arm=[step / 100] * 6, right_arm=[0] * 6, left_gripper=0.1, right_gripper=0.2)
+        )
+        if step == 0:
+            req = dict(
+                obs={key: np.full((4, 6, 3), 5, dtype=np.uint8) for key in keys},
+                state=state,
+                observation_step=0,
+            )
+        else:
+            frames = [
+                {key: np.full((4, 6, 3), (step + f) % 250, dtype=np.uint8) for key in keys} for f in range(4)
+            ]
+            req = dict(
+                obs=frames,
+                state=state,
+                observation_step=step,
+                observation_stride=4,
+                action_prefix=dict(joint=prev_action[16 : 16 + 8]),
+            )
+        out_c = rtc_cached.infer(req)
+        out_u = rtc_uncached.infer(req)
+        assert out_c["segment_block"] == expected_blocks[idx]
+        assert out_c["context_reset"] is expected_resets[idx]
+        assert out_u["segment_block"] == expected_blocks[idx]
+        assert out_u["context_reset"] is expected_resets[idx]
+        np.testing.assert_allclose(out_c["action"]["joint"], out_u["action"]["joint"], atol=1e-4, rtol=1e-4)
+        prev_action = out_c["action"]["joint"]
 
 
 @pytest.mark.parametrize("rtc_delay", [8, 16])
@@ -1101,3 +1166,62 @@ def test_rtc_prediction_recording_decodes_on_disconnect(tmp_path):
         assert clip["status"] == "complete"
         assert (debug_dir / clip["prediction"]).is_file()
         assert (debug_dir / clip["observation"]).is_file()
+
+
+def test_rtc_streaming_blocks_prediction_recording_and_prefix_cache_validation(tmp_path):
+    import json
+
+    from veomni.models.diffusers.causal_cosmos3.cosmos3_core.inference_cache import PolicyBlockKVCache
+
+    session = policy_fixture(history=8, cached=True, real_model=True)
+    session.pipe.config["async_infer"] = dict(
+        rtc_enabled=True, rtc_delay=8, rtc_action_prefix=True, rtc_history_blocks=2
+    )
+    session.pipe.config["prediction_debug_root"] = str(tmp_path)
+    rtc = CausalInferenceSession(session.pipe, fps=30, task="policy", max_blocks=4)
+    rtc._compose = session._compose
+
+    reset_reply = rtc.infer(
+        dict(reset=True, prompt="Move.", control_mode="joint", record_video=True, prediction_run_id="rtc_stream_diag")
+    )
+    debug_dir = Path(reset_reply["prediction_debug_dir"])
+    keys = ("cam_high", "cam_left_wrist", "cam_right_wrist")
+    prev_action = None
+    for idx, step in enumerate((0, 16, 32)):
+        state = dict(joint_action=dict(left_arm=[0.1] * 6, right_arm=[0.0] * 6, left_gripper=0.1, right_gripper=0.2))
+        if step == 0:
+            req = dict(obs={key: np.full((4, 6, 3), 5, dtype=np.uint8) for key in keys}, state=state, observation_step=0)
+        else:
+            frames = [{key: np.full((4, 6, 3), step + f, dtype=np.uint8) for key in keys} for f in range(4)]
+            req = dict(
+                obs=frames,
+                state=state,
+                observation_step=step,
+                observation_stride=4,
+                action_prefix=dict(joint=np.clip(prev_action["joint"][16:24], -0.5, 0.5)),
+            )
+        prev_action = rtc.infer(req)["action"]
+        rtc.run_post_infer()
+
+    manifest = json.loads((debug_dir / "manifest.json").read_text())
+    assert manifest["history"] == "streaming_blocks"
+    rtc.finish_prediction_recordings()
+    manifest = json.loads((debug_dir / "manifest.json").read_text())
+    assert manifest["status"] == "complete"
+    assert all(clip["status"] == "complete" for clip in manifest["clips"])
+
+    # PolicyBlockKVCache must reject non-contiguous or full-block action condition indices.
+    history_cache = rtc.rtc_streams[0].observations.caches["cond"]
+    bad_sample = dict(
+        action_mask=torch.ones(55, dtype=torch.bool),
+        state_mask=torch.ones(55, dtype=torch.bool),
+        states=torch.zeros(1, 55),
+        action=torch.zeros(32, 55),
+        condition_frame_indexes_action=[1, 2],
+    )
+    with torch.no_grad():
+        with pytest.raises(ValueError, match="contiguous prefix"):
+            PolicyBlockKVCache(history_cache, bad_sample)
+        bad_sample["condition_frame_indexes_action"] = list(range(32))
+        with pytest.raises(ValueError, match="contiguous prefix"):
+            PolicyBlockKVCache(history_cache, bad_sample)

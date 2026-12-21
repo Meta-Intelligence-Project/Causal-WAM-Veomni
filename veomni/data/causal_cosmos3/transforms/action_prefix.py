@@ -22,7 +22,7 @@ class ActionPrefixConfig:
 
     enabled: bool = False
     prob: float = 0.5
-    min_steps: int = 1
+    min_steps: int = 4
     max_steps: int = 16
     noise_std: float = 0.01
 

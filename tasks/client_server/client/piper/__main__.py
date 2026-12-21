@@ -25,6 +25,7 @@ from tasks.client_server.client.piper.protocol import (
     run_loop,
 )
 from tasks.client_server.client.runtime import InferenceClient
+from tasks.common.causal_cosmos3_args import FORBIDDEN_CLIENT_RTC_KEYS
 
 
 class PiperPolicyClient(InferenceClient):
@@ -92,7 +93,7 @@ def stop_requested(path, report=None):
 def configuration(args, hardware):
     raw = json.loads(Path(args.config_file).read_text()) if args.config_file else {}
     values = dict(raw.get("client", raw))
-    if {"async_infer", "rtc_enabled", "rtc_delay", "rtc_mode", "rtc_stride", "rtc_action_prefix"} & values.keys():
+    if FORBIDDEN_CLIENT_RTC_KEYS & values.keys():
         raise ValueError("Move RTC settings from client JSON to the server YAML async_infer section")
     aliases = {"left_can": "can_left", "right_can": "can_right", "fps": "model_fps"}
     aliases["dagger_fps"] = "real_video_fps"  # Archived DAgger runs.
@@ -102,7 +103,7 @@ def configuration(args, hardware):
     if hardware_mode not in hardware.CONFIG_MAP:
         raise ValueError("Invalid control mode")
     cfg = SimpleNamespace(**vars(hardware.CONFIG_MAP[hardware_mode]()))
-    for key in ("rtc_enabled", "rtc_delay", "rtc_mode", "rtc_stride", "rtc_action_prefix", "async_infer"):
+    for key in FORBIDDEN_CLIENT_RTC_KEYS:
         vars(cfg).pop(key, None)
     cfg.__dict__.update(
         model_family="causal-cosmos",
@@ -122,6 +123,7 @@ def configuration(args, hardware):
         cpv_acc=0.5,
         cpv_dcc=0.5,
         cpv_cv=0.5,
+        handoff_blend_steps=12,
     )
     if not hasattr(cfg, "movej_speed_percent"):
         cfg.movej_speed_percent = 0.06
@@ -147,6 +149,8 @@ def configuration(args, hardware):
         cfg.max_chunks = args.max_chunks
     if type(cfg.max_chunks) is not int or cfg.max_chunks < 0:
         raise ValueError("max_chunks must be a nonnegative integer (one chunk = one Server response)")
+    if type(cfg.handoff_blend_steps) is not int or cfg.handoff_blend_steps < 0:
+        raise ValueError("handoff_blend_steps must be a nonnegative integer")
     if args.host:
         cfg.server_host = args.host
     if args.port:
@@ -252,6 +256,7 @@ def run(cfg, hardware, stop_file, loop=None):
                 rtc_enabled=protocol.rtc_enabled,
                 rtc_delay=protocol.rtc_delay,
                 rtc_action_prefix=protocol.rtc_action_prefix,
+                rtc_history_blocks=protocol.rtc_history_blocks,
             ),
             rtc_history=client.metadata.get("rtc_history"),
             observation_upload_mode="rtc_async"

@@ -17,7 +17,9 @@ logger = logging.getLogger(__name__)
 
 
 class PredictionRecording:
-    def __init__(self, root, run, *, fps, video_stride, horizon, delay, prompt, action_prefix=True):
+    def __init__(
+        self, root, run, *, fps, video_stride, horizon, delay, prompt, action_prefix=True, history="current_frame"
+    ):
         run = run or ("debug-" + uuid4().hex)
         if not isinstance(run, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_-]{0,95}", run):
             raise ValueError("Invalid prediction run identifier")
@@ -32,7 +34,7 @@ class PredictionRecording:
         self.data = dict(
             status="recording",
             mode="rtc_independent_forecasts",
-            history="current_frame",
+            history=history,
             fps=fps,
             video_stride=video_stride,
             horizon=horizon,
