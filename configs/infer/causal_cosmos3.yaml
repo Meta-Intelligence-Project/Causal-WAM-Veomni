@@ -38,9 +38,8 @@ source:
     state_mask: mask_action
     target_mask: mask_action
     target_offset: 1
+return_video: true
 sampling:
-  observation_mode: streaming  # Independent of kv_cache; window re-encodes the input window.
-  kv_cache: true  # Policy/IDM teacher forcing and rollout; disable for FD or --task all.
   history: 32
   steps: 20
   shift: 1.0

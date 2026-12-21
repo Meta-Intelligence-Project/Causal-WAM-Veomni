@@ -191,7 +191,7 @@ class InferenceClient:
         return self.infer(dict(reset=True, prompt=prompt, control_mode=self.control_mode, record_video=record_video))
 
     def save_prediction_video(self, path):
-        """Request one whole-sequence VAE decode and save the server-encoded MP4."""
+        """Save the server MP4 assembled from all successful prediction blocks."""
         from pathlib import Path
 
         result = self.infer(dict(finish_video=True))
@@ -419,6 +419,8 @@ def run_episode(device: RobotDevice, client, *, prompt, output=None, video_fps=3
         failure_reason="eef_low_motion" if active_failure is not None else None,
         failure_details=active_failure,
         executed_steps=executed,
+        return_video=client.metadata.get("return_video"),
+        video_decode_mode=client.metadata.get("video_decode_mode"),
         seconds=seconds,
         requests=requests,
         requests_path=str(requests_path) if requests_path is not None else None,

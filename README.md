@@ -1,6 +1,6 @@
 # Causal-WAM-Veomni
 
-基于 VeOmni 的 Causal Cosmos3 视频 / 动作联合训练与推理，支持 FD（动作预测视频）、ID（视频预测动作）和 Policy（联合预测）。默认配置为 Cosmos3-Edge、55D 动作 / 状态接口、Ascend NPU。
+基于 VeOmni 的 Causal Cosmos3 视频 / 动作联合训练与推理。训练支持 FD、ID 和 Policy，推理支持 Policy 与两阶段 IDM。默认配置为 Cosmos3-Edge、55D 动作 / 状态接口、Ascend NPU。
 
 以下命令均在 `Causal-WAM-Veomni/` 根目录执行，`/path/to/...` 需替换为实际路径。
 
@@ -44,6 +44,7 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 Causal-WAM-Veomni/
 ├── tasks/
 │   ├── train_causal_cosmos3.py          # 训练入口、资源路径解析、梯度累积
+│   ├── client_server/                  # 在线推理服务、协议与机器人客户端
 │   └── infer/infer_causal_cosmos3.py    # 单卡推理 CLI
 ├── configs/
 │   ├── dit/causal_cosmos3_edge_action.yaml     # 模型、优化器、并行、训练参数
@@ -60,7 +61,7 @@ Causal-WAM-Veomni/
 │   │   ├── cosmos3_condition/          # VAE 编码、时间步 / 噪声、训练输入准备
 │   │   ├── cosmos3_transformer/        # 主网络、权重加载、参数冻结、loss
 │   │   ├── cosmos3_core/               # Attention、mRoPE、packing、VAE、采样器
-│   │   └── inference.py                # 模型加载、分块生成、rollout、结果导出
+│   │   └── inference/                  # 模型加载、分块生成、rollout、结果导出
 │   └── trainer/causal_cosmos3.py        # 接入 DiTTrainer，训练与定期验证
 ├── scripts/causal_cosmos3/             # 网络校验、旧 Cosmos checkpoint 转换
 └── train.sh                            # 通用 torchrun 启动脚本
@@ -211,19 +212,19 @@ cp outputs/causal_cosmos3_edge/model_assets/config.json \
 
 | 模式 | 行为 |
 | --- | --- |
-| `teacher_forcing` | 每块使用真实历史与状态；`--task all` 分别运行 FD / ID / Policy |
-| `rollout` | 仅用初始图像 / 状态，后续反馈生成像素和预测动作；仅支持 `policy` |
+| `teacher_forcing` | 每块使用真实历史与状态；可选 Policy 或两阶段 IDM |
+| `rollout` | 仅用初始图像 / 状态，后续反馈生成像素和预测动作；支持 Policy 和 IDM |
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0  # 物理卡映射为逻辑 npu:0
 
-# 使用真实历史，预览三种任务
+# 使用真实历史，预览两阶段 IDM
 python tasks/infer/infer_causal_cosmos3.py \
   --config configs/infer/causal_cosmos3.yaml \
   --checkpoint outputs/causal_cosmos3_edge_1000_hf \
-  --mode teacher_forcing --task all --no-kv-cache \
+  --mode teacher_forcing --task inverse_dynamics \
   --dataset /path/to/lerobot_v3 --episode 0 --start 0 --max-actions 64 \
-  --output outputs/teacher_episode0
+  --output outputs/teacher_idm_episode0
 
 # 使用真实历史，预览policy任务, 默认使用 kv-cache
 python tasks/infer/infer_causal_cosmos3.py \
@@ -237,14 +238,14 @@ python tasks/infer/infer_causal_cosmos3.py \
 python tasks/infer/infer_causal_cosmos3.py \
   --config configs/infer/causal_cosmos3.yaml \
   --checkpoint outputs/causal_cosmos3_edge_1000_hf \
-  --mode rollout --task policy --no-kv-cache \
+  --mode rollout --task policy --return-video \
   --dataset /path/to/lerobot_v3 --episode 0 --start 0 --max-actions 366 \
   --output outputs/rollout_episode0
 ```
 
 - 常用覆盖参数：`--steps 20 --history 32 --seed 42 --guidance 1`；`--max-actions` 为动作步数。
 - 初始 NPZ：将 `--dataset ... --episode ... --start ...` 换成 `--input-npz /path/to/initial.npz --fps 30`。内容为物理量 `state[55]`、RGB/HWC uint8 相机图像和非空 prompt；自定义机器人需配置有效通道 mask，详见推理文档。
-- 输出包含 `generated.mp4`、`actions.npz`、`actions.svg`、`run.json`、`blocks.jsonl`；`--task all` 按任务创建子目录。已完成的输出目录不可重复使用。
+- 输出包含 `generated.mp4`、`actions.npz`、`actions.svg`、`run.json`、`blocks.jsonl`；teacher forcing 另存 `ground_truth.mp4`。已完成的输出目录不可重复使用。
 
 ## 6. 详细文档
 

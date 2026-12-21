@@ -43,10 +43,9 @@ reset 和最终预测视频请求不作为动作预测记录写入 `requests.jso
 
 `InferenceClient.reset()` 发送 `reset=True`；服务端的
 [`CausalInferenceSession.reset()`](../../tasks/client_server/server/session.py#L100)
-替换当前 episode 的观测序列，丢弃所有 CFG 分支的文字/历史视频 KV、流式 VAE
-特征、历史 RGB/latent、录像 latent 和进度计数。IDM 单次采样的视频/状态 KV
-仅存在于采样调用中，不跨请求保存。模型权重仍驻留；底层设备内存池也可能保留
-已释放空间。reset 响应确认清理完成，新观测到来后才重新编码、构建 KV。
+调用 Pipeline reset，清理 VAE 编解码特征、各 CFG 分支 KV、latent 游标和累计 RGB。
+新连接获准后先自动 reset 再发送 metadata。出错连接终止，重连时使用新的真实观测。
+`return_video` 控制逐次预览；`finish_video` 读取所有成功块的 RGB 并返回 MP4。
 这不会重置客户端的机器人环境，设备环境的 reset 由调用方负责。
 
 ## 记录与结果
@@ -55,7 +54,7 @@ reset 和最终预测视频请求不作为动作预测记录写入 `requests.jso
 
 - `action_joint.npy` 或 `action_eef.npy`：完整预测块，最后一块可能包含尚未执行的目标。
 - `video.mp4`：初始观测和每个已执行目标后的三视角拼接视频。
-- `prediction.mp4`：服务端生成预览；支持整段 latent 解码，也兼容逐块 RGB 响应。
+- `prediction.mp4`：所有成功块的完整预测 RGB，由服务端在 finish_video 时编码返回。
 - `structured_prompt.json`：服务端首次响应提供的结构化提示。
 - `requests.json`：动作预测请求的边界步数和服务端/客户端耗时。
 

@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: OpenMDW-1.1
-"""Session-owned Observation KV cache for live observations and offline measured replay."""
+"""Pipeline-owned Observation KV cache for live observations and offline measured replay."""
 
 import math
+from contextlib import contextmanager
 from dataclasses import dataclass
 
 import torch
@@ -20,18 +21,13 @@ class LayerKV:
     video_v: torch.Tensor
 
 
-class ObservationKVCache:
-    """Own immutable text/geometry and measured KV, independently of predictions.
-
-    Initialization consumes exactly one real latent and no prediction sample.
-    Updates append complete measured blocks. Each predict call supplies noisy
-    targets, the current measured state and masks without retaining them.
-    """
+class CachedInference:
+    """Maintain measured text/video KV and encode denoising inputs for one CFG branch."""
 
     def __init__(
         self,
         model,
-        initial_latent,
+        frame_shape,
         *,
         text_ids,
         block_size,
@@ -46,12 +42,8 @@ class ObservationKVCache:
         self.check_inference()
         if model.config.action_interface != "shared":
             raise ValueError("Observation KV cache requires shared action projections")
-        if initial_latent.ndim != 4 or initial_latent.shape[1] != 1 or min(initial_latent.shape) < 1:
-            raise ValueError("Online cache initialization requires exactly one real latent [C,1,H,W]")
-        if initial_latent.shape[0] != model.config.latent_channels or not initial_latent.is_floating_point():
-            raise ValueError("Initial latent must have floating-point model latent channels")
-        if initial_latent.device != next(model.parameters()).device:
-            raise ValueError("Initial latent must be on the model device")
+        if len(frame_shape) != 3 or min(frame_shape) < 1 or frame_shape[0] != model.config.latent_channels:
+            raise ValueError("Cache requires model-aligned latent frame geometry [C,H,W]")
         if any(type(value) is not int or value < 1 for value in (block_size, actions_per_block, history)):
             raise ValueError("Cache block size, actions per block and history must be positive integers")
         if actions_per_block % block_size:
@@ -60,7 +52,7 @@ class ObservationKVCache:
             raise ValueError("Cache text IDs must be a nonempty one-dimensional long tensor")
         if attention_backend not in ("dense", "grouped", "npu_tnd"):
             raise ValueError("Unknown cached attention backend")
-        if attention_backend == "npu_tnd" and initial_latent.device.type != "npu":
+        if attention_backend == "npu_tnd" and next(model.parameters()).device.type != "npu":
             raise ValueError("npu_tnd requires an Ascend NPU")
         self.backend = attention_backend
         self.position_options = dict(position_options or {})
@@ -85,62 +77,17 @@ class ObservationKVCache:
         self.conditioning_fps = conditioning_fps
         self.conditioning_fps_action = conditioning_fps_action
         self.dtype = next(model.parameters()).dtype
-        self.device = initial_latent.device
-        self.frame_shape = (initial_latent.shape[0], *initial_latent.shape[2:])
+        self.device = next(model.parameters()).device
+        self.frame_shape = tuple(frame_shape)
         self.patch_size = model.config.patch_size
-        self.grid_height = (initial_latent.shape[2] + self.patch_size - 1) // self.patch_size
-        self.grid_width = (initial_latent.shape[3] + self.patch_size - 1) // self.patch_size
+        self.grid_height = (frame_shape[1] + self.patch_size - 1) // self.patch_size
+        self.grid_width = (frame_shape[2] + self.patch_size - 1) // self.patch_size
         self.patches = self.grid_height * self.grid_width
         self.text_ids = text_ids.detach().cpu().clone()
         self.position_offset = len(self.text_ids) + margin
         self.layers = []
-        self.next_frame = 0
         self.frame_ids = ()
-        self.revision = 0
         self._prefill_text()
-        self._append_clean(
-            patchify_video(initial_latent, self.patch_size).to(self.dtype),
-            self._video_positions(0, 1),
-            (0,),
-        )
-        self.prediction_tables = self._prediction_tables(0)
-
-    def validate_branch(self, model, sample, *, attention_backend, position_options, text_ids, mode="policy"):
-        """Validate current prediction metadata without binding or retaining a sample."""
-        if mode not in ("policy", "inverse_dynamics"):
-            raise ValueError("Observation cache supports policy or inverse_dynamics")
-        if self.model is not model:
-            raise ValueError("A Observation KV cache cannot be reused across models")
-        ids = sample["text_token_ids"] if text_ids is None else text_ids
-        if (
-            self.backend != attention_backend
-            or self.position_options != dict(position_options or {})
-            or not torch.equal(self.text_ids, ids.detach().cpu())
-        ):
-            raise ValueError("A Observation KV cache requires unchanged text, position options and attention backend")
-        video = sample["video_latents"]
-        expected_shape = (self.frame_shape[0], 1 + self.block_size, *self.frame_shape[1:])
-        expected_action_frames = tuple(
-            1 + i // (self.actions_per_block // self.block_size) for i in range(self.actions_per_block)
-        )
-        if (
-            sample.get("mode") != mode
-            or list(sample["condition_frame_indexes_vision"])
-            != (list(range(1 + self.block_size)) if mode == "inverse_dynamics" else [0])
-            or len(sample["condition_frame_indexes_action"])
-            or tuple(video.shape) != expected_shape
-            or video.device != self.device
-            or sample["block_size"] != self.block_size
-            or sample["history_blocks"] != self.history
-            or sample["conditioning_fps"] != self.conditioning_fps
-            or sample["conditioning_fps_action"] != self.conditioning_fps_action
-            or tuple(int(frame) for frame in sample["action_frame_ids"]) != expected_action_frames
-            or list(sample["state_latent_indexes"]) != [0]
-            or sample.get("cache_revision") != self.revision
-        ):
-            raise ValueError(
-                "Observation KV cache prediction requires matching geometry, task conditions and current revision"
-            )
 
     def check_inference(self):
         """Validate the shared execution contract for history and condition caches."""
@@ -189,109 +136,79 @@ class ObservationKVCache:
             staged.append(LayerKV(cross_k.detach().clone(), v.detach().clone(), k[:0].clone(), v[:0].clone()))
         self.layers = staged
 
-    def _append_clean(self, tokens, positions, frame_ids):
-        """Jointly prefill one measured block, then atomically commit all layers."""
-        self.check_inference()
-        zeros = torch.zeros(len(tokens), device=tokens.device)
-        gen = self.model.proj_in(tokens) + self.model.time_embedder(zeros)
-        tables = self._tables(positions)
+    def _prefill_video(self, gen, tables, *, max_tokens=None):
+        """Build the video KV for history plus one clean block without committing it."""
         staged = []
-        keep = self.history * self.patches
         for layer, entry in zip(self.model.layers, self.layers, strict=True):
             attn = layer.self_attn
             q, k, v = attn.project_generation(layer.input_layernorm_moe_gen(gen), tables)
-            keys = torch.cat((entry.text_k, entry.video_k, k))
-            values = torch.cat((entry.text_v, entry.video_v, v))
+            video_k = torch.cat((entry.video_k, k))
+            video_v = torch.cat((entry.video_v, v))
+            keys = torch.cat((entry.text_k, video_k))
+            values = torch.cat((entry.text_v, video_v))
             gen = gen + attn.to_add_out(self.attend(q, keys, values).flatten(1))
             gen = gen + layer.mlp_moe_gen(layer.post_attention_layernorm_moe_gen(gen))
-            staged.append(
-                LayerKV(
-                    entry.text_k,
-                    entry.text_v,
-                    torch.cat((entry.video_k, k))[-keep:].detach().clone(),
-                    torch.cat((entry.video_v, v))[-keep:].detach().clone(),
-                )
-            )
-        # No partial layer updates survive a failed prefill.
-        self.layers = staged
-        self.frame_ids = (*self.frame_ids, *frame_ids)[-self.history :]
-        self.next_frame = frame_ids[-1] + 1
+            if max_tokens is not None and len(video_k) > max_tokens:
+                video_k = video_k[-max_tokens:].clone()
+                video_v = video_v[-max_tokens:].clone()
+            staged.append(LayerKV(entry.text_k, entry.text_v, video_k, video_v))
+        return staged
 
-    def predict(self, video, action, state, timestep, *, action_mask, state_mask, revision):
-        """Predict velocities for explicit current targets; measured history is read-only."""
-        self.check_inference()
-        if revision != self.revision:
-            raise ValueError("Observation KV cache prediction requires the current revision")
-        expected_shape = (self.frame_shape[0], self.block_size, *self.frame_shape[1:])
-        if tuple(video.shape) != expected_shape or video.device != self.device:
-            raise ValueError("Prediction video must contain only the current noisy block on the model device")
-        if (
-            tuple(action.shape) != (self.actions_per_block, self.model.config.action_dim)
-            or action.device != self.device
-        ):
-            raise ValueError("Prediction action must match the configured block and model device")
-        if tuple(state.shape) != (1, self.model.config.state_dim):
-            raise ValueError("Prediction requires one current measured state")
-        for mask, width in ((action_mask, action.shape[1]), (state_mask, state.shape[1])):
-            if mask.dtype != torch.bool or tuple(mask.shape) != (width,):
-                raise ValueError("Prediction masks must be one-dimensional boolean valid-feature masks")
-        model = self.model
-        action_mask, state_mask = action_mask.to(self.device), state_mask.to(self.device)
-        vt = patchify_video(video, self.patch_size).to(self.dtype)
-        at = action.to(self.dtype).masked_fill(~action_mask, 0)
+    def _video_tokens(self, video, time_embed=None):
+        patches = patchify_video(video, self.patch_size).to(self.dtype)
+        if time_embed is None:
+            time_embed = self.model.time_embedder(torch.zeros(len(patches), device=self.device))
+        return self.model.proj_in(patches) + time_embed
+
+    def _action_tokens(self, action, action_mask, time_embed):
+        action = action.to(self.dtype).masked_fill(~action_mask, 0)
+        return self.model.action_proj_in(action) + self.model.action_modality_embed + time_embed
+
+    def _state_token(self, state, state_mask):
         st = state.to(device=self.device, dtype=self.dtype).masked_fill(~state_mask, 0)
-        tv = timestep.float().expand(len(vt))
-        ta = timestep.float().expand(len(at))
-        gv = model.proj_in(vt) + model.time_embedder(tv * model.config.timestep_scale)
-        ga = (
-            model.action_proj_in(at)
-            + model.action_modality_embed
-            + model.time_embedder(ta * model.config.timestep_scale)
+        return (
+            self.model.state_proj_in(st)
+            + self.model.state_modality_embed
+            + self.model.time_embedder(torch.zeros(1, device=self.device))
         )
-        gs = (
-            model.state_proj_in(st)
-            + model.state_modality_embed
-            + model.time_embedder(torch.zeros(1, device=video.device))
-        )
-        gen = torch.cat((gv, ga, gs))
-        tables = self.prediction_tables
-        for layer, entry in zip(model.layers, self.layers, strict=True):
+
+    def _denoise_tokens(self, targets, tables, *, state_token=None):
+        gen = targets if state_token is None else torch.cat((targets, state_token))
+        for layer, entry in zip(self.model.layers, self.layers, strict=True):
             attn = layer.self_attn
             q, k, v = attn.project_generation(layer.input_layernorm_moe_gen(gen), tables)
-            # Preserve packed key order: text, clean history, video, action, state.
-            target = self.attend(
-                q[:-1], torch.cat((entry.text_k, entry.video_k, k)), torch.cat((entry.text_v, entry.video_v, v))
+            output = self.attend(
+                q[: len(targets)],
+                torch.cat((entry.text_k, entry.video_k, k)),
+                torch.cat((entry.text_v, entry.video_v, v)),
             )
-            state = self.attend(q[-1:], torch.cat((entry.text_k, k[-1:])), torch.cat((entry.text_v, v[-1:])))
-            gen = gen + attn.to_add_out(torch.cat((target, state)).flatten(1))
+            if state_token is not None:
+                state_out = self.attend(q[-1:], torch.cat((entry.text_k, k[-1:])), torch.cat((entry.text_v, v[-1:])))
+                output = torch.cat((output, state_out))
+            gen = gen + attn.to_add_out(output.flatten(1))
             gen = gen + layer.mlp_moe_gen(layer.post_attention_layernorm_moe_gen(gen))
-        gen = model.norm_moe_gen(gen)
-        pred_v = unpatchify_video(model.proj_out(gen[: len(vt)]), video.shape, self.patch_size)
-        pred_a = model.action_proj_out(gen[len(vt) : -1]).masked_fill(~action_mask, 0)
-        return pred_v, pred_a
+        return self.model.norm_moe_gen(gen[: len(targets)])
 
-    def update(self, measured, *, revision):
-        """Append one new complete real latent block, independently of prediction inputs."""
+    def update(self, measured, *, start_frame):
+        """Append a real observation at its absolute position, with bounded eviction."""
         self.check_inference()
-        if type(revision) is not int or revision != self.revision + 1:
-            raise ValueError("Online cache revisions must advance by one")
-        expected_shape = (self.frame_shape[0], self.block_size, *self.frame_shape[1:])
+        expected = self.frame_ids[-1] + 1 if self.frame_ids else 0
+        count = self.block_size if expected else 1
+        if type(start_frame) is not int or start_frame != expected:
+            raise ValueError(f"Expected measured start_frame={expected}, got {start_frame!r}")
         if (
-            tuple(measured.shape) != expected_shape
+            tuple(measured.shape) != (self.frame_shape[0], count, *self.frame_shape[1:])
             or measured.device != self.device
             or not measured.is_floating_point()
         ):
-            raise ValueError("Online cache requires a complete measured latent block on the model device")
-        # Prepare metadata first; a failed prefill leaves tables, revision and all layers unchanged.
-        tables = self._prediction_tables(revision)
-        first = self.next_frame
-        self._append_clean(
-            patchify_video(measured, self.patch_size).to(self.dtype),
-            self._video_positions(first, self.block_size),
-            tuple(range(first, first + self.block_size)),
+            raise ValueError("Measured latent block differs from the bound cache geometry")
+        tables = self._tables(self._video_positions(start_frame, count))
+        self.layers = self._prefill_video(
+            self._video_tokens(measured),
+            tables,
+            max_tokens=self.history * self.patches,
         )
-        self.prediction_tables = tables
-        self.revision = revision
+        self.frame_ids = (*self.frame_ids, *range(start_frame, start_frame + count))[-self.history :]
 
     def _video_positions(self, start, count):
         """Use the full-pack FP32 mRoPE arithmetic for absolute latent indexes."""
@@ -304,14 +221,15 @@ class ObservationKVCache:
                 fps=self.conditioning_fps,
                 base_fps=self.base_fps,
                 temporal_compression_factor=self.temporal_compression,
+                base_temporal_compression_factor=self.temporal_compression,
                 start_frame_offset=start,
             )
         return positions.to(self.device)
 
-    def _prediction_tables(self, revision):
-        """Build target video/action/state RoPE tables once per observation revision."""
-        video = self._video_positions(1 + revision * self.block_size, self.block_size)
-        state = self._video_positions(revision * self.block_size, 1)[:, :1]
+    def prediction_tables(self, start_frame):
+        """Build target video/action/state RoPE tables once per target range."""
+        video = self._video_positions(start_frame, self.block_size)
+        state = self._video_positions(start_frame - 1, 1)[:, :1]
         with torch.device("cpu"):
             action, _ = mrope.get_3d_mrope_ids_vae_tokens(
                 self.actions_per_block,
@@ -322,75 +240,79 @@ class ObservationKVCache:
                 base_fps=self.base_fps,
                 temporal_compression_factor=1,
                 base_temporal_compression_factor=self.temporal_compression,
-                start_frame_offset=1 + revision * self.actions_per_block,
+                start_frame_offset=1 + (start_frame - 1) * (self.actions_per_block // self.block_size),
             )
         return self._tables(torch.cat((video, action.to(self.device), state), dim=1))
 
 
-class IDMBlockKVCache:
-    """One immutable IDM sampling pass, borrowing an episode's text/history.
+class CachedPolicyInference(CachedInference):
+    """Denoise video and actions jointly, conditioned on the current state."""
 
-    Condition video reads text, clean history, itself and state (Scheme B).
-    State reads text and itself. Neither reads target actions, so their layer
-    K/V can be prefetched once. These condition K/V are NOT clean-history K/V:
-    they depend on the current state and must never be appended with update().
-    """
-
-    def __init__(self, history, sample):
-        history.check_inference()
-        self.history, self.revision = history, history.revision
-        model = history.model
-        self.action_mask = sample["action_mask"].detach().clone()
-        vt = patchify_video(sample["video_latents"][:, 1:], history.patch_size).to(history.dtype)
-        st = (
-            sample["states"].to(history.device, history.dtype).masked_fill(~sample["state_mask"].to(history.device), 0)
+    def predict_video_action(self, video, action, timestep, *, state, state_mask, action_mask, tables):
+        self.check_inference()
+        if not self.frame_ids:
+            raise RuntimeError("Joint prediction requires measured history")
+        time_embed = self.model.time_embedder((timestep.float() * self.model.config.timestep_scale).reshape(1))
+        video_tokens = self._video_tokens(video, time_embed)
+        action_tokens = self._action_tokens(action, action_mask, time_embed)
+        output = self._denoise_tokens(
+            torch.cat((video_tokens, action_tokens)), tables, state_token=self._state_token(state, state_mask)
         )
-        if tuple(st.shape) != (1, model.config.state_dim):
-            raise ValueError("IDM prefill requires one current state")
-        self.layers = []
-        zeros = torch.zeros(len(vt), device=history.device)
-        video = model.proj_in(vt) + model.time_embedder(zeros)
-        state = model.state_proj_in(st) + model.state_modality_embed + model.time_embedder(zeros[:1])
-        gen = torch.cat((video, state))
-        tables = tuple(torch.cat((table[: len(vt)], table[-1:])) for table in history.prediction_tables)
-        self.action_tables = tuple(table[len(vt) : -1] for table in history.prediction_tables)
-        for layer, entry in zip(model.layers, history.layers, strict=True):
-            attn = layer.self_attn
-            q, k, v = attn.project_generation(layer.input_layernorm_moe_gen(gen), tables)
-            self.layers.append((k.detach().clone(), v.detach().clone()))
-            video_out = history.attend(
-                q[:-1], torch.cat((entry.text_k, entry.video_k, k)), torch.cat((entry.text_v, entry.video_v, v))
-            )
-            state_out = history.attend(q[-1:], torch.cat((entry.text_k, k[-1:])), torch.cat((entry.text_v, v[-1:])))
-            gen = gen + attn.to_add_out(torch.cat((video_out, state_out)).flatten(1))
-            gen = gen + layer.mlp_moe_gen(layer.post_attention_layernorm_moe_gen(gen))
+        video_output, action_output = output.split((len(video_tokens), len(action_tokens)))
+        return (
+            unpatchify_video(self.model.proj_out(video_output), video.shape, self.patch_size),
+            self.model.action_proj_out(action_output).masked_fill(~action_mask, 0),
+        )
 
-    def predict(self, action, timestep):
-        """Only noisy actions change within this pass; all conditions are bound."""
-        history = self.history
-        history.check_inference()
-        if history.revision != self.revision:
-            raise ValueError("IDM condition cache expired after history advanced")
-        model = history.model
-        if (
-            tuple(action.shape) != (history.actions_per_block, model.config.action_dim)
-            or action.device != history.device
-        ):
-            raise ValueError("IDM action must match the block shape and model device")
-        action_mask = self.action_mask.to(history.device)
-        action = action.to(history.dtype).masked_fill(~action_mask, 0)
+
+class CachedIDMInference(CachedInference):
+    """Denoise video first, then condition action denoising on its temporary KV."""
+
+    _condition = None
+
+    def predict_video(self, video, timestep, *, tables):
+        self.check_inference()
+        if not self.frame_ids or self._condition is not None:
+            raise RuntimeError("Video prediction requires measured history and no temporary suffix")
+        time_embed = self.model.time_embedder((timestep.float() * self.model.config.timestep_scale).reshape(1))
+        tokens = self._video_tokens(video, time_embed)
+        video_tables = tuple(table[: len(tokens)] for table in tables)
+        output = self._denoise_tokens(tokens, video_tables)
+        return unpatchify_video(self.model.proj_out(output), video.shape, self.patch_size)
+
+    def update(self, measured, *, start_frame):
+        if self._condition is not None:
+            raise ValueError("Cannot update measured history with a temporary video suffix")
+        super().update(measured, start_frame=start_frame)
+
+    @contextmanager
+    def temporary_video(self, video_latents, tables, start_frame):
+        """Prefill the generated video alone and restore the measured prefix on exit."""
+        self.check_inference()
+        if self._condition is not None or not self.frame_ids or start_frame != self.frame_ids[-1] + 1:
+            raise RuntimeError("Temporary video requires the current observed prefix")
+        tokens = self._video_tokens(video_latents)
+        video_tables = tuple(table[: len(tokens)] for table in tables)
+        action_state_tables = tuple(table[len(tokens) :] for table in tables)
+        original = self.layers
+        try:
+            self.layers = self._prefill_video(tokens, video_tables)
+            self._condition = start_frame, action_state_tables
+            yield
+        finally:
+            self.layers = original
+            self._condition = None
+
+    def has_temporary_video(self, start_frame):
+        return self._condition is not None and self._condition[0] == start_frame
+
+    def predict_action(self, action, timestep, *, state, state_mask, start_frame, action_mask):
+        self.check_inference()
+        if not self.has_temporary_video(start_frame):
+            raise RuntimeError("Action prediction requires the current temporary video suffix")
+        _, tables = self._condition
+        model = self.model
         times = timestep.float().expand(len(action)) * model.config.timestep_scale
-        gen = model.action_proj_in(action) + model.action_modality_embed + model.time_embedder(times)
-        for layer, entry, (fixed_k, fixed_v) in zip(model.layers, history.layers, self.layers, strict=True):
-            attn = layer.self_attn
-            q, k, v = attn.project_generation(layer.input_layernorm_moe_gen(gen), self.action_tables)
-            # Full-pack order: text, clean history, condition video, noisy action, state.
-            keys = torch.cat((entry.text_k, entry.video_k, fixed_k[:-1], k, fixed_k[-1:]))
-            values = torch.cat((entry.text_v, entry.video_v, fixed_v[:-1], v, fixed_v[-1:]))
-            gen = gen + attn.to_add_out(history.attend(q, keys, values).flatten(1))
-            gen = gen + layer.mlp_moe_gen(layer.post_attention_layernorm_moe_gen(gen))
-        return model.action_proj_out(model.norm_moe_gen(gen)).masked_fill(~action_mask, 0)
-
-
-# Compatibility for callers of the former online-Policy-only API.
-OnlinePolicyKVCache = ObservationKVCache
+        targets = self._action_tokens(action, action_mask, model.time_embedder(times))
+        output = self._denoise_tokens(targets, tables, state_token=self._state_token(state, state_mask))
+        return model.action_proj_out(output).masked_fill(~action_mask, 0)

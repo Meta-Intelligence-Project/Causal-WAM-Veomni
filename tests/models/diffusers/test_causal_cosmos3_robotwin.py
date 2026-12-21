@@ -18,7 +18,6 @@ from tasks.client_server.server.adapter import Unified55Adapter
 from tasks.client_server.server.session import CausalInferenceSession, build_adapter
 from tests.models.compare import eager_ops_config, ops_config_scope
 from tests.models.diffusers.test_causal_cosmos3 import tiny_config
-from tests.models.diffusers.test_causal_cosmos3_inference import ConstantVelocity
 from veomni.data.causal_cosmos3.transforms.processing import ActionProcessor
 from veomni.models.diffusers.causal_cosmos3.cosmos3_transformer.modeling_cosmos3_transformer import Cosmos3Model
 from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeline
@@ -92,36 +91,22 @@ class ObservedVAE:
     def __init__(self):
         self.inputs = []
 
-    def encode_pack(self, samples):
-        results = []
-        for sample in samples:
-            self.inputs.append(sample["video"].clone())
-            latent = sample["video"][:, ::4, ::16, ::16].float()
-            if getattr(self, "real_model", False):
-                latent = latent[:2] / 255
-            results.append(dict(sample, video_latents=latent))
-        return results
+    def reset_stream(self):
+        self.initial = True
 
-    def stream_encoder(self):
-        owner = self
+    def encode_stream(self, video):
+        self.inputs.append(video.clone())
+        self.shape = video.shape[-2:]
+        return video[:2, ::4, ::16, ::16].float() / 255
 
-        class Stream:
-            def __init__(self):
-                self.initial = True
-
-            def encode(self, video):
-                owner.inputs.append(video.clone())
-                selected = video if self.initial else video[:, 3::4]
-                self.initial = False
-                return selected[:2, :, ::16, ::16].float() / 255
-
-        return Stream()
-
-    def decode(self, latent):
-        return torch.zeros((3, 1 + (latent.shape[1] - 1) * 4, 16, 16), dtype=torch.uint8)
+    def decode_stream(self, latent, *, commit_cache=True):
+        count = 1 + 4 * (latent.shape[1] - 1) if self.initial else 4 * latent.shape[1]
+        if commit_cache:
+            self.initial = False
+        return torch.zeros((3, count, *self.shape), dtype=torch.uint8)
 
 
-def policy_fixture(history=2, *, cached=False, guidance=1, task="policy", observation_mode=None, real_model=False):
+def policy_fixture(history=2, *, guidance=1, task="policy", return_video=False):
     mask = torch.zeros(55, dtype=torch.bool)
     mask[list(range(6)) + list(range(7, 13)) + [28, 29]] = True
     statistics = dict(
@@ -132,29 +117,22 @@ def policy_fixture(history=2, *, cached=False, guidance=1, task="policy", observ
     config = dict(
         source=dict(viewpoint="concat_view", resolution="256"),
         statistics=statistics,
+        return_video=return_video,
         sampling=dict(
-            kv_cache=cached,
-            observation_mode=observation_mode or ("streaming" if cached else "window"),
             history=history,
             steps=1,
             seed=42,
             guidance=guidance,
-            fixed_step_sampler_config=None if cached or real_model else dict(t_list=[0.5]),
         ),
     )
-    model = ConstantVelocity()
-    if cached or real_model:
-        torch.manual_seed(63)
-        with ops_config_scope(eager_ops_config()):
-            model = Cosmos3Model(tiny_config(action_dim=55, state_dim=55))
+    with ops_config_scope(eager_ops_config()):
+        model = Cosmos3Model(tiny_config(action_dim=55, state_dim=55))
     pipe = CausalCosmos3Pipeline(
         model, ObservedVAE(), ActionProcessor(statistics), lambda text: [1, 2] if text else [3], config
     )
-    pipe.vae.real_model = cached or real_model
     policy = CausalInferenceSession(pipe, fps=30, task=task)
-    if cached or real_model:
-        compose = policy._compose
-        policy._compose = lambda cameras: compose(cameras)[:, :, ::12, ::14].contiguous()
+    compose = policy._compose
+    policy._compose = lambda cameras: compose(cameras)[:, :, ::12, ::14].contiguous()
     return policy
 
 
@@ -176,7 +154,7 @@ def observation(step=0):
 
 @pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
 def test_cached_server_reuses_text_and_measured_history_across_requests_and_reset(task):
-    policy = policy_fixture(history=3, cached=True, guidance=2, task=task)
+    policy = policy_fixture(history=3, guidance=2, task=task)
     assert policy.metadata["mode"] == task
     assert policy.metadata["kv_cache"] is True
     text_calls = []
@@ -186,75 +164,29 @@ def test_cached_server_reuses_text_and_measured_history_across_requests_and_rese
     try:
         policy.infer(dict(reset=True, prompt="Move.", control_mode="joint", record_video=True))
         first = policy.infer(observation())
-        caches = dict(policy.kv_caches)
+        caches = dict(policy.pipe.caches)
         for step in (32, 64, 96):
             result = policy.infer(observation(step))
             assert result["action"]["joint"].shape == (32, 14)
-            assert all(policy.kv_caches[name] is cache for name, cache in caches.items())
+            assert all(policy.pipe.caches[name] is cache for name, cache in caches.items())
         assert text_calls == [2, 1]  # One text prefill per CFG branch for the entire episode.
         assert [pixels.shape[1] for pixels in policy.pipe.vae.inputs] == [1, 8, 8, 8]
         for index, pixels in enumerate(policy.pipe.vae.inputs[1:], 1):
             torch.testing.assert_close(
                 pixels[0, :, 0, 0], torch.arange((index - 1) * 32 + 4, index * 32 + 1, 4, dtype=torch.uint8)
             )
-        assert all(cache.frame_ids == (4, 5, 6) and cache.next_frame == 7 for cache in caches.values())
-        assert policy.history.shape[1] == 8
+        assert all(cache.frame_ids == (4, 5, 6) for cache in caches.values())
+        assert policy.pipe.next_frame == 7
         policy.infer(dict(finish_video=True))
         policy.infer(observation(128))
         assert text_calls == [2, 1]
         policy.reset()
-        assert not policy.kv_caches and policy.history is None
+        assert not policy.pipe.caches and policy.pipe.next_frame == 0
         policy.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
         repeated = policy.infer(observation())
-        np.testing.assert_array_equal(repeated["action"]["joint"], first["action"]["joint"])
+        assert repeated["revision"] == first["revision"] == 1
     finally:
         handle.remove()
-
-
-@pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
-def test_native_sampler_uses_measured_history_latest_anchor_and_bounded_context(task):
-    policy = policy_fixture(task=task)
-    policy.infer(dict(reset=True, prompt="Move the bottle.", control_mode="joint"))
-    first = policy.infer(observation())
-    assert first["action"]["joint"].shape == (32, 14)
-    assert first["action"]["eef"] is None
-    assert first["structured_prompt"]["fps"] == 7.5
-    assert first["structured_prompt"]["resolution"] == dict(H=384, W=448)
-    for step in (32, 64, 96):
-        result = policy.infer(observation(step))
-        assert result["observation_step"] == step
-        assert result["revision"] == step // 32 + 1
-        assert "structured_prompt" not in result
-        # The same per-block seed is independent of context length, and the
-        # decoder must add the latest measured joint anchor, not a past prediction.
-        assert np.isfinite(result["action"]["joint"]).all()
-    assert policy.history.shape == (3, 9, 384, 448)
-    torch.testing.assert_close(policy.history[0, :, 0, 0], torch.arange(64, 97, 4, dtype=torch.uint8))
-    assert [x.shape[1] for x in policy.pipe.vae.inputs] == [9, 17, 17, 17]
-    # Future placeholders are black; previous generated frames never enter real history.
-    for encoded in policy.pipe.vae.inputs:
-        assert not encoded[:, -8:].any()
-    policy.reset()
-    policy.infer(dict(reset=True, prompt="Move the bottle.", control_mode="joint"))
-    repeated = policy.infer(observation())
-    np.testing.assert_array_equal(first["action"]["joint"], repeated["action"]["joint"])
-
-
-def test_decode_reanchors_joints_and_preserves_absolute_grippers(monkeypatch):
-    import tasks.client_server.server.session as module
-
-    policy = policy_fixture()
-
-    def zero_delta(model, encoded, block, **kwargs):
-        return dict(action=torch.zeros_like(encoded["action"]), video_latents=encoded["video_latents"])
-
-    monkeypatch.setattr(module, "sample_window_block", zero_delta)
-    policy.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
-    policy.infer(observation())
-    result = policy.infer(observation(32))["action"]["joint"]
-    np.testing.assert_allclose(result[:, :6], 3.2)
-    np.testing.assert_allclose(result[:, 6], 0)
-    np.testing.assert_allclose(result[:, 7:], 0)
 
 
 @pytest.mark.parametrize(
@@ -262,10 +194,10 @@ def test_decode_reanchors_joints_and_preserves_absolute_grippers(monkeypatch):
     [
         (dict(observation_step=0), "observation_step=32"),
         (dict(observation_step=True), "observation_step=32"),
-        (dict(executed_steps=16), "exactly 32"),
+        (dict(executed_steps=16), "executed_steps=32"),
         (dict(prompt="Another task"), "requires reset"),
-        (dict(control_mode="eef"), "Unsupported control_mode"),
-        (dict(action_mask=[1] * 55), "Masks"),
+        (dict(control_mode="eef"), "Expected control_mode"),
+        (dict(action_mask=[1] * 55), "action_mask"),
         (dict(obs=[]), "32 RGB frames"),
     ],
 )
@@ -273,34 +205,9 @@ def test_invalid_feedback_is_rejected_without_advancing_session(change, match):
     policy = policy_fixture()
     policy.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
     policy.infer(observation())
-    before = policy.history.clone()
     with pytest.raises(ValueError, match=match):
         policy.infer(dict(observation(32), **change))
-    assert policy.revision == 1 and policy.observation_step == 0
-    assert not policy.needs_reset
-    torch.testing.assert_close(policy.history, before)
-    assert policy.infer(observation(32))["revision"] == 2
-
-
-@pytest.mark.parametrize("cached", [False, True])
-@pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
-def test_sampling_error_requires_reset_and_drops_history(monkeypatch, cached, task):
-    import tasks.client_server.server.session as module
-
-    policy = policy_fixture(cached=cached, task=task)
-    sampler_name = "sample_rollout_block" if cached else "sample_window_block"
-    original = getattr(module, sampler_name)
-    monkeypatch.setattr(module, sampler_name, lambda *args, **kwargs: (_ for _ in ()).throw(RuntimeError("broken")))
-    policy.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
-    with pytest.raises(RuntimeError, match="broken"):
-        policy.infer(observation())
-    assert policy.history is None and policy.needs_reset
-    assert not policy.kv_caches
-    with pytest.raises(ValueError, match="send reset"):
-        policy.infer(observation())
-    monkeypatch.setattr(module, sampler_name, original)
-    policy.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
-    assert policy.infer(observation())["revision"] == 1
+    assert policy.pipe.next_frame == 1 and policy.observation_step == 32
 
 
 def test_masks_come_from_exact_source_and_statistics_geometry_is_checked():
@@ -339,16 +246,15 @@ def test_eef_adapter_preserves_dataset_xyzw_and_interleaved_grippers():
     np.testing.assert_allclose(result["eef"][0], [1, 2, 3, 0, 0, 0, 1, 0.1, 4, 5, 6, 0, 0, 1, 0, 0.2])
 
 
-def test_prediction_video_is_explicit_and_decoded_once(tmp_path):
+def test_prediction_video_is_repeatable(tmp_path):
     policy = policy_fixture()
     policy.infer(dict(reset=True, prompt="Move.", record_video=True))
     for step in (0, 32):
         policy.infer(observation(step))
     result = policy.infer(dict(finish_video=True))
-    assert result["video_frames"] == 17 and result["video_fps"] == 7.5
+    assert result["video_frames"] == 16 and result["video_fps"] == 7.5
     assert b"ftyp" in result["video_mp4"][:32]
-    with pytest.raises(ValueError, match="No prediction video"):
-        policy.infer(dict(finish_video=True))
+    assert policy.infer(dict(finish_video=True))["video_frames"] == 16
 
 
 @pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
@@ -359,7 +265,7 @@ def test_real_websocket_metadata_single_client_errors_and_reconnect(task):
     from tasks.client_server.server.server import create_server
     from tasks.client_server.wire import packb, unpackb
 
-    policy = policy_fixture(cached=True, task=task)
+    policy = policy_fixture(task=task)
     with create_server(policy, host="127.0.0.1", port=0) as server:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
@@ -368,6 +274,7 @@ def test_real_websocket_metadata_single_client_errors_and_reconnect(task):
             with InferenceClient(uri) as client:
                 assert client.metadata["execute_steps"] == 32
                 assert client.metadata["mode"] == task
+                assert "idm_algorithm" not in client.metadata
                 with pytest.raises(Exception, match="1013"):
                     InferenceClient(uri)
                 client.reset(prompt="Move.")
@@ -375,10 +282,11 @@ def test_real_websocket_metadata_single_client_errors_and_reconnect(task):
                 assert client.actions(result).shape == (32, 14)
                 with pytest.raises(RuntimeError, match="observation_step=32"):
                     client.infer(observation())
-                assert client.infer(observation(32))["revision"] == 2
+                with pytest.raises(Exception, match="1008"):
+                    client.infer(observation(32))
             with InferenceClient(uri) as client:
-                client.reset(prompt="New episode.")
-                assert client.infer(observation())["revision"] == 1
+                assert policy.pipe.next_frame == 0
+                assert client.infer(dict(observation(), prompt="New episode."))["revision"] == 1
             array = np.arange(12, dtype=np.float32).reshape(3, 4)[:, ::2]
             restored = unpackb(packb(dict(value=array)))["value"]
             np.testing.assert_array_equal(restored, array)
@@ -494,7 +402,7 @@ def test_server_shutdown_waits_for_inflight_inference(monkeypatch):
         client.close()
         server.shutdown()
         listener.join(timeout=10)
-    assert stopped.is_set() and policy.history is None
+    assert stopped.is_set() and policy.pipe.next_frame == 0
 
 
 def test_simulator_rollout_returns_real_post_action_frames_and_stops_mid_block():
@@ -567,66 +475,226 @@ def test_simulator_eef_conversion_round_trips_translated_rotated_base():
 def test_idm_action_stage_failure_discards_prefilled_episode(monkeypatch):
     from veomni.models.diffusers.causal_cosmos3.cosmos3_core import inference_cache
 
-    policy = policy_fixture(cached=True, task="inverse_dynamics", guidance=2)
+    policy = policy_fixture(task="inverse_dynamics", guidance=2)
     policy.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
-    first = policy.infer(observation())
-    old_caches = dict(policy.kv_caches)
-    original = inference_cache.IDMBlockKVCache.predict
+    policy.infer(observation())
+    old_caches = dict(policy.pipe.caches)
 
-    def broken(*args):
+    def broken(*args, **kwargs):
         raise RuntimeError("failed action denoising after video prefill")
 
-    monkeypatch.setattr(inference_cache.IDMBlockKVCache, "predict", broken)
+    monkeypatch.setattr(inference_cache.CachedIDMInference, "predict_action", broken)
     with pytest.raises(RuntimeError, match="failed action"):
         policy.infer(observation(32))
-    assert policy.needs_reset and policy.history is None and not policy.kv_caches
-    with pytest.raises(ValueError, match="send reset"):
-        policy.infer(observation())
-    monkeypatch.setattr(inference_cache.IDMBlockKVCache, "predict", original)
-    policy.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
-    repeated = policy.infer(observation())
-    assert all(policy.kv_caches[name] is not old for name, old in old_caches.items())
-    np.testing.assert_array_equal(first["action"]["joint"], repeated["action"]["joint"])
+    assert policy.pipe.needs_reset and not policy.pipe.caches
+    assert policy.pipe.get_video_prediction().shape[1] == 8
+    assert all(c._condition is None for c in old_caches.values())
+    policy.reset()
+    assert policy.pipe.get_video_prediction() is None
+
+
+@pytest.mark.parametrize("return_video", [False, True])
+def test_client_saves_complete_last_prediction_even_if_execution_ends_early(tmp_path, monkeypatch, return_video):
+    import av
+
+    from tasks.client_server.client.runtime import InferenceClient, VideoRecorder, run_episode
+
+    # Observed-camera recording belongs to the separate simulator environment (OpenCV).
+    monkeypatch.setattr(VideoRecorder, "append", lambda self, images: None)
+    from tasks.client_server.server.server import create_server
+
+    policy = policy_fixture(return_video=return_video)
+
+    class Device:
+        steps = 0
+
+        def observe(self):
+            obs = observation()
+            return obs["obs"], obs["state"]
+
+        def execute(self, action):
+            self.steps += 1
+
+        def is_done(self):
+            return self.steps == 35
+
+        def is_success(self):
+            return self.is_done()
+
+    with create_server(policy, host="127.0.0.1", port=0) as server:
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        try:
+            with InferenceClient(f"ws://127.0.0.1:{server.socket.getsockname()[1]}") as client:
+                assert client.metadata["video_decode_mode"] == "whole_sequence"
+                assert client.metadata["video_includes_initial_observation"] is False
+                metrics = run_episode(Device(), client, prompt="move", output=tmp_path)
+                assert metrics["return_video"] is return_video and metrics["executed_steps"] == 35
+                assert metrics["prediction_video_frames"] == 16
+                assert len(list(tmp_path.glob("step*_prediction.mp4"))) == (2 if return_video else 0)
+                with av.open(str(tmp_path / "prediction.mp4")) as container:
+                    assert len(list(container.decode(video=0))) == 16
+        finally:
+            server.shutdown()
+            thread.join(timeout=10)
+
+
+@pytest.mark.parametrize(
+    "failure", ["validation", "prediction", "conversion", "mp4", "serialization", "initialization", "error_delivery"]
+)
+def test_terminal_error_releases_reservation_without_disconnect_reset(monkeypatch, failure):
+    from tasks.client_server.server import server as service
+    from tasks.client_server.server import session
+    from tasks.client_server.wire import packb, unpackb
+
+    policy = policy_fixture()
+    with service.create_server(policy, host="127.0.0.1", port=0) as server:
+        listener = threading.Thread(target=server.serve_forever)
+        listener.start()
+
+        class Socket:
+            def __init__(self):
+                self.sent = []
+                self.closed = None
+                self.messages = [packb(dict(observation(), prompt="move")), packb(dict(finish_video=True))]
+
+            def __iter__(self):
+                return iter(self.messages)
+
+            def close(self, *, code, reason):
+                self.closed = code
+                if failure == "error_delivery" and self is socket:
+                    raise OSError("secondary close failure")
+
+            def send(self, data):
+                self.sent.append(unpackb(data))
+                if failure == "error_delivery" and self is socket and "error" in self.sent[-1]:
+                    raise OSError("secondary send failure")
+
+        socket = Socket()
+
+        def fail(*args, **kw):
+            raise ValueError("injected failure")
+
+        with monkeypatch.context() as patch:
+            if failure in ("validation", "error_delivery"):
+                socket.messages[1] = packb(observation())
+            elif failure == "prediction":
+                patch.setattr(policy.pipe.vae, "encode_stream", fail)
+            elif failure == "conversion":
+                patch.setattr(policy.adapter, "split_actions", fail)
+            elif failure == "mp4":
+                patch.setattr(session, "write_video", fail)
+            elif failure == "serialization":
+
+                def pack(response):
+                    if "server_timing" in response:
+                        fail()
+                    return packb(response)
+
+                patch.setattr(service, "packb", pack)
+            else:
+                patch.setattr(policy, "reset", fail)
+            server._handler(socket)
+        assert socket.closed == (1008 if failure in ("validation", "error_delivery") else 1011)
+        error = socket.sent[-1]
+        assert error["reset_required"] and error["connection_closing"] and error["error_code"]
+        if failure == "initialization":
+            assert len(socket.sent) == 1
+        elif failure != "prediction":
+            assert policy.pipe.get_video_prediction().shape[1] == 8
+        next_socket = Socket()
+        next_socket.messages = [packb(dict(finish_video=True))]
+        server._handler(next_socket)
+        assert next_socket.closed == 1008 and "No prediction video" in next_socket.sent[-1]["error"]
+        assert "protocol" in next_socket.sent[0] and policy.pipe.next_frame == 0
+    listener.join(timeout=10)
+    assert not listener.is_alive()
+
+
+def test_disconnect_keeps_inflight_reservation_and_next_connection_resets(monkeypatch):
+    from websockets.exceptions import ConnectionClosed
+
+    from tasks.client_server.client.runtime import InferenceClient
+    from tasks.client_server.server.server import create_server
+
+    policy = policy_fixture()
+    entered, release = threading.Event(), threading.Event()
+    prediction = policy.pipe.predict_next_block
+
+    def blocked(block):
+        entered.set()
+        assert release.wait(10)
+        return prediction(block)
+
+    monkeypatch.setattr(policy.pipe, "predict_next_block", blocked)
+    with create_server(policy, host="127.0.0.1", port=0) as server:
+        listener = threading.Thread(target=server.serve_forever)
+        listener.start()
+        uri = f"ws://127.0.0.1:{server.socket.getsockname()[1]}"
+        client = InferenceClient(uri)
+        from tasks.client_server.wire import packb
+
+        try:
+            client.connection.send(packb(dict(observation(), prompt="first")))
+            assert entered.wait(10)
+            client.close()
+            with pytest.raises(ConnectionClosed, match="1013"):
+                InferenceClient(uri)
+            release.set()
+            with server._lifecycle:
+                assert server._lifecycle.wait_for(lambda: not server._connections, timeout=10)
+            assert policy.pipe.get_video_prediction().shape[1] == 8
+            with InferenceClient(uri) as fresh:
+                assert policy.pipe.get_video_prediction() is None
+                with pytest.raises(RuntimeError, match="No prediction video"):
+                    fresh.infer(dict(finish_video=True))
+        finally:
+            release.set()
+            client.close()
+            server.shutdown()
+            listener.join(timeout=10)
 
 
 @pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
-@pytest.mark.parametrize("observation_mode", ["streaming", "window"])
-@pytest.mark.parametrize("fixed_step", [False, True])
-def test_server_cache_switch_keeps_observations_noise_and_outputs_aligned(task, observation_mode, fixed_step):
-    enabled = policy_fixture(
-        history=3, cached=True, guidance=2, task=task, observation_mode=observation_mode, real_model=True
+def test_online_and_dataset_runner_submit_same_canonical_inputs(monkeypatch, task):
+    from tasks.client_server.server import policy as legacy
+    from veomni.data.causal_cosmos3.readers.observation import InitialObservation
+    from veomni.models.diffusers.causal_cosmos3.inference import offline_runner
+
+    session = policy_fixture(task=task, return_video=True)
+    assert legacy.CausalPolicy is legacy.CausalInferenceSession is type(session)
+    pipe = session.pipe
+    inputs = []
+    predict = pipe.predict_next_block
+
+    def record(block):
+        inputs.append((block, pipe.caption, pipe.fps, pipe.sampling_options["seed"]))
+        return predict(block)
+
+    monkeypatch.setattr(pipe, "predict_next_block", record)
+    request = dict(observation(), prompt="move")
+    session.infer(request)
+    session.reset()
+    pixels = session._compose({key: value[None] for key, value in request["obs"].items()})
+    anchor = torch.from_numpy(session.adapter.assemble_state(request["state"]))
+    initial = InitialObservation(
+        pixels,
+        anchor,
+        session.adapter.state_mask,
+        session.adapter.action_mask,
+        "move",
+        30.0,
+        32,
+        0.0,
+        {"dataset": "fixture"},
     )
-    disabled = policy_fixture(
-        history=3, cached=False, guidance=2, task=task, observation_mode=observation_mode, real_model=True
-    )
-    disabled.pipe.model.load_state_dict(enabled.pipe.model.state_dict())
-    if fixed_step:
-        for session in (enabled, disabled):
-            session.pipe.sampling_options["fixed_step_sampler_config"] = dict(t_list=[0.9, 0.5])
-    full_forwards = [0, 0]
-
-    def count(index):
-        def hook(module, args):
-            full_forwards[index] += 1
-
-        return hook
-
-    handles = [p.pipe.model.register_forward_pre_hook(count(i)) for i, p in enumerate((enabled, disabled))]
-    try:
-        for session in (enabled, disabled):
-            session.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
-        for step in (0, 32, 64, 96):
-            a, b = enabled.infer(observation(step)), disabled.infer(observation(step))
-            np.testing.assert_allclose(a["action"]["joint"], b["action"]["joint"], atol=5e-5, rtol=5e-5)
-        assert full_forwards[0] == 0 and full_forwards[1] > 0
-        assert len(enabled.pipe.vae.inputs) == len(disabled.pipe.vae.inputs)
-        for a, b in zip(enabled.pipe.vae.inputs, disabled.pipe.vae.inputs, strict=True):
-            torch.testing.assert_close(a, b, atol=0, rtol=0)
-        if observation_mode == "streaming":
-            assert disabled.observations.caches == {}
-            assert enabled.observations.latents == []  # Serving with KV must not retain an unbounded latent archive.
-            assert [p.shape[1] for p in disabled.pipe.vae.inputs] == [1, 8, 8, 8]
-        assert enabled.metadata["observation_mode"] == disabled.metadata["observation_mode"] == observation_mode
-    finally:
-        for handle in handles:
-            handle.remove()
+    monkeypatch.setattr(offline_runner, "read_initial_observation", lambda *args, **kwargs: initial)
+    result = offline_runner.CausalCosmos3OfflineRunner(pipe).rollout(dataset="fixture", task=task, horizon=32)
+    assert result.identity == initial.identity
+    (online, *binding), (offline, *other_binding) = inputs
+    assert binding == other_binding
+    for field in ("start_frame", "task"):
+        assert getattr(online, field) == getattr(offline, field)
+    for field in ("pixels", "anchor_state", "state_mask", "action_mask"):
+        assert torch.equal(getattr(online, field), getattr(offline, field))

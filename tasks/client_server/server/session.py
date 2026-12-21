@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: OpenMDW-1.1
-"""Causal Cosmos3 Policy/IDM inference session with unified55 actions and session-owned VAE/KV caches."""
+"""Causal Cosmos3 Policy/IDM inference session with unified55 actions and streaming block prediction."""
 
 import json
 import math
@@ -9,16 +9,9 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 
-from veomni.data.causal_cosmos3.readers.observation import InitialObservation
 from veomni.data.causal_cosmos3.transforms.layout import camera_layout
-from veomni.models.diffusers.causal_cosmos3.inference import (
-    ObservationSequence,
-    rollout_sample,
-    sample_rollout_block,
-    sample_window_block,
-    validate_rollout_task,
-    write_video,
-)
+from veomni.models.diffusers.causal_cosmos3.inference import BlockInput, validate_task
+from veomni.models.diffusers.causal_cosmos3.inference.io import write_video
 
 from .adapter import Unified55Adapter
 
@@ -57,28 +50,30 @@ def build_adapter(pipe):
     return adapter
 
 
-class CausalInferenceSession:
+class CausalCosmos3ServerSession:
     """One session per connection, with full-block real camera/state feedback."""
 
     def __init__(self, pipe, *, fps, adapter=None, task="policy"):
-        validate_rollout_task(task)
+        validate_task(task)
         self.task = task
-        if not math.isfinite(fps) or fps <= 0:
+        if type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0:
             raise ValueError("Action/control FPS must be finite and positive")
         if pipe.source.get("viewpoint", "concat_view") != "concat_view":
             raise ValueError("Online inference serving requires concat_view")
         self.pipe, self.fps = pipe, float(fps)
         self.adapter = adapter or build_adapter(pipe)
         self.size = pipe.geometry.actions_per_block
-        latent_block = self.size // pipe.geometry.actions_per_latent
-        self.history_limit = 1 + math.ceil(pipe.history / latent_block) * self.size // pipe.geometry.video_stride
         self.reset()
+
+    @property
+    def needs_reset(self):
+        return self.pipe.needs_reset
 
     @property
     def metadata(self):
         return dict(
             protocol="cosmos-causal-action-v2",
-            implementation="veomni-observation-kv" if self.pipe.kv_cache else "veomni-full-pack",
+            implementation="veomni-observation-kv",
             observation_mode=self.pipe.observation_mode,
             kv_cache=self.pipe.kv_cache,
             mode=self.task,
@@ -90,6 +85,10 @@ class CausalInferenceSession:
             fps=self.fps,
             video_stride=self.pipe.geometry.video_stride,
             video_fps=self.fps / self.pipe.geometry.video_stride,
+            return_video=self.pipe.return_video,
+            video_layout="THWC",
+            video_includes_initial_observation=False,
+            seed_scheme="cosmos3-latent-start-v2",
             video_decode_mode="whole_sequence",
             prediction_video_fps=self.fps / self.pipe.geometry.video_stride,
             camera_keys=list(CAMERA_KEYS),
@@ -97,38 +96,16 @@ class CausalInferenceSession:
             **self.adapter.metadata,
         )
 
-    def reset(self):
-        self.observations = ObservationSequence(self.pipe) if self.pipe.observation_mode == "streaming" else None
-        self.kv_caches = self.observations.caches if self.observations is not None else {}
-        self.prompt = self.control_mode = self.history = self.camera_shapes = None
-        self.revision = self.observation_step = 0
-        self.needs_reset = self.record_video = False
-        self.video_latents = []
-
-    def _sample_streaming(self, initial, state, pixels):
-        """Encode only new measured pixels and reuse all branches across requests."""
-        sample, _ = rollout_sample(
-            initial,
-            state,
-            pixels[:, :1],
-            source=self.pipe.source,
-            processor=self.pipe.processor,
-            geometry=self.pipe.geometry,
-            tokenize=self.pipe.tokenize,
-            history_blocks=self.pipe.history,
-            valid=self.size,
-            task=self.task,
-        )
-        encoded, block = self.observations.prepare(sample, pixels, self.revision)
-        generated = sample_rollout_block(
-            self.pipe,
-            encoded,
-            block,
-            revision=self.revision,
-            task=self.task,
-            kv_cache=self.kv_caches if self.pipe.kv_cache else None,
-        )
-        return sample, encoded, generated
+    def reset(self, prompt=None, control_mode=None):
+        if prompt is not None and (not isinstance(prompt, str) or not prompt.strip()):
+            raise ValueError(f"Expected nonempty prompt, got {prompt!r}")
+        self.stage = "episode reset"
+        self.pipe.reset(prompt=prompt, fps=self.fps if prompt is not None else None)
+        self.prompt = prompt
+        self.control_mode = control_mode
+        self.camera_shapes = None
+        self.observation_step = 0
+        self.stage = "validation"
 
     def _cameras(self, obs, count):
         if isinstance(obs, dict):
@@ -137,7 +114,9 @@ class CausalInferenceSession:
         elif isinstance(obs, list) and len(obs) == count and all(isinstance(frame, dict) for frame in obs):
             cameras = {key: np.stack([frame[key] for frame in obs]) for key in CAMERA_KEYS}
         else:
-            raise ValueError(f"obs must contain {count} RGB frames for each camera")
+            raise ValueError(
+                f"obs expected {count} RGB frames per camera, got {len(obs) if isinstance(obs, list) else type(obs).__name__}"
+            )
         for key, value in cameras.items():
             if (
                 value.dtype != np.uint8
@@ -146,10 +125,10 @@ class CausalInferenceSession:
                 or value.shape[-1] != 3
                 or min(value.shape[1:3]) < 2
             ):
-                raise ValueError(f"{key} must be RGB uint8 [{count},H,W,3]")
+                raise ValueError(f"{key} expected RGB uint8 [{count},H,W,3], got {value.shape} {value.dtype}")
         shapes = {key: value.shape[1:] for key, value in cameras.items()}
         if self.camera_shapes is not None and shapes != self.camera_shapes:
-            raise ValueError("Camera shapes changed; reset before changing camera geometry")
+            raise ValueError(f"Expected camera shapes {self.camera_shapes}, got {shapes}")
         return cameras, shapes
 
     def _compose(self, cameras):
@@ -176,124 +155,88 @@ class CausalInferenceSession:
         return torch.from_numpy(result)
 
     def finish_video(self):
-        if not self.record_video or len(self.video_latents) < 2:
-            raise ValueError("No prediction video recorded; reset with record_video=True before inference")
-        pixels = self.pipe.vae.decode(torch.cat(self.video_latents, dim=1))
+        pixels = self.pipe.get_video_prediction()
+        if pixels is None:
+            raise ValueError("No prediction video available")
+        self.stage = "MP4 encoding"
         fps = self.fps / self.pipe.geometry.video_stride
         with TemporaryDirectory(prefix="veomni-inference-") as directory:
             path = Path(directory) / "prediction.mp4"
             write_video(path, pixels.cpu(), fps)
             result = dict(video_mp4=path.read_bytes(), video_frames=pixels.shape[1], video_fps=fps)
-        self.video_latents.clear()
-        self.record_video = False
         return result
 
     @torch.no_grad()
     def infer(self, request):
+        self.stage = "validation"
         if not isinstance(request, dict):
-            raise ValueError("Request must be a dictionary")
-        if "state_mask" in request or "action_mask" in request:
-            raise ValueError("Masks are configured on the server")
+            raise ValueError(f"Expected request dictionary, got {type(request).__name__}")
+        for field in ("state_mask", "action_mask", "task", "fps", "start_frame", "condition_video", "initial_noise"):
+            if field in request:
+                raise ValueError(f"{field} is not a per-request option")
+        for field in ("reset", "finish_video", "record_video"):
+            if field in request and type(request[field]) is not bool:
+                raise ValueError(f"Expected boolean {field}, got {type(request[field]).__name__}")
+        mode = request.get("control_mode", None if request.get("reset") else self.control_mode)
+        if mode is not None and mode not in self.adapter.available_control_modes:
+            raise ValueError(f"Expected control_mode in {self.adapter.available_control_modes}, got {mode!r}")
         if request.get("reset", False):
-            self.reset()
-            self.prompt = request.get("prompt")
-            self.control_mode = request.get("control_mode")
-            self.record_video = bool(request.get("record_video", False))
+            self.reset(request.get("prompt"), mode)
             if "obs" not in request:
                 return dict(reset=True, observation_step=0)
-        if self.needs_reset:
-            raise ValueError("Previous inference failed; send reset before continuing")
         if request.get("finish_video", False):
             return self.finish_video()
         prompt = request.get("prompt", self.prompt)
-        mode = request.get("control_mode", self.control_mode)
-        if mode is not None and mode not in self.adapter.available_control_modes:
-            raise ValueError(f"Unsupported control_mode={mode!r}")
         if not isinstance(prompt, str) or not prompt.strip():
-            raise ValueError("A nonempty prompt is required")
-        if self.revision and (prompt != self.prompt or mode != self.control_mode):
+            raise ValueError(f"Expected nonempty prompt, got {prompt!r}")
+        expected = self.observation_step
+        if expected and (prompt != self.prompt or mode != self.control_mode):
             raise ValueError("Changing prompt/control_mode requires reset")
-        expected = self.observation_step + (self.size if self.revision else 0)
         step = request.get("observation_step")
         if type(step) is not int or step != expected:
-            raise ValueError(f"Expected observation_step={expected}; duplicate/out-of-order feedback")
-        if self.revision and (
-            type(request.get("executed_steps")) is not int or request["executed_steps"] != self.size
-        ):
-            raise ValueError(f"Feedback requires exactly {self.size} executed actions")
-        cameras, shapes = self._cameras(request.get("obs"), self.size if self.revision else 1)
+            raise ValueError(f"Expected observation_step={expected}, got {step!r}")
+        if step and (type(request.get("executed_steps")) is not int or request["executed_steps"] != self.size):
+            raise ValueError(f"Expected executed_steps={self.size}, got {request.get('executed_steps')!r}")
+        cameras, shapes = self._cameras(request.get("obs"), self.size if step else 1)
         state = torch.from_numpy(self.adapter.assemble_state(request.get("state")))
         state = self.pipe.processor.template.sanitize(state, self.adapter.state_mask)
         # Select the initial frame, then measured endpoints stride, 2*stride, ...
-        if self.revision:
+        if step:
             cameras = {
                 key: value[self.pipe.geometry.video_stride - 1 :: self.pipe.geometry.video_stride]
                 for key, value in cameras.items()
             }
+        self.stage = "camera composition"
         pixels = self._compose(cameras)
-        history = pixels if self.history is None else torch.cat((self.history, pixels), dim=1)
-        history = history[:, -self.history_limit :].contiguous()
-        initial = InitialObservation(
-            history[:, :1],
-            state,
-            self.adapter.state_mask,
-            self.adapter.action_mask,
-            prompt,
-            self.fps,
-            self.size,
-            0.0,
-            {},
-        )
+        if not step and self.pipe.caption != prompt:
+            self.reset(prompt, mode)
+        start_frame = 1 + (step - self.size) // self.pipe.geometry.actions_per_latent if step else 0
+        block = BlockInput(pixels, state, self.adapter.state_mask, self.adapter.action_mask, self.task, start_frame)
+        self.stage = "prediction"
         try:
-            if self.observations is not None:
-                sample, encoded, generated = self._sample_streaming(initial, state, pixels)
-                history = pixels  # Retain only this request's RGB, never an episode-long buffer.
-            else:
-                sample, context = rollout_sample(
-                    initial,
-                    state,
-                    history,
-                    source=self.pipe.source,
-                    processor=self.pipe.processor,
-                    geometry=self.pipe.geometry,
-                    tokenize=self.pipe.tokenize,
-                    history_blocks=self.pipe.history,
-                    valid=self.size,
-                    task=self.task,
-                )
-                encoded = self.pipe.vae.encode_pack([sample])[0]
-                for key in ("video_latents", "action", "states", "action_mask", "state_mask"):
-                    encoded[key] = encoded[key].to(self.pipe.device)
-                generated = sample_window_block(
-                    self.pipe, encoded, context, revision=self.revision, rollout_task=self.task
-                )
-            action = self.pipe.processor.decode(
-                generated["action"][-self.size :].cpu(), state.expand(self.size, -1), self.adapter.action_mask
-            ).numpy()
-            split = self.adapter.split_actions(action)
-            if self.record_video:
-                latent = generated["video_latents"].cpu()
-                if not self.video_latents:
-                    self.video_latents.append(encoded["video_latents"][:, :1].cpu().clone())
-                keep = self.size // self.pipe.geometry.actions_per_latent
-                self.video_latents.append(latent[:, -keep:].clone())
-        except Exception:
-            self.reset()
-            self.needs_reset = True
+            result = self.pipe.predict_next_block(block)
+        except (TypeError, ValueError):
+            if not self.pipe.needs_reset:
+                self.stage = "validation"
             raise
-        self.history, self.camera_shapes = history, shapes
-        self.prompt, self.control_mode, self.observation_step = prompt, mode, step
-        self.revision += 1
+        self.stage = "action conversion"
         response = dict(
-            action=split,
+            action=self.adapter.split_actions(result.actions.numpy()),
             available_control_modes=self.adapter.available_control_modes,
             execute_steps=self.size,
             observation_step=step,
-            revision=self.revision,
+            revision=result.action_range[1] // self.size,
         )
-        if self.revision == 1:
-            response["structured_prompt"] = json.loads(sample["prompt"])
+        if result.video is not None:
+            response.update(
+                video=result.video.permute(1, 2, 3, 0).contiguous().numpy(),
+                video_fps=self.fps / self.pipe.geometry.video_stride,
+            )
+        if start_frame == 0:
+            response["structured_prompt"] = json.loads(result.structured_prompt)
+        self.camera_shapes = shapes
+        self.prompt, self.control_mode, self.observation_step = prompt, mode, result.action_range[1]
         return response
 
 
-CausalPolicy = CausalInferenceSession
+CausalPolicy = CausalInferenceSession = CausalCosmos3ServerSession

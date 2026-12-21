@@ -1,176 +1,29 @@
-# Causal Cosmos3 observation processing and KV reuse
+# Causal Cosmos3 的观测 KV 缓存与流式 VAE
 
-Observation processing and Transformer KV reuse are separate choices. Fix the
-observation strategy when comparing cache on/off; changing it changes model
-inputs, not just compute cost. Policy and IDM support both strategies in offline
-teacher forcing, model-only rollout and live serving.
+每个 `CausalCosmos3Pipeline` 实例一次处理一个 episode，按顺序预测各个块。离线 Runner 和在线服务端 Session 都把观测整理成相同的块输入，交给同一个预测接口。`reset()` 会清除当前 episode 绑定的提示词和帧率、VAE 流状态、文本与观测视频的 KV 缓存、latent 帧游标、状态标志和已保存的 RGB 帧。模型权重常驻内存。
 
-## Configuration and compatibility
+## 观测与时间位置
 
-```yaml
-sampling:
-  observation_mode: streaming  # streaming (default) or window
-  kv_cache: true
-```
+首帧确定图像尺寸后，每个 CFG 分支各预填充一次文本 KV。之后，每次收到观测，Pipeline 先调用 `encode_stream` 将新增 RGB 帧编码为视频 latent，再逐层更新观测视频 KV，最后调用 `decode_stream` 解码这些 latent 并提交解码器状态。三步完成后，`next_frame` 才按新增的 latent 帧数前移。
 
-Both CLI entries accept `--observation-mode streaming|window` and
-`--kv-cache` / `--no-kv-cache`. CLI values override YAML independently. There is
-no implicit strategy switch when KV is disabled. FD still requires KV disabled.
+每个分支保留最近 `history` 个观测 latent 帧的绝对编号。构造预测位置表时，目标视频从待预测块的首个 latent 位置开始，当前机器人状态对应前一个 latent 位置，动作起点则以控制步为单位。旧帧被淘汰后，其余帧沿用原来的绝对编号。
 
-| Observation mode | KV on | KV off |
-| --- | --- | --- |
-| `streaming` | Incremental VAE encoding; text and clean historical KV survive observation revisions | The same incremental VAE encoding; retain the encoded prefix and recompute full-pack Transformer outputs |
-| `window` | Encode the same full/bounded RGB window as the reference; rebuild text/history KV within that window, reuse it during denoising | Encode that window; run full-pack Transformer computation every step |
+## 单块预测
 
-Window KV never borrows history from an earlier window: shifted local positions
-and changed VAE context invalidate that assumption. This simple reference-aligned
-implementation also rebuilds window caches per teacher-forcing block; it does not
-promise cross-block prefill savings in window mode. Streaming is the production
-path for persistent observation-history reuse.
+首块的任务决定所有 CFG 分支使用的推理类，直到下次重置。`CachedInference` 管理观测 KV 缓存，提供视频、动作和状态的 token 编码器，并通过 `prediction_tables()` 构造位置表。
 
-Previously, `kv_cache=false` also selected bounded-window RGB reconstruction.
-To request that observation strategy explicitly, use
-`--observation-mode window --no-kv-cache`. Default no-KV inference now uses the
-same streaming observations as default cached inference. Pipeline sampling now
-uses target-block noise; outputs from earlier revisions can differ under the
-same seed. The low-level sampler retains its legacy noise mode for existing
-explicit callers, while pipeline entries opt into aligned block noise.
+- **Policy** 调用 `CachedPolicyInference.predict_video_action()`，使用同一个时间步嵌入，对当前块的视频和动作联合去噪。
+- **逆动力学（IDM）** 先调用 `CachedIDMInference.predict_video()`，以文本和历史观测视频为条件生成当前块的视频。随后，每个 CFG 分支以文本、历史视频和刚生成的视频块为输入，预填充一次生成视频的 KV。各层的临时缓存先放当前保留的完整观测视频前缀，再接上生成视频的 KV。在每个动作去噪步，`CachedIDMInference.predict_action()` 对当前状态和带噪动作进行编码。动作 token 的查询可以读取文本、视频缓存、当前动作和状态，状态 token 的查询只读取文本和状态。调度器只更新动作。动作阶段结束后，各层恢复原来的缓存引用，临时 KV 不占用历史帧的保留配额。
 
-## Names and ownership
+两种采样器都为每个阶段独立执行完整的采样序列。
 
-| Component | Responsibility |
-| --- | --- |
-| [`InferenceServer`](../../tasks/client_server/server/server.py#L19) | Transport, single-client reservation, serialized requests and connection cleanup |
-| [`CausalInferenceSession`](../../tasks/client_server/server/session.py#L60) in `tasks/client_server/server/session.py` | Task, observation validation, real feedback, action conversion, reset and recording |
-| [`InferenceClient`](../../tasks/client_server/client/runtime.py#L166) | Task-independent client requests and reset messages |
-| [`ObservationSequence`](../../veomni/models/diffusers/causal_cosmos3/inference.py#L763) | Streaming VAE encoder, optional episode KV branches, revision and reference/decode latent prefix |
-| [`ObservationKVCache`](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/inference_cache.py#L23) | One CFG branch's immutable text and rolling clean-video K/V |
-| [`IDMBlockKVCache`](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/inference_cache.py#L330) | One action-sampling pass's condition-video and state K/V, borrowing observation history |
+VAE 解码器在处理观测时持续推进解码状态。解码预测视频时，Pipeline 对每个成功块调用一次 `decode_stream(..., commit_cache=False)`，将这次调用对解码器特征张量、缓存槽位和索引的修改与观测流隔离。Pipeline 在 CPU 上保存整个 episode 的预测 RGB 帧，类型为 uint8，尾块也完整保留。下一块的观测由调用方提供。对整段视频执行常规 VAE 编解码时，VAE 会临时切换到独立的编码和解码缓存。
 
-`PolicyServer`, `CausalPolicy`, `CausalPolicyClient`, `OnlinePolicyKVCache`,
-`create_policy_caches`, and `compact_policy_sample` remain compatibility aliases.
-The old server and client `policy.py` modules are small import shims; implementations
-live in `server/session.py` and `client/runtime.py`. The device interface is named
-`RobotDevice`, with `PolicyDevice` retained as an alias for existing integrations.
-The wire protocol identifier `cosmos-causal-action-v2` and the actual `task=policy`
-value are unchanged.
+## 失败处理与重置
 
-No cache is attached globally to the model. Conditional and negative-text CFG
-branches own distinct caches because text-dependent video states and positions
-may differ. Weights remain shared and immutable during inference. Cache use
-requires eval/no-grad, shared action projections and single-process execution.
+更新观测前，Pipeline 会校验输入位置、掩码、形状和当前 episode 的绑定信息。计算失败会使所有分支的缓存和 VAE 流状态失效。此前成功块的 RGB 帧仍可读取，直到下次重置。在线推理出错时，服务端会结束当前连接。接纳新连接后，服务端先重置会话，再向客户端发送元数据。服务关闭时会等待正在处理的请求结束，然后释放 episode 数据。
 
-## Shared observation and sampling helpers
-
-These helpers are framework-provided implementation details, not extension
-methods that other models must implement.
-
-- [`create_observation_caches`](../../veomni/models/diffusers/causal_cosmos3/inference.py#L236) creates CFG branches from one initial latent, text
-  and geometry. `ObservationKVCache.check_inference` enforces the execution
-  contract; `attend` is the shared backend primitive used by observation and IDM
-  condition caches. Neither cache reaches through private attention methods.
-- [`encode_observation_block`](../../veomni/models/diffusers/causal_cosmos3/inference.py#L692) encodes newly arrived pixels, optionally advances
-  historical KV, and constructs a compact target sample. `ObservationSequence`
-  calls it for both KV settings. It rejects out-of-order revisions.
-- [`expand_observation_sample`](../../veomni/models/diffusers/causal_cosmos3/inference.py#L730) reconstructs the full-pack reference using the
-  exact streaming latent prefix and absolute positions. Earlier action/state
-  rows are causally invisible to the current prediction; clean-history rows do
-  not depend on them. Keeping only a cropped latent prefix would change deeper
-  clean representations, so the no-KV streaming oracle retains the full prefix.
-- [`sample_window_block`](../../veomni/models/diffusers/causal_cosmos3/inference.py#L788) samples a prepared window. With KV enabled it initializes
-  the window prefix, predicts a compact current block, and restores the result
-  to the full-window layout for the caller. With KV disabled it calls the same
-  sampler using full-pack forward.
-- [`sample_rollout_block`](../../veomni/models/diffusers/causal_cosmos3/inference.py#L834) implements a Policy prior followed, for IDM, by
-  fixed-video action sampling. Both online and offline rollout use it.
-- [`sample_block`](../../veomni/models/diffusers/causal_cosmos3/inference.py#L306) owns noise, CFG, condition masks and scheduler updates. It
-  creates per-pass IDM condition caches and calls their action-only `predict`.
-
-The observation mode selects preprocessing; `kv_cache` selects Transformer
-execution. Live session reset discards both, while ordinary requests preserve
-the selected strategy. The client does not manipulate cache objects.
-
-## What is reusable?
-
-`LayerKV` stores text K/V and clean historical video K/V per layer. K has already
-passed its relevant normalization and RoPE; V is projected. Initial text is
-prefilled once per streaming CFG branch. `update(observed, revision=...)` jointly
-prefills one complete incoming latent block and atomically commits its layers,
-then evicts video rows to the configured latent-frame budget. Absolute episode
-positions are independent of the compact target container's local block zero.
-
-Policy predicts current video, action and state rows each denoising step. Current
-state is not yet separately cached on the Policy path. The reference uses the
-same Scheme B visibility and the same model weights.
-
-IDM condition-video Q reads text, earlier clean video, same-block condition video
-and state. State Q reads text and itself. Neither reads noisy target actions.
-`IDMBlockKVCache` therefore prefills their K/V once at zero time; subsequent
-`predict(action, timestep)` calls compute only changing action rows. Action Q
-reads `[text | clean history | condition video | noisy action | state]` in packed
-order. Advancing history invalidates that pass by its revision guard.
-
-Condition-video KV depends on state and must never be appended as clean-history
-KV. For IDM teacher forcing, the current real video latent can be retained until
-the next block, but its clean-history K/V must be computed separately. For live
-IDM, the next request contains actual executed observations; the model's previous
-predicted video is not committed as real feedback.
-
-## Streaming VAE and feedback
-
-A streaming encoder retains causal convolution features, not Transformer K/V.
-It receives the independent first RGB frame and then complete temporal chunks,
-encoding only newly arrived pixels with the prior convolution context. Its state
-is isolated from other VAE encoding and decoding calls. Unknown future black
-placeholders must not be encoded as observations.
-
-Live serving receives real pixels from the client. Offline teacher forcing reads
-real dataset pixels; IDM additionally reads this block's known video condition.
-Model-only rollout explicitly uses decoded generated RGB as feedback and the
-last valid action as its next state. Those feedback semantics are independent
-of the KV switch.
-
-Streaming live serving with KV keeps no full latent archive unless prediction
-recording is enabled separately. Streaming without KV retains the full encoded
-prefix for reference computation, so CPU storage and recomputation cost grow
-with episode length. Offline streaming rollout retains latents for whole-prefix
-video decoding under both KV settings; decode cost still grows with horizon.
-Window inference bounds rollout/serving RGB context but re-encodes that context.
-
-## Randomness and numerical comparisons
-
-Pipeline sampling generates video/action noise for the target block, then places
-it in either compact or full tensors. Inactive reference slots do not consume
-those noise streams. Scheduler updates operate on the same active target vector;
-this also aligns fresh fixed-step SDE noise. IDM action-stage noise is independent
-of the preceding Policy prior's action noise. CFG uses separate text branches.
-
-Thus fixing observation mode, weights, source, masks, seed and schedule aligns
-inputs and random draws across the KV switch. FP32 tiny-model tests compare
-both observation strategies, Policy/IDM, teacher forcing/rollout, online feedback,
-window shifts, CFG, partial tails and UniPC/fixed-step sampling. Matrix shapes and
-kernel grouping still differ: bitwise equality and BF16/NPU tolerance are not
-claimed from CPU tests. Closed-loop roundoff can compound over a long rollout.
-Changing observation mode intentionally changes the input contract and is not a
-pure KV benchmark.
-
-## Lifecycle and historical implementation
-
-New offline calls own new sessions. Online connect, explicit reset, disconnect
-and shutdown clear the episode state. A sampling failure requires reset; invalid
-preflight input does not advance the valid session. The server serializes requests;
-callers must not reset while another thread is computing. Dropping references
-releases tensors when no other references remain; allocator-reserved memory need
-not immediately decrease. Model weights are not reloaded.
-
-The old `opt/inverse-dynamics-action-with-kv-cache-reuse` / `dffb3338` implementation
-verified full-window fixed rows and history prefixes through layer hooks. This
-branch instead explicitly advances observations and computes compact targets.
-Its Scheme B visibility differs, so the old implementation was not copied
-wholesale. IDM condition prefill is checked against the current full-pack oracle.
-
-See the [inference guide](../usage/causal_cosmos3_inference.md) and
-[client/server guide](../usage/causal_cosmos3_robotwin.md). Regression cases live in
-`tests/models/diffusers/test_causal_cosmos3_inference.py` and
-`tests/models/diffusers/test_causal_cosmos3_robotwin.py`, both included by the
-existing `tests/models/` test suite.
+[重构设计与位置计算公式](causal_cosmos3_inference_refactor_zh.md) ·
+[实施决策与验证记录](causal_cosmos3_inference_implementation_zh.md) ·
+[离线推理接口](../usage/causal_cosmos3_inference.md) ·
+[服务端协议](../usage/causal_cosmos3_robotwin.md)

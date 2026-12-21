@@ -30,9 +30,8 @@ source:
 adapter:
   left_arm_dof: 6
   right_arm_dof: 6
+return_video: false
 sampling:
-  observation_mode: streaming  # Independent of kv_cache; window re-encodes the input window.
-  kv_cache: true  # Session-owned text/video KV persists across real feedback requests.
   history: 32
   steps: 20
   shift: 1.0

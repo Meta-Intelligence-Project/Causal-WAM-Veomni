@@ -1,8 +1,6 @@
-"""Compatibility imports; implementation lives in session.py."""
+"""Compatibility imports for the causal Cosmos3 server session."""
 
-from .session import CausalInferenceSession, build_adapter
+from .session import CausalCosmos3ServerSession, CausalInferenceSession, CausalPolicy, build_adapter
 
 
-CausalPolicy = CausalInferenceSession
-
-__all__ = ["CausalInferenceSession", "CausalPolicy", "build_adapter"]
+__all__ = ["CausalCosmos3ServerSession", "CausalInferenceSession", "CausalPolicy", "build_adapter"]

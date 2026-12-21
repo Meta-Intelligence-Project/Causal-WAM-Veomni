@@ -34,9 +34,9 @@ class InferenceServer:
             port,
             compression=None,
             max_size=128 * 1024 * 1024,
-            ping_interval=20,
-            ping_timeout=20,
-            close_timeout=5,
+            ping_interval=120,
+            ping_timeout=240,
+            close_timeout=30,
         )
 
     @property
@@ -58,29 +58,41 @@ class InferenceServer:
                 connection.close(code=1013, reason="An inference client is already connected")
                 return
             try:
-                # Device selection is thread-local on accelerators.
-                if self.session.pipe.device.type != "cpu":
-                    import torch
-
-                    torch.get_device_module(self.session.pipe.device).set_device(self.session.pipe.device)
+                stage = "connection initialization"
+                self.session.pipe.bind_execution_device()
                 self.session.reset()
                 connection.send(packb(self.session.metadata))
                 for message in connection:
                     started = time.perf_counter()
-                    try:
-                        result = self.session.infer(unpackb(message))
-                        result["server_timing"] = dict(infer_ms=(time.perf_counter() - started) * 1000)
-                    except Exception as error:
-                        logger.exception("Inference request failed")
-                        result = dict(error=str(error), reset_required=self.session.needs_reset)
+                    stage = "request unpacking"
+                    request = unpackb(message)
+                    stage = "request processing"
+                    result = self.session.infer(request)
+                    result["server_timing"] = dict(infer_ms=(time.perf_counter() - started) * 1000)
+                    stage = "response serialization/send"
                     connection.send(packb(result))
             except ConnectionClosed:
                 pass
-            finally:
+            except Exception as error:
+                if stage == "request processing":
+                    stage = self.session.stage
+                invalid = stage == "request unpacking" or (
+                    stage == "validation" and isinstance(error, (ValueError, KeyError, TypeError))
+                )
+                logger.exception("Inference connection failed during %s (%s)", stage, type(error).__name__)
+                code = "INVALID_OBSERVATION" if invalid else "INTERNAL_ERROR"
                 try:
-                    self.session.reset()
-                finally:
-                    self._reservation.release()
+                    connection.send(
+                        packb(dict(error=str(error), error_code=code, reset_required=True, connection_closing=True))
+                    )
+                except Exception:
+                    logger.exception("Sending terminal error response failed")
+                try:
+                    connection.close(code=1008 if invalid else 1011, reason=code)
+                except Exception:
+                    logger.exception("Closing failed inference connection")
+            finally:
+                self._reservation.release()
         finally:
             with self._lifecycle:
                 self._connections.discard(connection)
@@ -90,8 +102,8 @@ class InferenceServer:
         self._server.serve_forever()
 
     def shutdown(self):
-        # websockets.sync.Server.shutdown() only closes its listener. Explicitly
-        # close live clients, then wait until any in-flight model call finishes.
+        # Older websockets releases only stop the listener. Drain our handlers
+        # before clearing the episode, regardless of the transport version.
         with self._lifecycle:
             first_shutdown = not self._stopping
             self._stopping = True
@@ -99,9 +111,15 @@ class InferenceServer:
         if first_shutdown:
             self._server.shutdown()
         for connection in connections:
-            connection.close(code=1001, reason="Server shutting down")
+            try:
+                connection.close(code=1001, reason="Server shutting down")
+            except Exception:
+                logger.exception("Closing client during shutdown failed")
         with self._lifecycle:
             self._lifecycle.wait_for(lambda: not self._connections)
+        if first_shutdown:
+            self.session.pipe.bind_execution_device()
+            self.session.reset()
 
     def __enter__(self):
         return self
@@ -129,7 +147,8 @@ def parser():
     p.add_argument("--steps", type=int)
     p.add_argument("--history", type=int, help="History budget in latent frames, as in native inference")
     p.add_argument("--seed", type=int)
-    p.add_argument("--observation-mode", choices=("streaming", "window"))
+    p.add_argument("--observation-mode", choices=("streaming",))
+    p.add_argument("--return-video", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--task", choices=("policy", "inverse_dynamics"), help="Override YAML task (default: policy)")
     p.add_argument(
         "--kv-cache",
@@ -156,7 +175,12 @@ def main():
         config.setdefault("sampling", {})["observation_mode"] = args.observation_mode
     if args.kv_cache is not None:
         config.setdefault("sampling", {})["kv_cache"] = args.kv_cache
-    for name in ("device", "statistics", "fps"):
+    if (
+        config.get("sampling", {}).get("kv_cache", True) is not True
+        or config.get("sampling", {}).get("observation_mode", "streaming") != "streaming"
+    ):
+        raise ValueError("Server requires streaming inference with KV caching")
+    for name in ("device", "statistics", "fps", "return_video"):
         if getattr(args, name) is not None:
             config[name] = getattr(args, name)
     for name in ("steps", "history", "seed"):
@@ -185,11 +209,11 @@ def main():
     device = torch.device(config["device"])
     if device.type != "cpu":
         torch.get_device_module(device).set_device(device)
-    from tasks.client_server.server.session import CausalInferenceSession
+    from tasks.client_server.server.session import CausalCosmos3ServerSession
     from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeline
 
     pipe = CausalCosmos3Pipeline.from_pretrained(args.checkpoint, config)
-    session = CausalInferenceSession(pipe, fps=fps, task=task)
+    session = CausalCosmos3ServerSession(pipe, fps=fps, task=task)
     with create_server(session, host=args.host, port=args.port) as server:
         logger.info("Causal inference listening on ws://%s:%s", args.host, server.socket.getsockname()[1])
         server.serve_forever()

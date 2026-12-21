@@ -1,48 +1,37 @@
-# Causal Cosmos3 independent inference
+# Causal Cosmos3 离线推理使用说明
 
-The [CLI](../../tasks/infer/infer_causal_cosmos3.py) runs a complete trained model
-on one device, reusing the native network, action transforms, tokenizer, packing
-and Wan VAE. It creates no Trainer, optimizer, training FSDP wrapper or validation
-callback. Existing training and validation loss are unchanged.
+[推理命令行工具](../../tasks/infer/infer_causal_cosmos3.py)在单个设备上运行训练好的完整模型。Policy 和逆动力学（IDM）任务共用同一套分块推理流程和流式 Wan VAE。
 
-## Two conditioning modes
+## 选择反馈模式和推理任务
 
-- `teacher_forcing`: every block uses measured clean video history and its
-  measured state. `forward_dynamics` conditions on measured actions;
-  `inverse_dynamics` conditions on measured video; `policy` predicts both.
-  `--task all` runs all three separately. Predictions are saved, while the next
-  block again uses ground truth. This is a preview under measured conditions.
-- `rollout`: Policy or IDM starts with exactly one image/state observation. Generated
-  RGB uint8 pixels are decoded and re-encoded through the VAE for history.
-  The last valid absolute action becomes the next block's state. The reader
-  requests one state row and one timestamp per camera, without future targets
-  or future subtask text. This is model-only open-loop feedback, assuming the
-  predicted targets are executed; it does not measure environment success.
+| 模式 | 下一块使用的观测 |
+| --- | --- |
+| `teacher_forcing` | 数据集中的 RGB 帧，以及块边界处实测的机器人物理状态 |
+| `rollout` | 上一块解码得到的 uint8 RGB 预测帧，以及该块最后一个有效的绝对动作，后者作为下一块的起始状态 |
 
-## Load trained weights
+`--task policy` 联合生成视频和动作。`--task inverse_dynamics` 分两个阶段执行。每块先根据文本和历史视频生成当前块的视频，每个 CFG 分支分别预填充一次生成视频的 KV。随后，每个动作去噪步都使用这段视频的 KV 和当前机器人状态。两个阶段分别执行配置中的完整采样序列。使用数据集时，读取器提供首帧。采用 `teacher_forcing` 时，读取器还提供每个已完成区间的实测反馈。
 
-[`CausalCosmos3Pipeline`](../../veomni/models/diffusers/causal_cosmos3/inference.py)
-exposes `teacher_forcing(dataset, episode, start, horizon, task=...)` and
-`rollout(dataset=... | input_npz=..., horizon=..., task=...)`. It requires the final
-trained config, including the shared 55D action/state interfaces. Missing trained
-parameters fail. Base-model initialization skip rules are disabled.
-The pipeline, block sampling, generation loops and result export share the
-single `inference.py` entrypoint, following MiniMax H3's organization. The UniPC
-scheduler lives in `cosmos3_core/unipc.py`.
+## 加载训练权重
 
-The loader reads the trained model configuration from `config.json` inside
-the checkpoint directory for both DCP and native/HF weights. There is no
-`model_config` setting in the inference YAML; existing non-null values are
-rejected. Users must place the matching trained config beside the weights.
-For VeOmni DCP, pass the `model/ckpt/` directory itself and copy the configuration
-from that training run before inference:
+使用 `CausalCosmos3Pipeline.from_pretrained(checkpoint, config)` 创建 Pipeline。每个实例一次处理一个 episode。`reset()`、`predict_next_block()` 和 `get_video_prediction()` 需要串行调用，上一次调用返回后再发起下一次。离线推理时，将 Pipeline 传给 Runner，由 Runner 读取数据集或保存初始观测的 NPZ 文件，并逐块运行整个 episode。
+
+```python
+from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeline
+from veomni.models.diffusers.causal_cosmos3.inference.offline_runner import CausalCosmos3OfflineRunner
+
+pipe = CausalCosmos3Pipeline.from_pretrained(checkpoint, config)
+runner = CausalCosmos3OfflineRunner(pipe)
+result = runner.teacher_forcing(dataset, episode=5, start=0, horizon=35, task="inverse_dynamics")
+```
+
+无论使用 DCP 还是原生/HF 权重，加载器都从 checkpoint 目录内的 `config.json` 读取训练时的模型配置。因此，需将与权重匹配的训练配置放在同一目录。推理 YAML 中应省略 `model_config`，已有配置若为非空值，加载器会报错。对于 VeOmni DCP，将 `model/ckpt/` 目录本身传给加载器，并在推理前复制对应训练任务的配置文件。
 
 ```bash
 cp outputs/robotwin_adjust_bottle_policy_8npu/model_assets/config.json \
   outputs/robotwin_adjust_bottle_policy_8npu/checkpoints/global_step_2300/model/ckpt/config.json
 ```
 
-The DCP directory must contain:
+DCP 目录应包含以下文件。
 
 ```text
 model/ckpt/
@@ -60,18 +49,11 @@ python tasks/infer/infer_causal_cosmos3.py \
   --output outputs/teacher_step2300_episode5
 ```
 
-The loader detects DCP by its `.metadata` file. A missing `config.json` fails
-with the expected path and an instruction to copy the matching training config.
-Only model weights are read, without optimizer, scheduler, trainer state or a
-distributed process group. Parameter names and shapes must match the complete
-native model. The step root and optimizer directory are not inference inputs.
-When `.metadata` is absent, the existing safetensors / `.bin` loader is used,
-including sharded HF weights. No format argument is needed. The existing
-[HF export](checkpoint_conversion.md) remains available.
+加载器通过 `.metadata` 文件识别 DCP。如果缺少 `config.json`，错误信息会给出预期路径，并提示复制对应的训练配置。加载过程只读取模型权重，可在单进程中完成，无需恢复优化器、调度器或训练器状态，也无需初始化分布式进程组。参数名和形状必须与完整的原生模型匹配。传给推理接口的路径应指向模型权重目录，训练步根目录和优化器目录均不适用。
 
-For legacy Cosmos-framework DCP, run the standalone
-[conversion tool](../../scripts/causal_cosmos3/convert_inference_checkpoint.py)
-before starting inference:
+目录中没有 `.metadata` 时，加载器会自动读取 safetensors 或 `.bin` 权重，也支持 HF 分片权重。无需指定格式，也可以使用已有的 [HF 导出流程](checkpoint_conversion.md)。
+
+旧版 Cosmos-framework DCP 需要先用独立的[转换工具](../../scripts/causal_cosmos3/convert_inference_checkpoint.py)处理，再启动推理。
 
 ```bash
 python scripts/causal_cosmos3/convert_inference_checkpoint.py \
@@ -80,30 +62,13 @@ python scripts/causal_cosmos3/convert_inference_checkpoint.py \
   --output outputs/poc_iter_1000_hf
 ```
 
-The converter reads the run's `config.yaml` with a primitive YAML loader;
-`--training-config` overrides its location. It combines the architecture with
-trained action/state dimensions, checks every name and shape, and exports model
-tensors in bounded safetensors shards. It never opens optimizer/trainer state.
-`conversion_report.json` records source identity, mappings, shapes, dtypes and
-dtype conversion errors. The destination must be new; source files are retained.
-All legacy metadata compatibility and parameter mapping live in this tool.
-The inference package loads the resulting complete native/HF checkpoint and
-does not import or run the converter.
+转换工具使用基础 YAML 加载器读取训练任务的 `config.yaml`，也可以通过 `--training-config` 指定其路径。工具将模型架构与训练时的动作、状态维度合并，逐一校验参数名和形状，再按大小分片导出 safetensors 模型权重。转换过程只读取模型数据，保留源文件，输出必须写入新目录。`conversion_report.json` 记录来源标识、参数映射、形状、数据类型和类型转换误差。旧版元数据兼容和参数映射由转换工具处理，推理包直接加载转换后的完整原生/HF checkpoint，无需导入或运行转换工具。
 
-Set `vae` to the matching Diffusers VAE directory containing `config.json` and
-its model weights, using the existing `AutoencoderKLWan.from_pretrained` loader.
-Encoding, normalization, camera layout and RGB resize follow the native training
-conventions.
+将 `vae` 设为与训练匹配的 Diffusers VAE 目录，其中应包含 `config.json` 和 VAE 权重。加载器使用 `AutoencoderKLWan.from_pretrained` 加载 VAE。视频编码、归一化、相机布局和 RGB 图像缩放均沿用原生训练流程的约定。
 
-## Run inference
+## 运行推理
 
-The [Policy launcher](../../scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh)
-follows the training wrappers: run it in an activated torch_npu/CANN environment
-from any working directory. It selects physical NPU 0 by default and invokes
-the single-process CLI directly, without `torchrun`. Its
-[configuration](../../configs/infer/causal_cosmos3_edge_action_policy.yaml) matches
-the RoboTwin adjust_bottle run: measured state/action columns, training VAE and
-statistics, resolution 256 and concatenated cameras.
+[Policy 启动脚本](../../scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh)沿用训练启动脚本的方式，可在已激活的 torch_npu/CANN 环境中从任意工作目录调用。脚本默认选择物理 NPU 0，直接启动单进程推理，无需 `torchrun`。对应的[推理配置](../../configs/infer/causal_cosmos3_edge_action_policy.yaml)与 RoboTwin 的 adjust_bottle 训练任务一致，使用实测状态和动作列、训练时的 VAE 和统计量、256 分辨率及多相机拼接布局。
 
 ```bash
 bash scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh
@@ -112,94 +77,48 @@ ASCEND_RT_VISIBLE_DEVICES=0 EPISODE=8 OUTPUT_DIR=outputs/policy_step2300_ep8 \
   bash scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh --seed 123
 ```
 
-Defaults are `teacher_forcing`, `policy`, the step 2300 `model/ckpt` directory
-under `outputs/robotwin_adjust_bottle_policy_8npu`, episode 5, start 0, 160 action
-steps and output `outputs/causal_cosmos3_action_policy_infer`. Set `PYTHON_BIN`,
-`INFER_CONFIG`, `CHECKPOINT_PATH`, `DATASET_ROOT`, `OUTPUT_DIR`, `EPISODE`, `START`,
-`MAX_ACTIONS`, `NUM_STEPS`, `HISTORY`, `GUIDANCE` or `SEED` to override these
-settings; trailing CLI arguments take precedence. For a different training run,
-place its trained `config.json` inside the selected checkpoint directory
-and align the data resources. Both DCP and native/HF weight directories are
-accepted through `CHECKPOINT_PATH`. Use a new output directory for another run.
+脚本默认以 `teacher_forcing` 模式执行 `policy` 任务，加载 `outputs/robotwin_adjust_bottle_policy_8npu` 下第 2300 步的 `model/ckpt` 权重目录，从编号为 5 的 episode 的第 0 步开始，最多预测 160 个动作，输出到 `outputs/causal_cosmos3_action_policy_infer`。可通过环境变量 `PYTHON_BIN`、`INFER_CONFIG`、`CHECKPOINT_PATH`、`DATASET_ROOT`、`OUTPUT_DIR`、`EPISODE`、`START`、`MAX_ACTIONS`、`NUM_STEPS`、`HISTORY`、`GUIDANCE` 和 `SEED` 覆盖默认设置，脚本末尾追加的命令行参数优先级最高。切换训练任务时，应将该任务的 `config.json` 放入所选 checkpoint 目录，并同步调整数据资源。`CHECKPOINT_PATH` 支持 DCP 和原生/HF 权重目录。再次运行时请使用新的输出目录。
 
-The launcher enables the sample-local measured history cache by default.
-Use `--no-kv-cache` to run the uncached baseline:
+所有推理入口都使用流式观测和 Transformer KV 缓存。旧配置可以显式指定 `sampling.observation_mode: streaming` 和 `sampling.kv_cache: true`。选择窗口模式、关闭 KV 缓存、或选择正向动力学（FD）或 `all` 任务，都会在启动时报错。
 
-```bash
-OUTPUT_DIR=outputs/policy_uncached \
-  bash scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh --no-kv-cache
-OUTPUT_DIR=outputs/policy_cached \
-  bash scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh --kv-cache
-```
-
-Offline caching supports Policy and IDM in both teacher forcing and rollout, on a
-single process in eval/no-grad mode. `sampling.kv_cache` defaults to `true`.
-FD and `--task all` require `--no-kv-cache` or
-`sampling.kv_cache: false`; they do not silently fall back to uncached inference.
-Observation processing is selected separately with `sampling.observation_mode`
-(or `--observation-mode`): `streaming` incrementally encodes observations;
-`window` encodes a full or bounded RGB window. Both support KV on/off. The default
-is streaming even with `--no-kv-cache`; use `--observation-mode window` to select
-the former uncached input strategy. Pipeline target-block noise and active-vector
-scheduler updates align random draws across KV settings. Keep observation mode
-fixed for a numerical or timing comparison. Different matrix shapes still need
-FP32/BF16 tolerance checks; bitwise equality is not promised.
-
-See the [cache contract](../design/causal_cosmos3_kv_cache.md) for ownership,
-positions, failure handling and numerical validation.
-
-Edit [the configuration](../../configs/infer/causal_cosmos3.yaml) for the
-tokenizer, VAE, measured statistics, cameras and device. Its resource paths
-refer to the authorized 1030 POC example. Keep the exported model's `config.json`
-with its weights.
+在[推理配置](../../configs/infer/causal_cosmos3.yaml)中指定分词器、VAE、基于实测数据的统计量、相机和设备。示例路径指向已获授权的 1030 POC 资源。导出模型的 `config.json` 应与权重放在同一目录。
 
 ```bash
 python tasks/infer/infer_causal_cosmos3.py \
   --config configs/infer/causal_cosmos3.yaml \
   --checkpoint outputs/poc_iter_1000_hf \
-  --mode teacher_forcing --task all --no-kv-cache \
+  --mode teacher_forcing --task inverse_dynamics \
   --dataset /path/to/lerobot_v3 --episode 2 --start 0 --max-actions 64 \
   --output outputs/teacher_episode2
 
 python tasks/infer/infer_causal_cosmos3.py \
   --config configs/infer/causal_cosmos3.yaml \
   --checkpoint outputs/poc_iter_1000_hf \
-  --mode rollout --task policy --no-kv-cache \
+  --mode rollout --task policy \
   --dataset /path/to/lerobot_v3 --episode 2 --start 0 --max-actions 366 \
   --output outputs/rollout_episode2
 
 python tasks/infer/infer_causal_cosmos3.py \
   --config configs/infer/causal_cosmos3.yaml \
   --checkpoint outputs/poc_iter_1000_hf \
-  --mode rollout --task policy --no-kv-cache \
+  --mode rollout --task policy \
   --input-npz /path/to/initial_observation.npz --fps 30 --max-actions 64 \
   --output outputs/rollout_npz
 ```
 
-`--steps`, `--history`, `--seed`, `--guidance`, `--prompt`, `--device`, `--dtype`,
-`--attention-backend`, `--guidance-interval LO HI`, `--normalize-cfg` /
-`--no-normalize-cfg` and `--fixed-step-sigmas SIGMA ...` override configuration.
-The CLI always initializes NPU
-and selects the configured `device`, such as `npu:0`. Defaults are BF16, 20 UniPC
-steps, guidance 1 and 32 historical video latent frames. Training evaluation cadence is separate.
+可通过 `--steps`、`--history`、`--seed`、`--guidance`、`--prompt`、`--device`、`--dtype`、`--attention-backend`、`--guidance-interval LO HI`、`--normalize-cfg` / `--no-normalize-cfg` 和 `--fixed-step-sigmas SIGMA ...` 覆盖配置。命令行工具按 `device` 选择设备，例如指定 `npu:0` 时加载 NPU 运行时并选择该设备。默认配置使用 BF16、20 步 UniPC 采样、引导系数 1，并保留最近 32 个历史视频 latent 帧。训练期间的评估频率单独配置。
 
-`ops_implementation` must match the training recipe. The NPU example uses
-`torch_npu` RoPE and RMSNorm, as in `configs/dit/causal_cosmos3_edge_action.yaml`.
-Switching these operations to eager changes BF16 rounding and model predictions.
-The low-level `load_trained_model` API accepts the same mapping; without it,
-that API retains eager operations for standalone CPU checks.
+`ops_implementation` 必须与训练配置一致。NPU 示例与 `configs/dit/causal_cosmos3_edge_action.yaml` 一样，使用 `torch_npu` 实现的 RoPE 和 RMSNorm。切换为 eager 实现会改变 BF16 的舍入结果，进而影响模型预测。底层 `load_trained_model` 接口接受同一套算子配置。如果省略该配置，该接口使用 eager 实现，便于在 CPU 上独立检查。
 
-Sampling extensions use the same block sampler for all three teacher-forcing
-tasks and Policy/IDM rollout:
+Policy 和 IDM 的各个阶段共用同一块采样器，可通过下列选项配置。
 
-| `sampling` option | Behavior |
+| `sampling` 选项 | 行为 |
 | --- | --- |
-| `guidance_interval: [200, 800]` | Apply CFG only when `200 < timestep < 800`, using model time (`1000 * sigma`). Bounds are strict. Outside this interval use the conditional prediction and skip the unconditional forward. `null` applies CFG at every step when guidance differs from 1. |
-| `normalize_cfg: true` | Scale the guided velocity by `min(1, norm(conditional) / (norm(guided) + 1e-8))`. Compute one norm across the active video/action vector; this only reduces magnitude. Default: `false`. |
-| `fixed_step_sampler_config` | An explicit `t_list` and `sample_type: sde` select fixed-step distilled sampling. A null/missing value inherits this field from the checkpoint config; otherwise use UniPC. |
+| `guidance_interval: [200, 800]` | 按模型时间（`1000 * sigma`）判断，仅在 `200 < timestep < 800` 时使用 CFG。位于边界或区间外时，只计算条件分支的预测，跳过无条件分支。设为 `null` 时，只要引导系数不等于 1，每一步都使用 CFG。 |
+| `normalize_cfg: true` | 将引导后的速度乘以 `min(1, norm(conditional) / (norm(guided) + 1e-8))`。对当前阶段参与采样的视频和动作分量整体计算范数，缩放只会保持或减小幅值。默认值为 `false`。 |
+| `fixed_step_sampler_config` | 显式设置 `t_list` 和 `sample_type: sde` 可启用固定步蒸馏采样。此项缺失或为 `null` 时，先读取 checkpoint 配置中的同名字段。两处均未指定时使用 UniPC。 |
 
-For a matching DMD2-distilled checkpoint, the schedule can be stored in its
-`config.json` or supplied explicitly:
+对于匹配的 DMD2 蒸馏 checkpoint，可将采样序列保存在其 `config.json` 中，也可在推理配置中显式指定。
 
 ```yaml
 sampling:
@@ -208,173 +127,30 @@ sampling:
     sample_type: sde
 ```
 
-The [fixed-step sampler](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/fixed_step.py)
-appends a final zero, predicts `x0 = x_sigma - sigma * velocity`, then draws fresh
-noise to construct the next sigma state. `steps` and `shift` do not change this
-schedule. The pipeline follows the source distilled entry by resolving guidance
-to 1 and exporting that effective setting in `run.json`. The standalone legacy
-checkpoint converter preserves the distilled schedule metadata.
+[固定步采样器](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/fixed_step.py)在序列末尾追加 0，每步先预测 `x0 = x_sigma - sigma * velocity`，再采样新的噪声，构造下一个 sigma 对应的状态。`steps` 和 `shift` 不影响该序列。Pipeline 沿用原蒸馏推理入口的设置，将引导系数设为 1，并在 `run.json` 中记录实际生效的值。独立的旧版 checkpoint 转换工具会保留蒸馏采样序列的元数据。
 
-Initial video/action noise and fixed-step re-noising use separate block-local
-Generators. Fixed-step block records include a `sampler` seed as well as the
-existing `video` and `action` seeds. Conditions and invalid channels are restored
-after every update. Fixed-step quality requires matching distilled weights;
-running its code with an ordinary flow-matching checkpoint only checks runtime
-compatibility.
+视频和动作的初始噪声、固定步采样中的重新加噪分别使用块内独立的随机数生成器。每块的记录包含参与采样的模态及各固定步 SDE 随机流的种子。每次更新后，条件和无效通道均恢复为约定值。评估固定步采样的生成质量需要匹配的蒸馏权重。用普通流匹配 checkpoint 运行这段代码，只能验证运行兼容性。
 
-## Observation, sampling and feedback contract
+## 观测、采样与反馈约定
 
-For the POC, state/target both use `action_unified`, masks use `mask_action`, and
-`target_offset=1`. `state_unified` is a zero placeholder. Targets must represent
-next-step state with complete feedback channels. Initial-observation readers reject incompatible
-column offsets and state/action masks. Use measured
-training statistics. POC XYZ is in millimeters, joints in radians, grippers in
-meters and quaternions in xyzw order; display conversion must not change inputs.
-Unit labels are optional metadata. Inference does not validate a unit whitelist
-or convert physical units; input values and normalization statistics must use
-the same conventions as training. Agibot grippers can retain their native scale.
+在 1030 POC 配置中，状态列和目标列都使用 `action_unified`，掩码都使用 `mask_action`，并设置 `target_offset=1`。`state_unified` 是全零占位列。将预测动作反馈为下一步状态时，动作目标必须表示下一步的物理状态，动作和状态的物理通道映射及实际掩码也必须匹配。用数据集执行 rollout 时，从配置指定的列读取初始状态和掩码。Teacher forcing 则按配置指定的偏移量读取真实动作。
 
-Episode `source_fps` overrides in `meta/episodes.jsonl` are read just as during
-training. They control prompt FPS and mRoPE spacing; storage FPS still determines
-which video frames are decoded. Initial NPZ inputs use the explicit FPS instead.
+归一化应使用训练时基于实测数据得到的统计量。POC 中 XYZ 坐标的单位为毫米，关节角为弧度，夹爪为米，四元数顺序为 xyzw。为显示结果而做的单位转换应仅作用于显示值。单位标签属于可选元数据，推理时不校验单位白名单，也不转换物理单位。输入值和归一化统计量应沿用训练时的单位约定，Agibot 夹爪可以保留原始量纲。
 
-An initial NPZ contains physical floating-point `state[55]`, RGB/HWC uint8 camera
-arrays and a nonempty `prompt` (or `--prompt`). `npz_cameras` maps camera names.
-Supply `state_mask[55]` and `action_mask[55]` for a custom robot; the documented
-Piper schema also supports its fixed valid channel layout. `metadata_json` may
-describe RGB/HWC layout and robot. NPZ requires explicit FPS and horizon.
+推理和训练一样，会读取 `meta/episodes.jsonl` 中按 episode 指定的 `source_fps` 覆盖值。该值决定提示词中的帧率和 mRoPE 的位置间隔，实际解码哪些视频帧仍由存储帧率决定。使用初始观测 NPZ 时，帧率取自配置，也可显式覆盖。
 
-Only current-block unknown regions are sampled. Observed video, conditioned
-actions and invalid channels remain fixed. Video/action use the same block-time
-mapping; condition times are zero. UniPC updates FP32 state with a deterministic
-steps/shift schedule. CFG changes text while retaining physical conditions.
-The current native training recipe has no explicit caption dropout, so guidance
-above 1 requires checking that the checkpoint learned unconditional text inputs.
-Video/action seeds are independent per block. `sample_block(initial_noise=...)`
-accepts actual noise tensors for algorithm comparisons across implementations.
+初始观测 NPZ 包含以物理单位表示的浮点状态 `state[55]`、按 HWC 排列的 uint8 RGB 相机图像，以及非空的 `prompt`（也可通过 `--prompt` 指定）。`npz_cameras` 定义相机名称映射。自定义机器人需提供 `state_mask[55]` 和 `action_mask[55]`，Piper 也支持其预定义的有效通道布局。可在 `metadata_json` 中注明 RGB/HWC 布局和机器人信息。使用 NPZ 推理时，帧率和预测动作步数（horizon）都必须为正。
 
-Window-mode rollout crops RGB history at complete block boundaries and treats
-the new window start as its independent first frame. Streaming uses continuous
-positions; its uncached reference retains the complete latent prefix.
-Partial final blocks use full geometry and export only valid outputs.
-Feedback selects the final valid action before padding. Video is sampled every
-`video_stride` actions: 366 actions with stride 4 produce 92 frames, ending at
-observation 364, and retain all 366 action outputs. Autonomous generation does
-not read future ground truth.
+## 分块推理接口与输出
 
-## Artifacts and verification
+每个 episode 开始时调用一次 `pipe.reset(prompt=caption, fps=control_fps)`。每次预测时，将新增观测封装为 `BlockInput`，传给 `pipe.predict_next_block`。输入包括 CPU 上形状为 `[3,T,H,W]` 的 uint8 RGB 帧、块起点处采用 unified55 布局和物理单位的机器人状态、统一通道布局的布尔掩码、任务类型，以及输入观测在 latent 时间轴上的绝对起点 `start_frame`。
 
-Each new output directory contains `run.json`, `blocks.jsonl`, `generated.mp4`,
-`actions.npz` and `actions.svg`. Arrays contain absolute physical actions, valid
-channel masks and action/video timestamps. SVG blue curves are predictions;
-orange curves are measured targets when available. Teacher forcing also saves
-ground-truth and VAE reconstruction videos and target action arrays. Run metadata
-records effective configuration, checkpoint and input semantics. Block records
-include anchors, feedback state, seeds, history, valid lengths, actual latent
-shapes and temporal padding.
+首次观测只有一帧 RGB，起点为 0。在默认分块配置下，后续每次输入 8 帧 RGB，对应的 latent 起点依次为 1、3、5 等。返回结果包含绝对位置范围、形状为 `[actions_per_block, 55]` 的整块物理动作、整块视频 latent，以及可选的当前块 RGB。离线 Runner 按剩余预测步数裁剪动作，并记录每块的有效步数。要读取所有成功块的视频，在重置前调用 `pipe.get_video_prediction()`。返回的视频快照在重置后仍然可用。
 
-Native VeOmni buckets, resize and padding are preserved. Different reference
-preprocessing can change latent shape, noise and final pixels despite equal
-seeds. Compare algorithms using common prepared tensors/noise, and record each
-native pipeline's geometry for end-to-end comparisons. The POC checkpoint used
-no held-out split, so these examples are training-data replay.
+Python 接口的 `return_video` 默认为 false。离线示例配置启用此项，以便 rollout 将预测 RGB 作为下一块的输入。使用自定义配置时，可通过 `--return-video` 启用当前块的 RGB 返回。Teacher forcing 和在线服务即使关闭逐块返回，也能保存完整的预测视频。保存在 CPU 上的 RGB 帧会随成功块数增加而占用更多内存。
 
-Regression coverage is in
-[`test_causal_cosmos3_inference.py`](../../tests/models/diffusers/test_causal_cosmos3_inference.py)
-and the inference cases in
-[`test_causal_cosmos3_pipeline.py`](../../tests/data/test_causal_cosmos3_pipeline.py).
-CPU and tiny-model checks establish contracts. NPU regression coverage also
-compares training and inference BF16 predictions with their configured operations.
-Full-checkpoint hardware acceptance records are kept in
-`dev-docs/causal_cosmos3_train_infer_audit_20261028/` in the surrounding workspace.
-Graph compilation, EMA, multi-device inference and environment control are
-outside this CLI. Environment control uses the separate client/server entry.
-Forward dynamics currently requires the uncached path.
+两种模式都会写出 `generated.mp4`、`actions.npz`、`actions.svg`、`blocks.jsonl` 和 `run.json`。Teacher forcing 还会写出真实视频 `ground_truth.mp4`，并在 NPZ 中保存以物理单位表示的真实动作和真实视频时间戳 `ground_truth_video_timestamps`。
 
+预测视频从第一帧生成画面开始，按完整块保存。真实视频从初始观测开始，到视频采样步幅（stride）能整除的最后一个有效源步为止。两份 MP4 的帧率都等于控制帧率除以视频采样步幅，NPZ 中的源时间戳保留数据集的原始时间。以默认分块配置为例，请求 35 个动作时，得到 35 个动作、16 帧预测视频和 9 帧真实视频。请求 3 个动作时，得到 3 个动作、8 帧预测视频和 1 帧真实视频。
 
-## IDM and shared online/offline sampling
-
-`--task inverse_dynamics` is supported with either `--kv-cache` or
-`--no-kv-cache`. There are two distinct input contracts:
-
-- **Teacher forcing:** the dataset supplies this block's real video and measured
-  state. Video remains fixed; only actions are denoised. The exported video is a
-  VAE reconstruction of the supplied condition, not an independent prediction.
-- **Rollout / live serving:** no future video is available. A Policy prior jointly
-  predicts video/actions; its action output is discarded. IDM then holds the
-  predicted video fixed and resamples actions with an independent, deterministic
-  action-stage noise stream. This follows the current Scheme B
-  visibility (video can depend on state and jointly generated actions), rather
-  than copying the older branch's modality-specific masks. The checkpoint must
-  support both Policy and IDM conditioning for this two-stage use.
-
-Both stages use the same loaded model; separate Policy/IDM checkpoint switching
-is not implemented. Offline action-as-state feedback additionally requires
-identical state/target columns and masks with `target_offset: 1`, plus matching
-physical channel mappings. Declare this only when targets really represent the
-next state; arbitrary robot commands are not interchangeable with state.
-
-```bash
-# Known future video -> actions
-python tasks/infer/infer_causal_cosmos3.py \
-  --config configs/infer/causal_cosmos3.yaml --checkpoint /path/to/checkpoint \
-  --mode teacher_forcing --task inverse_dynamics --kv-cache \
-  --dataset /path/to/episode_dataset --episode 0 --max-actions 64 \
-  --output outputs/idm_teacher
-
-# Initial observation -> predicted video -> inferred actions -> model feedback
-python tasks/infer/infer_causal_cosmos3.py \
-  --config configs/infer/causal_cosmos3.yaml --checkpoint /path/to/checkpoint \
-  --mode rollout --task inverse_dynamics --kv-cache \
-  --dataset /path/to/episode_dataset --episode 0 --max-actions 64 \
-  --output outputs/idm_rollout
-```
-
-Use the matching trained configuration/assets; the paths above are placeholders.
-Replace `--kv-cache` with `--no-kv-cache` to isolate the reference path.
-`sample_rollout_block` is shared by offline rollout and live serving. Offline
-rollout feeds back decoded predicted pixels and the last valid action as state;
-live serving feeds back real client observations and measured state. These are
-not equivalent evaluations. Offline rollout preserves valid output counts for a partial tail; live feedback requires full blocks.
-
-IDM teacher forcing streams the first frame, then the current target video block.
-The current condition is not added to historical KV until the next block. A
-short final block uses the same padded condition as the full-pack reference but
-has no subsequent history update. Each sampling pass builds `IDMBlockKVCache`
-from the immutable current video/state; all denoising steps reuse its K/V. The
-next pass builds new conditions while retaining compatible text/clean-history KV.
-
-For streaming model-only rollout, decoded RGB is re-encoded incrementally, with
-absolute episode positions and bounded Transformer KV. Decode retains the latent
-prefix and decodes the whole generated sequence, so decode cost and CPU latent
-storage still grow with horizon. This is not a constant-cost end-to-end rollout.
-With `observation_mode=streaming`, the no-KV reference retains the same latent
-prefix and absolute positions and recomputes full-pack outputs. With
-`observation_mode=window`, both KV settings encode the same bounded RGB window;
-KV is rebuilt within each window. Target-block noise is aligned in both cases.
-Do not compare different observation modes as if they differed only in KV.
-
-
-## Observation strategy versus KV switch
-
-```yaml
-sampling:
-  observation_mode: streaming
-  kv_cache: false
-```
-
-This retains streaming VAE preprocessing and disables Transformer KV reuse only.
-It is a more expensive reference path: the complete encoded prefix is retained
-for full-pack recomputation. To use bounded-window input instead, set
-`observation_mode: window`; KV on/off is supported there too, but window caches
-are rebuilt rather than reused across moving windows. CLI overrides:
-
-```bash
-# Same streaming observations, cached versus reference
-python tasks/infer/infer_causal_cosmos3.py ... --observation-mode streaming --kv-cache
-python tasks/infer/infer_causal_cosmos3.py ... --observation-mode streaming --no-kv-cache
-```
-
-`blockwise_noise` is an internal sampler option enabled by the pipeline; initial
-noise and fixed-step fresh noise are aligned to target rows instead of context
-padding. Consequently older revision outputs under the same seed may change.
+每块的随机种子按 `cosmos3-latent-start-v2` 规则，由基础种子、目标块的 latent 起点和随机流共同决定。IDM 分别记录两个阶段的种子。比较多次运行结果时，可核对输出文件中的输入来源、实际生效的选项和各块的位置范围。[KV 缓存与 VAE 流状态的管理](../design/causal_cosmos3_kv_cache.md)

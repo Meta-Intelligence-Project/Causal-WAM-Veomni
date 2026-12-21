@@ -4,7 +4,7 @@
 `cosmos_framework/inference/causal_action/`，保留其
 `cosmos-causal-action-v2` WebSocket + MessagePack/NumPy 协议、原生 joint/EEF
 字典、完整 block 反馈和客户端坐标转换，模型端使用 VeOmni 的
-[CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference.py#L124)。
+[CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L122)。
 运行时不依赖 Cosmos Framework checkout。
 
 服务端使用通用 unified55 状态/动作协议，不加载 RoboTwin 环境或资产。
@@ -18,8 +18,8 @@
   设备接入约定见 [RobotDevice 接口](causal_policy_client.md)。
 - [RoboTwin 适配](../../tasks/client_server/client/robotwin/simulator.py#L137)提供 `RoboTwinDevice`，封装观测、动作执行、EEF 坐标转换和结束判断；runner 负责环境、任务与评测组织。
   从仓库根目录运行 `python -m tasks.client_server.client.robotwin`；在独立仿真环境中也可按下文的绝对路径启动。
-- [服务端](../../tasks/client_server/server/server.py#L19)负责连接和模型会话，模型推理仍由 `CausalInferenceSession` 执行。
-- [推理会话](../../tasks/client_server/server/session.py#L60)管理真实观测历史、VAE/KV 缓存和 Causal Cosmos3 采样。
+- [服务端](../../tasks/client_server/server/server.py#L19)负责连接和模型会话，模型推理由 Session 提交给 Pipeline。
+- [推理会话](../../tasks/client_server/server/session.py#L60)校验协议并把真实观测转换成 Pipeline 的 BlockInput。
 - [Unified55 适配](../../tasks/client_server/server/adapter.py#L11)将协议字典映射到 55 维状态/动作通道。
 - [通信协议](../../tasks/client_server/wire.py#L31)由 client 和 server 共用，不依赖 VeOmni/Torch。
 
@@ -63,7 +63,7 @@ client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命�
 
    等待 `Causal inference listening`。支持 `--statistics`、`--adapter-config`、
    `--fps`、`--steps`、`--history`、`--seed` 覆盖；`--history` 与 VeOmni 原生
-   推理一致，单位是 latent 帧。默认 32 actions/block、10 步采样、guidance=1，
+   推理一致，单位是 latent 帧。默认 32 actions/block、20 步采样、guidance=1，
    每轮执行完整 32 步。`sampling.kv_cache: true` 默认开启跨请求缓存，也可显式传 `--kv-cache`。无需分布式初始化。
 
    本机已配置的 adjust_bottle checkpoint 可直接启动：
@@ -158,25 +158,14 @@ EEF 协议始终使用数据集坐标的 `xyz+xyzw`。客户端负责与 RoboTwi
 
 ## 请求生命周期与历史
 
-连接成功后 server 先发送 metadata。一个 server 同时接收一个仿真客户端，其他连接
-以 1013 拒绝；断线后清空 episode 状态，保留已加载模型。
-server 的独立 I/O 线程每 20 秒发送 ping，20 秒未收到 pong 时关闭连接，帮助发现
-异常失联的客户端；正在运行的推理会完成后再释放模型会话。
-退出服务时会停止监听、关闭已有连接并等待正在执行的推理结束，再清空会话状态。
+Server 同时接收一个客户端。新连接获得占用后绑定执行设备，调用
+`CausalCosmos3ServerSession.reset()` 清理旧 episode，再发送 metadata。占用期间其他连接以 1013 拒绝。
 
-1. `reset` 请求包含 `prompt`、`control_mode` 和可选的 `record_video`。
-2. 第一轮请求包含三路原始 RGB `obs`、原生 `state`、`observation_step=0`。
-3. 客户端执行完整 block，逐动作采集图像。下一请求包含新的 32 帧图像、最后状态、
-   `executed_steps=32`、`observation_step=32`，依此类推。
-4. server 抽取第 4、8、…、32 帧，逐相机按训练的 resolution bucket、画布矩形和
-   PyAV BICUBIC 预处理，再用真实观测历史和最新状态采样下一块。
-5. 重复/乱序请求、不完整反馈、mask 注入、未 reset 的 prompt/mode 变更被拒绝。
-   模型执行失败会丢弃会话状态并返回 `reset_required=true`，客户端需重新 reset。
-
-推理响应包含 `action`、`execute_steps`、`observation_step`、`revision` 和
-`server_timing.infer_ms`；首个响应还包含完整的 `structured_prompt`。
-协议客户端也可以直接导入
-[InferenceClient](../../tasks/client_server/client/runtime.py#L166)。
+1. 首次请求携带非空 prompt、三路真实 RGB、物理状态和 `observation_step=0`。客户端也可先单独发送 reset 绑定任务。
+2. 客户端执行完整动作块，逐步采集真实图像。下一请求包含 32 组相机帧、末步状态、`executed_steps=32` 和 `observation_step=32`。
+3. 服务端选取第 4、8、…、32 帧，按训练布局缩放，再调用 Pipeline。响应保留动作、步数、派生的 revision 和计时，首次附带 structured_prompt。
+4. 启用顶层 `return_video` 或 `--return-video` 时，响应另含 uint8 RGB `video[T,H,W,3]` 和 `video_fps`。默认只返回动作和元信息。
+5. 输入错误以 1008 关闭，计算、转换和编码等内部错误以 1011 关闭。服务端尽可能发送含 error、error_code、reset_required 和 connection_closing 的错误包。在途计算退出后释放连接占用。重新连接从新的真实观测开始。
 
 客户端还会将每次动作预测请求的 `client_round_trip_ms` 写入 `requests.json`，单位为毫秒。
 计时从调用 `client.infer(request)` 前开始，到包含 actions 的响应接收并解包后结束，
@@ -193,16 +182,9 @@ video KV 跨请求复用；denoise 只计算当前 video/action/state，不重�
 Cosmos 参考项目的 `history` 是训练块数，二者数值不能直接等同。淘汰后保留 episode
 绝对 mRoPE 时间坐标，state 和 action 从本轮实际观测边界对齐。当前 state 只用于本轮
 预测和相对动作解码，不写入视觉历史；预测视频、预测动作均不作为下一轮真实反馈。
-reset、断线或模型异常会清空 VAE、各 CFG 分支的 KV 和时间游标。连接 metadata 的
-`kv_cache=true`、`implementation=veomni-observation-kv` 可用于确认服务模式。
-
-`--no-kv-cache` 只关闭 Transformer KV 复用。默认的 streaming 路径保持相同的
-流式 VAE 输入和绝对位置，保存完整 latent 前缀用于参考重算；选择
-`--observation-mode window` 才会重新编码有界 RGB 窗口。比较 KV 开关时应固定
-observation mode；FP32 测试对齐观测和噪声，在数值容差内比较输出。
-BF16 因矩阵形状和核分组变化，不保证逐位一致。
-不支持半 block 执行或 RTC 异步规划；提前成功或到达任务上限时，客户端直接结束，
-不向 server 填补未执行的帧。
+连接 metadata 包含 `kv_cache=true`、`observation_mode=streaming` 和 `video_decode_mode=whole_sequence`。
+每个成功块都保存完整预测 RGB。显式 reset、新连接初始化和服务关闭清空累计录像。
+提前成功或到达任务上限时，客户端直接结束并读取录像，实际执行量记录在 executed_steps。
 
 ## 仿真与产物
 
@@ -220,74 +202,12 @@ metrics 记录已完成/成功轮数和 `success_rate`；不稳定 seed 与专�
 成功率分母。`--max-steps` 单位是 `take_action()` 次数；client 场景 seed 和 server
 采样 seed 各自独立。
 
-启用视频记录时 server 只累计首个观测 latent 和每轮预测 latent，结束后收到
-`finish_video` 才整段解码一次并返回 MP4。视频按 `fps/video_stride` 播放，包含首帧；
-它可能包含最后一个 block 内未执行的预测。记录所需 CPU 内存随 episode 长度增长。
-`--video-fps` 只控制客户端观测视频播放速度，不调度控制循环。
+指定输出目录且存在成功预测时，客户端在正常连接内发送 `finish_video`，以
+`fps/video_stride` 保存累计的完整预测块。录像从第一张预测 RGB 开始，最后一个块中途结束也保留整块。
+同一连接可以重复读取录像。客户端实测观测录像使用 `--video-fps` 指定的帧率。
 
-## 验证范围
+## Policy 与 IDM
 
-[测试](../../tests/models/diffusers/test_causal_cosmos3_robotwin.py)使用 CPU 原生采样器、
-替代 VAE、假仿真环境和真实本机 WebSocket 连接，检查跨请求 text/observed KV 复用、反馈抽帧、历史裁剪、绝对动作
-重锚定、掩码、错误恢复、单连接和重连，以及 MessagePack NumPy 编码。
-另有原生小模型在线/完整历史采样数值对照、CFG 分支和多次淘汰检查，以及真实小型 Wan VAE 的流式/整段编码对照。
-本机使用 step 2300 DCP 真实训练权重，在 NPU 上通过本地 WebSocket 回放 adjust_bottle
-`episode_index=5` 的三轮实测 RGB/state（第 0、32、64 步），验证了缓存对象跨请求复用、
-一次 text prefill、3 latent 历史预算的实际淘汰和断线清理。结果记录在
-`outputs/robotwin_kv_validation_20261111/session.json`。此验证不等同于 RoboTwin/SAPIEN
-闭环仿真；尚未评估真实仿真成功率。
-
-
-## Policy / IDM 在线任务选择
-
-服务端配置 `task: policy`（默认）或 `task: inverse_dynamics`，CLI `--task`
-优先于 YAML。客户端无需改消息格式，连接元数据 `mode` 会返回实际任务。
-模型需支持所选任务；IDM 在线两阶段要求 checkpoint 支持 Policy 与 IDM 条件。
-两阶段复用同一套已加载模型，不会自动切换独立的 Policy/IDM 权重。
-
-```bash
-CHECKPOINT_PATH=/path/to/checkpoint \
-  bash scripts/causal_cosmos3/server_scripts/server.sh \
-    --task inverse_dynamics --kv-cache
-# 只关闭 Transformer KV；保留相同的流式 VAE 观测：
-CHECKPOINT_PATH=/path/to/checkpoint \
-  bash scripts/causal_cosmos3/server_scripts/server.sh \
-    --task inverse_dynamics --no-kv-cache
-```
-
-脚本不强制开启缓存；`sampling.kv_cache` 控制默认值，CLI 可覆盖。
-Policy 联合预测视频与动作；IDM 先联合预测视频/动作、丢弃第一阶段动作，
-再固定预测视频，使用独立随机流推断动作。当前协议没有真实未来视频输入，所以它不是
-离线“给定真实未来视频反推动作”的 teacher-forcing 接口。
-
-```text
-Client reset + 指令 → Server 清空 VAE/KV
-Client 真实画面 + 状态
-  → VAE → 追加真实历史 KV
-  → Policy prior 预测视频
-  → IDM 条件视频/状态预填充（只用于本次动作采样）
-  → 多步动作去噪复用固定 KV → 返回动作
-Client 执行 → 返回真实画面/状态 → 下一轮
-```
-
-IDM 条件缓存不进入下一轮真实历史，也不跨 reset 保留。两条 CFG 分支独立。
-视频预测、IDM 动作采样或历史编码失败后，会话清空并要求客户端 reset。
-本功能共用离线的 `sample_rollout_block`，不更改客户端动作执行流程。
-
-
-## 观测策略与中性命名
-
-`InferenceServer` 管通信，`CausalInferenceSession` 管一个 episode 的推理状态，
-`InferenceClient` 管客户端请求。实现位于 `server/session.py`，旧 `server/policy.py`
-保留兼容导入。客户端实现位于 `client/runtime.py`，设备接口为 `RobotDevice`；
-旧 `client/policy.py` 和 `PolicyDevice` 保留兼容导入与别名。协议标识不变。
-
-`sampling.observation_mode` 独立选择 `streaming`（默认）或 `window`；CLI 为
-`--observation-mode`。`--no-kv-cache` 不再关闭流式 VAE，也不切换历史位置策略。
-四种组合均可使用。`streaming + false` 保存完整 latent 前缀用于参考重算，
-长 episode 的内存和计算成本会增长；`window + true` 重建每个窗口内的缓存，
-避免把不同 VAE 上下文或局部位置下的 KV 混用。
-
-流式 VAE 保存的是卷积中间状态，与 Transformer KV 是两种独立缓存。
-客户端发送执行后的实际图像；服务端预测视频不会代替下一次真实观测。
-历史以实际观测重新编码、更新，不是预测图像与实际图像相加。reset 清理两类状态。
+`--task policy` 联合生成视频与动作。`--task inverse_dynamics` 先生成视频，在每个 CFG 分支
+临时压入视频 KV 后再采样动作。两阶段沿用同一组模型权重和同一目标范围。下一块仍使用机器人真实反馈。
+记录与验证范围见[实施记录](../design/causal_cosmos3_inference_implementation_zh.md)。

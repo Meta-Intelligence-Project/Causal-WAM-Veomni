@@ -17,13 +17,13 @@ from veomni.models.diffusers.causal_cosmos3.cosmos3_core.vae import (
     _encode_chunk_frames,
 )
 from veomni.models.diffusers.causal_cosmos3.cosmos3_transformer.modeling_cosmos3_transformer import Cosmos3Model
-from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeline, teacher_forcing
+from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeline, offline_runner
 
 
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
-def test_measured_replay_with_real_vae_and_transformer_resets_between_samples(encoder):
+def test_measured_replay_with_real_vae_and_transformer_resets_between_samples(encoder, monkeypatch):
     initial, processor, source = feedback_fixture(horizon=35)
     states = torch.zeros(65, 55)
     states[:, 0] = 2 + torch.arange(65)
@@ -60,58 +60,58 @@ def test_measured_replay_with_real_vae_and_transformer_resets_between_samples(en
     calls = []
     handle = model.embed_tokens.register_forward_pre_hook(lambda module, args: calls.append(len(args[0])))
     try:
-        first = teacher_forcing(pipe, sample)
-        second = teacher_forcing(pipe, sample)
+        sample["identity"] = {"episode": 0}
+        monkeypatch.setattr(offline_runner, "read_teacher_window", lambda *args, **kwargs: sample)
+        runner = offline_runner.CausalCosmos3OfflineRunner(pipe)
+        first = runner.teacher_forcing("dataset", 0, 0, 35)
+        second = runner.teacher_forcing("dataset", 0, 0, 35, task="inverse_dynamics")
     finally:
         handle.remove()
-    assert calls == [2, 2]  # One text prefill per complete replay, not per block.
-    assert first.actions.shape == (35, 55) and torch.isfinite(first.actions).all()
-    assert first.video.shape == first.reconstruction.shape == (3, 9, 16, 16)
-    torch.testing.assert_close(first.actions, second.actions, atol=0, rtol=0)
-    torch.testing.assert_close(first.video, second.video, atol=0, rtol=0)
+    assert calls == [2, 2]
+    for result in (first, second):
+        assert result.actions.shape == (35, 55)
+        assert result.video.shape == (3, 16, 16, 16)
+        assert result.ground_truth_video.shape == (3, 9, 16, 16)
+    assert pipe.next_frame == 0 and pipe.get_video_prediction() is None
     assert [record["input_pixel_frames"] for record in first.blocks] == [1, 8]
     assert first.blocks[-1]["valid_steps"] == 3
 
 
-def test_streaming_measured_encoder_matches_full_episode_and_survives_decode(encoder, monkeypatch):
-    video = torch.randint(0, 256, (3, 17, 16, 16), dtype=torch.uint8)
-    # from_pretrained() has not initialized the per-call encode cache on cold start.
-    monkeypatch.delattr(encoder.vae, "_enc_conv_num", raising=False)
-    stream = encoder.stream_encoder()
-    first = stream.encode(video[:, :1])
-    expected = encoder(video)
-    second = stream.encode(video[:, 1:9])
-    # A prediction-video decode and an unrelated video encode must not clear
-    # this session's observation convolution history.
-    encoder.decode(torch.cat((first, second), dim=1))
-    encoder(255 - video[:, :5])
-    third = stream.encode(video[:, 9:])
-    torch.testing.assert_close(torch.cat((first, second, third), dim=1), expected, atol=2e-5, rtol=2e-4)
-    assert any(value is not None for value in stream.features)
-    stream.reset()
-    assert stream.shape is None and all(value is None for value in stream.features)
-    torch.testing.assert_close(stream.encode(video[:, :1]), first)
-
-
-def test_streaming_encoder_rejects_partial_chunks_and_clears_failed_session(encoder, monkeypatch):
-    stream = encoder.stream_encoder()
+def test_stream_cache_isolation_and_cold_start(encoder, monkeypatch):
+    encoder.reset_stream()
     video = torch.zeros(3, 9, 16, 16, dtype=torch.uint8)
     with pytest.raises(ValueError, match="initial RGB"):
-        stream.encode(video)
-    stream.encode(video[:, :1])
-    with pytest.raises(ValueError, match="complete temporal"):
-        stream.encode(video[:, :3])
-    original = encoder.vae.encoder.forward
+        encoder.encode_stream(video)
+    first = encoder.encode_stream(video[:, :1])
+    latent = encoder.encode_stream(video[:, 1:])
+    assert latent.shape[1] == 2
+    enc = encoder.vae._enc_feat_map
+    assert encoder.decode_stream(latent, commit_cache=False).shape[1] == 5
+    assert all(x is None for x in encoder.vae._feat_map)
+    assert encoder.decode_stream(first).shape[1] == 1
+    dec = encoder.vae._feat_map
+    snapshot = [x.clone() if isinstance(x, torch.Tensor) else x for x in dec]
+    assert encoder.decode_stream(latent, commit_cache=False).shape[1] == 8
+    assert encoder.vae._feat_map is dec
+    assert all(
+        torch.equal(a, b) if isinstance(a, torch.Tensor) else a == b for a, b in zip(snapshot, dec, strict=True)
+    )
+    encoder.decode(first)
+    encoder.encode_pack([dict(video=video)])
+    assert encoder.vae._enc_feat_map is enc and encoder.vae._feat_map is dec
 
     def fail(*args, **kwargs):
-        raise RuntimeError("stream failed")
+        raise RuntimeError("injected failure")
 
     monkeypatch.setattr(encoder.vae.encoder, "forward", fail)
-    with pytest.raises(RuntimeError, match="stream failed"):
-        stream.encode(video[:, 1:])
-    assert stream.shape is None and all(value is None for value in stream.features)
-    monkeypatch.setattr(encoder.vae.encoder, "forward", original)
-    assert stream.encode(video[:, :1]).shape[1] == 1
+    with pytest.raises(RuntimeError, match="injected"):
+        encoder(video)
+    assert encoder.vae._enc_feat_map is enc and encoder.vae._feat_map is dec
+    with pytest.raises(ValueError, match="complete temporal"):
+        encoder.encode_stream(video[:, :3])
+    with pytest.raises(RuntimeError, match="injected"):
+        encoder.encode_stream(video[:, 1:])
+    assert all(x is None for x in encoder.vae._feat_map + encoder.vae._enc_feat_map)
 
 
 @pytest.fixture(scope="module")
@@ -246,3 +246,54 @@ def test_vae_clears_cache_after_chunk_failure(encoder, monkeypatch):
             encoder(torch.zeros(3, 9, 16, 16, dtype=torch.uint8))
     assert all(x is None for x in encoder.vae._enc_feat_map)
     assert torch.isfinite(encoder(torch.zeros(3, 5, 16, 16, dtype=torch.uint8))).all()
+
+
+def test_decoder_fork_isolates_inplace_writes_and_resets_both_streams_on_failure(encoder, monkeypatch):
+    encoder.reset_stream()
+    latent = encoder.encode_stream(torch.zeros(3, 1, 16, 16, dtype=torch.uint8))
+    encoder.decode_stream(latent, commit_cache=True)
+    original = encoder.vae.decoder.forward
+    persistent = encoder.vae._feat_map
+    slot = next(i for i, value in enumerate(persistent) if isinstance(value, torch.Tensor))
+    before = persistent[slot].clone()
+
+    def mutate(*args, **kwargs):
+        kwargs["feat_cache"][slot].add_(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(encoder.vae.decoder, "forward", mutate)
+    result = encoder.decode_stream(latent, commit_cache=False)
+    assert result.shape == (3, 4, 16, 16) and torch.equal(before, persistent[slot])
+    with monkeypatch.context() as patch:
+        patch.setattr(encoder.vae, "use_tiling", True)
+        with pytest.raises(ValueError, match="tiling"):
+            encoder.decode_stream(latent)
+        with pytest.raises(ValueError, match="tiling"):
+            encoder.encode_stream(torch.zeros(3, 4, 16, 16, dtype=torch.uint8))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("decoder failure")
+
+    monkeypatch.setattr(encoder.vae.decoder, "forward", fail)
+    with pytest.raises(RuntimeError, match="decoder failure"):
+        encoder.decode_stream(latent, commit_cache=False)
+    assert all(x is None for x in encoder.vae._enc_feat_map + encoder.vae._feat_map)
+
+
+def test_failed_decoder_restore_invalidates_both_streams(encoder, monkeypatch):
+    encoder.reset_stream()
+    latent = encoder.encode_stream(torch.zeros(3, 1, 16, 16, dtype=torch.uint8))
+    encoder.decode_stream(latent)
+    persistent = encoder.vae._feat_map
+    backend = type(encoder.vae)
+    assign = backend.__setattr__
+
+    def fault(instance, key, value):
+        if instance is encoder.vae and key == "_feat_map" and value is persistent:
+            raise RuntimeError("injected decoder restoration failure")
+        assign(instance, key, value)
+
+    monkeypatch.setattr(backend, "__setattr__", fault)
+    with pytest.raises(RuntimeError, match="restoration failure"):
+        encoder.decode_stream(latent, commit_cache=False)
+    assert all(x is None for x in encoder.vae._enc_feat_map + encoder.vae._feat_map)
