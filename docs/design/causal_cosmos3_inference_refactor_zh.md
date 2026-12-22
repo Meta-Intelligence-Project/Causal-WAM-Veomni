@@ -96,7 +96,7 @@ flowchart LR
 
 | 运行方式 | 第二块的 8 帧 RGB | 第二块的起始状态 |
 | --- | --- | --- |
-| 在线 Session | 客户端执行第一块动作后回传实测图像，Session 取第 4、8、…、32 步的画面 | 执行完第 32 步后的实测状态 |
+| 在线 Session | 客户端回传第 4、8、…、32 步后的实测图像，Session 校验并拼接 | 执行完第 32 步后的实测状态 |
 | 离线 teacher forcing | 数据集中同一段的 8 帧实测图像 | 数据集记录的第 32 步块边界状态 |
 | 离线 rollout | 第一块解码出的 8 帧预测画面 | 第一块最后一个有效的绝对动作，此处为第 32 个动作 |
 
@@ -153,7 +153,7 @@ sequenceDiagram
 | [CachedInference](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/inference_cache.py#L24) 及其子类 | 每个实例维护一个 CFG 分支的文本和观测视频 KV。Policy / IDM 子类复用这些 KV，在给定时间步执行一次模型前向，返回视频或动作的速度预测。IDM 子类还提供临时挂载和恢复生成视频 KV 的接口 | 遍历去噪时间步、合并 CFG 分支、选择采样阶段 |
 | Sampler（[sampling.sample_block](../../veomni/models/diffusers/causal_cosmos3/inference/sampling.py#L18)） | 执行一个采样阶段。初始化噪声，遍历调度器的时间步，调用对应的 `CachedInference` 子类计算速度，按需合并 CFG 分支，再以 `scheduler.step()` 更新样本。返回该阶段的结果和随机种子 | 决定 Policy / IDM 的阶段顺序、维护跨块观测 KV、推进 episode |
 
-Session 仍负责把客户端的每步多相机观测转成训练布局的 RGB 序列，保留现有
+Session 负责把客户端按 `video_stride` 采样的多相机观测转成训练布局的 RGB 序列，保留现有
 `_cameras()` / `_compose()` / `Unified55Adapter`。离线 reader 负责相应的数据集适配。
 两边复用现有 `camera_layout` 等数据工具；Pipeline 接收统一张量，不解释相机协议字段。
 
@@ -880,9 +880,9 @@ temporary_video_condition 不跨请求保留、不允许嵌套或交错，动作
 
 实施时从 [validate_feedback](../../veomni/data/causal_cosmos3/readers/observation.py#L155) 移除对列名相同和固定偏移的要求。例如 `state=state_unified`、`target=action_unified`、`target_offset=0` 可以用于数据集 rollout。动作回馈为下一状态时仍检查通道 mapping、映射后的有效 mask 和统计几何；两个 mask 的源列可以不同。
 
-在线仍完整执行 32 步再反馈 32 组相机图像，服务端抽成 8 个视频帧，编码为 2 个新 latent
+在线完整执行 32 步后，客户端反馈采样后的 8 组相机图像，服务端拼接后编码为 2 个新 latent
 （默认几何）。客户端在块内结束时不发送半块反馈，见
-[客户端循环](../../tasks/client_server/client/runtime.py#L381)。
+[客户端循环](../../tasks/client_server/client/runtime.py#L388)。
 
 ### 5.5 预测解码的观测前缀与临时分支
 

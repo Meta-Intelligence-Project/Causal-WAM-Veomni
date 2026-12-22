@@ -9,6 +9,7 @@ from tempfile import TemporaryDirectory
 import numpy as np
 import torch
 
+from tasks.client_server import PROTOCOL
 from veomni.data.causal_cosmos3.transforms.layout import camera_layout
 from veomni.models.diffusers.causal_cosmos3.inference import BlockInput, validate_task
 from veomni.models.diffusers.causal_cosmos3.inference.io import write_video
@@ -72,7 +73,7 @@ class CausalCosmos3ServerSession:
     @property
     def metadata(self):
         return dict(
-            protocol="cosmos-causal-action-v2",
+            protocol=PROTOCOL,
             implementation="veomni-observation-kv",
             observation_mode=self.pipe.observation_mode,
             kv_cache=self.pipe.kv_cache,
@@ -198,15 +199,10 @@ class CausalCosmos3ServerSession:
             raise ValueError(f"Expected observation_step={expected}, got {step!r}")
         if step and (type(request.get("executed_steps")) is not int or request["executed_steps"] != self.size):
             raise ValueError(f"Expected executed_steps={self.size}, got {request.get('executed_steps')!r}")
-        cameras, shapes = self._cameras(request.get("obs"), self.size if step else 1)
+        frames = self.pipe.geometry.video_frames_per_block if step else 1
+        cameras, shapes = self._cameras(request.get("obs"), frames)
         state = torch.from_numpy(self.adapter.assemble_state(request.get("state")))
         state = self.pipe.processor.template.sanitize(state, self.adapter.state_mask)
-        # Select the initial frame, then measured endpoints stride, 2*stride, ...
-        if step:
-            cameras = {
-                key: value[self.pipe.geometry.video_stride - 1 :: self.pipe.geometry.video_stride]
-                for key, value in cameras.items()
-            }
         self.stage = "camera composition"
         pixels = self._compose(cameras)
         if not step and self.pipe.caption != prompt:

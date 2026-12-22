@@ -87,11 +87,11 @@ veomni/
 │   ├── causal_cosmos3.py  Cosmos3 video/action training and packing; shared fixed-noise validation and periodic callback
 │   │   Independent generation lives in models/diffusers/causal_cosmos3/inference/.
 │   │   tasks/infer/infer_causal_cosmos3.py provides teacher forcing and pixel-feedback rollout.
-│   │   tasks/client_server/server/server.py serves one unified55 client via the v2 WebSocket protocol;
+│   │   tasks/client_server/server/server.py serves one unified55 client via the v3 WebSocket protocol;
 │   │   tasks/client_server/server/session.py owns protocol state and submits canonical blocks to the pipeline.
 │   │   tasks/client_server/server/adapter.py maps joint_action/endpose dictionaries to canonical unified55 channels.
 │   │   tasks/client_server/client/robotwin/__main__.py runs in the simulator environment without VeOmni/Torch.
-│   │   tasks/client_server/client/runtime.py owns RobotDevice, the generic run_episode loop, timing and recordings;
+│   │   tasks/client_server/client/runtime.py owns RobotDevice, run_episode, stride sampling, timing and recordings;
 │   │   client/policy.py and PolicyDevice remain compatibility imports/aliases;
 │   │   tasks/client_server/client/robotwin/simulator.py provides RoboTwinDevice and owns task/environment/pose adaptation.
 │   │   Its T_WORLD_BASE fixes the shared ALOHA base pose; the client needs no EEF config/dataset CLI arguments.
@@ -130,7 +130,10 @@ token encoding and cached attention from `CachedInference`. The pipeline selects
 sampling stages and `inference/sampling.py` runs the schedule for each stage.
 Policy jointly denoises video and actions. IDM denoises and prefills video from text and video history,
 then conditions each action denoising step on the fixed video KV and robot state. `inference/offline_runner.py` reads dataset or NPZ inputs and owns both
-offline loops, including trimming full action predictions to the requested horizon. `inference/io.py` exports the completed result. Online protocol state
+offline loops, including trimming full action predictions to the requested horizon.
+The online client and offline dataset reader select the initial observation and
+each video_stride endpoint. Rollout feeds back decoded blocks at that same rate.
+`inference/io.py` exports the completed result. Online protocol state
 lives in `CausalCosmos3ServerSession`. See `docs/design/causal_cosmos3_kv_cache.md`.
 
 ### FlexAttention package

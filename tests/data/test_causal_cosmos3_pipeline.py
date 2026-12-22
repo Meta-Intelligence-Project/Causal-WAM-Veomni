@@ -2575,6 +2575,33 @@ def test_inference_initial_reader_requests_only_one_observation(roots, monkeypat
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("stride", [2, 4])
+def test_inference_reader_samples_endpoints_relative_to_start(roots, monkeypatch, stride):
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+    from veomni.data.causal_cosmos3.readers.observation import read_teacher_window
+    from veomni.data.causal_cosmos3.transforms.processing import Geometry
+
+    def decode(path, timestamps, output, **kwargs):
+        output[:] = np.rint(timestamps * 30).astype(np.uint8)[None, :, None, None]
+
+    monkeypatch.setattr(reader, "decode_into", decode)
+    sample = read_teacher_window(
+        roots[0],
+        17,
+        3,
+        64,
+        source=dict(cameras=dict(head="cam"), viewpoint="ego_view"),
+        processor=ActionProcessor(statistics()),
+        geometry=Geometry(video_stride=stride),
+        tokenize=tokenize,
+        task="policy",
+        history=3,
+    )
+    assert sample["video"][0, :, 0, 0].tolist() == list(range(3, 68, stride))
+    assert sample["conditioning_fps"] == 25 / stride
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_inference_fps_prompt_and_payload_match_training_dataset(roots, monkeypatch):
     import veomni.data.causal_cosmos3.readers.lerobot as reader
     from veomni.data.causal_cosmos3.readers.observation import read_teacher_window

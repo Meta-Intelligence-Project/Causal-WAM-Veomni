@@ -208,8 +208,7 @@ class CausalCosmos3Pipeline:
         validate_task(block.task)
         if self._task is not None and block.task != self._task:
             raise ValueError(f"Expected task {self._task!r}, got {block.task!r}")
-        size = self.geometry.actions_per_block
-        frames = size // self.geometry.video_stride if self.next_latent_index else 1
+        frames = self.geometry.video_frames_per_block if self.next_latent_index else 1
         pixels = block.pixels
         if (
             not isinstance(pixels, torch.Tensor)
@@ -363,7 +362,7 @@ class CausalCosmos3Pipeline:
                     seeds = dict(video=video_seeds, action=action_seeds)
             size = self.geometry.actions_per_block
             count = size // self.geometry.actions_per_latent
-            frames = size // self.geometry.video_stride
+            frames = self.geometry.video_frames_per_block
             cache = self.caches["cond"]
             channels, height, width = cache.frame_shape
             if n != self.next_latent_index or video.shape != (channels, count, height, width):

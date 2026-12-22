@@ -11,6 +11,7 @@ from typing import Protocol
 
 import numpy as np
 
+from tasks.client_server import PROTOCOL
 from tasks.client_server.wire import packb, unpackb
 
 
@@ -169,9 +170,9 @@ class InferenceClient:
 
         self.connection = connect(uri, compression=None, max_size=None, ping_interval=None, close_timeout=5)
         self.metadata = unpackb(self.connection.recv())
-        if self.metadata.get("protocol") != "cosmos-causal-action-v2":
+        if self.metadata.get("protocol") != PROTOCOL:
             self.close()
-            raise ValueError("Expected a cosmos-causal-action-v2 server")
+            raise ValueError(f"Expected a {PROTOCOL} server")
         if self.metadata.get("quaternion_order") != "xyzw" or self.metadata.get("eef_pose_frame") != "dataset":
             self.close()
             raise ValueError("Expected dataset-frame xyz+xyzw EEF poses; update the server and clients together")
@@ -319,7 +320,7 @@ def detect_eef_low_motion(actions, *, position_threshold_m=0.01, rotation_thresh
 
 
 def run_episode(device: RobotDevice, client, *, prompt, output=None, video_fps=30, enable_active_failure=False):
-    """One episode: initial frame, then exactly one frame per executed target.
+    """Record every observation and send only the initial frame and stride endpoints.
 
     Predicted rows after execute_steps are discarded. If the episode finishes
     during a chunk, no partial feedback or padded observations are submitted.
@@ -331,13 +332,15 @@ def run_episode(device: RobotDevice, client, *, prompt, output=None, video_fps=3
     executed = 0
     requests = []
     active_failure = None
+    video_stride = client.metadata.get("video_stride")
+    if type(video_stride) is not int or video_stride < 1 or client.metadata["execute_steps"] % video_stride:
+        raise ValueError("Expected a positive integer video_stride dividing execute_steps")
     whole_video = client.metadata.get("video_decode_mode") == "whole_sequence"
     if whole_video:
         client.reset(prompt=prompt, record_video=output is not None)
     else:
         client.reset(prompt=prompt)
 
-    video_stride = client.metadata.get("video_stride", 4)
     prediction_fps = client.metadata.get("video_fps", client.metadata.get("fps", 30) / video_stride)
     action_path = output / f"action_{client.control_mode}.npy" if output is not None else None
     with (
@@ -382,11 +385,12 @@ def run_episode(device: RobotDevice, client, *, prompt, output=None, video_fps=3
                 observations = []
                 block_start = executed
                 try:
-                    for action in actions[:count]:
+                    for block_step, action in enumerate(actions[:count], start=1):
                         device.execute(action)
                         images, state = device.observe()
                         video.append(images)
-                        observations.append(images)
+                        if block_step % video_stride == 0:
+                            observations.append(images)
                         executed += 1
                         if device.is_done():
                             break

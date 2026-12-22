@@ -1,9 +1,9 @@
 # RoboTwin client/server 闭环推理
 
 本适配参考 Cosmos Framework 的 `docs/causal_action_server.md` 和
-`cosmos_framework/inference/causal_action/`，保留其
-`cosmos-causal-action-v2` WebSocket + MessagePack/NumPy 协议、原生 joint/EEF
-字典、完整 block 反馈和客户端坐标转换，模型端使用 VeOmni 的
+`cosmos_framework/inference/causal_action/`，使用
+`cosmos-causal-action-v3` WebSocket + MessagePack/NumPy 协议、原生 joint/EEF
+字典和客户端坐标转换。v3 将抽帧移到客户端，需同步升级两端。模型端使用 VeOmni 的
 [CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L88)。
 运行时不依赖 Cosmos Framework checkout。
 
@@ -14,12 +14,12 @@
 
 在线 client/server 代码统一放在 `tasks/client_server/`，共享通信协议和依赖列表位于该目录根部。
 
-- [通用客户端](../../tasks/client_server/client/runtime.py#L166)负责 WebSocket 请求；通用 episode 循环统一处理计时、动作校验和文件记录。
+- [通用客户端](../../tasks/client_server/client/runtime.py#L167)负责 WebSocket 请求。通用 episode 循环统一处理抽帧、计时、动作校验和文件记录。
   设备接入约定见 [RobotDevice 接口](causal_policy_client.md)。
 - [RoboTwin 适配](../../tasks/client_server/client/robotwin/simulator.py#L137)提供 `RoboTwinDevice`，封装观测、动作执行、EEF 坐标转换和结束判断；runner 负责环境、任务与评测组织。
   从仓库根目录运行 `python -m tasks.client_server.client.robotwin`；在独立仿真环境中也可按下文的绝对路径启动。
 - [服务端](../../tasks/client_server/server/server.py#L19)负责连接和模型会话，模型推理由 Session 提交给 Pipeline。
-- [推理会话](../../tasks/client_server/server/session.py#L53)校验协议并把真实观测转换成 Pipeline 的 BlockInput。
+- [推理会话](../../tasks/client_server/server/session.py#L54)校验协议并把真实观测转换成 Pipeline 的 BlockInput。
 - [Unified55 适配](../../tasks/client_server/server/adapter.py#L11)将协议字典映射到 55 维状态/动作通道。
 - [通信协议](../../tasks/client_server/wire.py#L31)由 client 和 server 共用，不依赖 VeOmni/Torch。
 
@@ -157,8 +157,8 @@ Server 同时接收一个客户端。新连接获得占用后绑定执行设备�
 `CausalCosmos3ServerSession.reset()` 清理旧 episode，再发送 metadata。占用期间其他连接以 1013 拒绝。
 
 1. 首次请求携带非空 prompt、三路真实 RGB、物理状态和 `observation_step=0`。客户端也可先单独发送 reset 绑定任务。
-2. 客户端执行完整动作块，逐步采集真实图像。下一请求包含 32 组相机帧、末步状态、`executed_steps=32` 和 `observation_step=32`。
-3. 服务端选取第 4、8、…、32 帧，按训练布局缩放，再调用 Pipeline。响应返回动作、当前请求的 `observation_step`、本块的 `execute_steps` 和计时，首次附带 `structured_prompt`。
+2. 客户端逐步采集真实图像，按 metadata 的 `video_stride` 选取每组动作的末帧。默认执行 32 步，下一请求包含第 4、8、…、32 步后的 8 组三路图像、末步状态、`executed_steps=32` 和 `observation_step=32`。后续的 `observation_step` 继续按累计动作数递增。
+3. 服务端校验每路相机的反馈帧数等于 `actions_per_block // video_stride`，按训练布局缩放拼接后直接调用 Pipeline。响应返回动作、当前请求的 `observation_step`、本块的 `execute_steps` 和计时，首次附带 `structured_prompt`。
 4. 启用顶层 `return_video` 或 `--return-video` 时，响应另含 uint8 RGB `video[T,H,W,3]` 和 `video_fps`。默认只返回动作和元信息。
 5. 输入错误以 1008 关闭，计算、转换和编码等内部错误以 1011 关闭。服务端尽可能发送含 error、error_code、reset_required 和 connection_closing 的错误包。在途计算退出后释放连接占用。重新连接从新的真实观测开始。
 
@@ -181,7 +181,7 @@ sampling:
 
 启动脚本可用 `HISTORY` 和 `MAX_BLOCKS` 覆盖 YAML，显式传入的 `--history` 和 `--max-blocks` 优先级最高。
 
-默认每块执行 32 步。客户端始终反馈完整的 32 帧和末步状态。通常每次抽取 8 帧，编码成 2 个 latent。第 128 步请求开始新段时，Pipeline 重置 VAE 编解码流，使用第 128 步的单帧替换旧视频 KV。第 0、32、64、96、128、160 步预测时分别保留 1、3、5、7、1、3 个观测 latent。即使 `history` 为 32，每段也最多用到 7 个。
+默认每块执行 32 步。客户端每次反馈 8 帧和末步状态，通常编码成 2 个 latent。第 128 步请求开始新段时，Pipeline 重置 VAE 编解码流，使用第 128 步的单帧替换旧视频 KV。第 0、32、64、96、128、160 步预测时分别保留 1、3、5、7、1、3 个观测 latent。即使 `history` 为 32，每段也最多用到 7 个。
 
 每段首帧的 mRoPE 时间索引从 0 开始，段内滑动淘汰不会改变时间原点。第 128 步的观测和状态使用段内位置 0，预测视频使用 1、2，动作从 1 开始。客户端步数、输出范围和采样种子仍使用 episode 全局时间。文本 KV 每个 CFG 分支只预填一次。当前状态只用于本轮预测和动作解码。预测视频与动作不会写入实测历史。
 连接 metadata 包含 `history_latents`、`max_blocks`、`kv_cache=true`、`observation_mode=streaming` 和 `video_decode_mode=whole_sequence`。动作响应与客户端 `requests.json` 中的 `context_reset` 仅在跨段的请求上为 true。

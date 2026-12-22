@@ -11,6 +11,13 @@
 
 `--task policy` 联合生成视频和动作。`--task inverse_dynamics` 分两个阶段执行。每块先根据文本和历史视频生成当前块的视频，每个 CFG 分支分别预填充一次生成视频的 KV。随后，每个动作去噪步都使用这段视频的 KV 和当前机器人状态。两个阶段分别执行配置中的完整采样序列。使用数据集时，读取器提供首帧。采用 `teacher_forcing` 时，读取器还提供每个已完成区间的实测反馈。
 
+### 时间维度抽帧
+
+离线 CLI 和在线客户端都保留首帧，然后每执行 `geometry.video_stride` 个动作取一帧。默认每块 32 个动作、步幅 4，首块预测只使用初始观测，下一块使用第 4、8、…、32 步后的 8 帧。
+
+- `teacher_forcing` 的[数据读取器](../../veomni/data/causal_cosmos3/readers/lerobot.py#L291)按相对于 `--start` 的步数查询视频。若 `--start 3`，首帧为 3，下一块的观测为 7、11、…、35。Runner 按块切分已采样的序列，GT 视频只保留真实区间内的采样点。
+- `rollout` 从数据集或 NPZ 读取首帧。模型解码的视频已经按 `fps / video_stride` 生成，Runner 直接回馈完整预测块，不再抽帧。
+
 ## 加载训练权重
 
 使用 `CausalCosmos3Pipeline.from_pretrained(checkpoint, config)` 创建 Pipeline。每个实例一次处理一个 episode。`reset()`、`predict_next_block()` 和 `get_video_prediction()` 需要串行调用，上一次调用返回后再发起下一次。离线推理时，将 Pipeline 传给 Runner，由 Runner 读取数据集或保存初始观测的 NPZ 文件，并逐块运行整个 episode。

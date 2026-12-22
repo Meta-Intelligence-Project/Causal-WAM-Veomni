@@ -145,7 +145,7 @@ def observation(step=0):
     keys = ("cam_high", "cam_left_wrist", "cam_right_wrist")
     frames = [
         {key: np.full((4, 6, 3), index, dtype=np.uint8) for key in keys}
-        for index in range(max(1, step - 31), step + 1)
+        for index in range(max(4, step - 28), step + 1, 4)
     ]
     return dict(
         obs=frames if step else {key: np.zeros((4, 6, 3), dtype=np.uint8) for key in keys},
@@ -267,7 +267,8 @@ def test_video_context_restart_keeps_episode_time_and_text(task, history, max_bl
         (dict(prompt="Another task"), "requires reset"),
         (dict(control_mode="eef"), "Expected control_mode"),
         (dict(action_mask=[1] * 55), "action_mask"),
-        (dict(obs=[]), "32 RGB frames"),
+        (dict(obs=[]), "8 RGB frames"),
+        (dict(obs=[{}] * 32), "8 RGB frames"),
     ],
 )
 def test_invalid_feedback_is_rejected_without_advancing_session(change, match):
@@ -341,6 +342,8 @@ def test_real_websocket_metadata_single_client_errors_and_reconnect(task):
         uri = f"ws://127.0.0.1:{server.socket.getsockname()[1]}"
         try:
             with InferenceClient(uri) as client:
+                assert client.metadata["protocol"] == "cosmos-causal-action-v3"
+                assert client.metadata["video_stride"] == 4
                 assert client.metadata["execute_steps"] == 32
                 assert client.metadata["max_blocks"] == 1
                 assert client.metadata["mode"] == task
@@ -481,9 +484,16 @@ def test_server_shutdown_waits_for_inflight_inference(monkeypatch):
     assert stopped.is_set() and policy.pipe.next_latent_index == 0
 
 
-def test_simulator_rollout_returns_real_post_action_frames_and_stops_mid_block():
+@pytest.mark.parametrize("stride", [1, 2, 4, 8])
+def test_simulator_rollout_returns_real_post_action_frames_and_stops_mid_block(monkeypatch, stride):
     pytest.importorskip("msgpack")
     from tasks.client_server.client.robotwin import simulator
+    from tasks.client_server.client.runtime import VideoRecorder
+
+    recorded = []
+    monkeypatch.setattr(
+        VideoRecorder, "append", lambda self, images: recorded.append(int(images["cam_high"][0, 0, 0]))
+    )
 
     class Env:
         step_lim = 35
@@ -507,7 +517,7 @@ def test_simulator_rollout_returns_real_post_action_frames_and_stops_mid_block()
 
     class Client:
         control_mode = "joint"
-        metadata = dict(actions_per_block=32, execute_steps=32, left_arm_dof=6, right_arm_dof=6)
+        metadata = dict(actions_per_block=32, execute_steps=32, video_stride=stride, left_arm_dof=6, right_arm_dof=6)
 
         def __init__(self):
             self.requests = []
@@ -525,10 +535,23 @@ def test_simulator_rollout_returns_real_post_action_frames_and_stops_mid_block()
     env, client = Env(), Client()
     result = simulator.rollout(env, client)
     assert result["executed_steps"] == 35
+    assert recorded == list(range(36))
     assert [r["observation_step"] for r in client.requests] == [0, 32]
     feedback = client.requests[1]
-    assert [int(frame["cam_high"][0, 0, 0]) for frame in feedback["obs"]] == list(range(1, 33))
+    assert feedback["executed_steps"] == 32
+    for key in ("cam_high", "cam_left_wrist", "cam_right_wrist"):
+        assert [int(frame[key][0, 0, 0]) for frame in feedback["obs"]] == list(range(stride, 33, stride))
     assert feedback["state"]["joint_action"]["left_arm"] == [32] * 6
+
+
+@pytest.mark.parametrize("stride", [None, True, 0, -1, 3, 4.0])
+def test_client_rejects_invalid_stride_before_execution(stride):
+    pytest.importorskip("msgpack")
+    from tasks.client_server.client.runtime import run_episode
+
+    client = SimpleNamespace(metadata=dict(video_stride=stride, execute_steps=32))
+    with pytest.raises(ValueError, match="video_stride"):
+        run_episode(None, client, prompt="move")
 
 
 def test_simulator_eef_conversion_round_trips_translated_rotated_base():

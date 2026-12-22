@@ -91,13 +91,15 @@ class CausalCosmos3OfflineRunner:
             pipe.reset(prompt=sample["caption"], fps=sample["conditioning_fps_action"])
             real = sample["real_action_steps"]
             size, stride = pipe.geometry.actions_per_block, pipe.geometry.video_stride
-            frames = size // stride
+            # The reader already queried stride endpoints relative to the CLI window start.
+            frames = pipe.geometry.video_frames_per_block
+            measured = sample["video"][:, : 1 + real // stride]
             actions, records = [], []
             for index, offset in enumerate(range(0, real, size)):
                 left = 1 + (index - 1) * frames if index else 0
                 right = 1 + index * frames
                 block = BlockInput(
-                    sample["video"][:, left:right],
+                    measured[:, left:right],
                     sample["anchors"][index],
                     sample["state_mask"],
                     sample["action_mask"],
@@ -117,7 +119,7 @@ class CausalCosmos3OfflineRunner:
                 float(sample["timestamps"][0]),
                 f"teacher_forcing_{task}_measured_history_and_state",
                 sample["identity"],
-                ground_truth_video=sample["video"][:, : 1 + real // stride].cpu(),
+                ground_truth_video=measured.cpu(),
                 ground_truth_actions=sample["ground_truth_actions"][:real].cpu(),
                 ground_truth_video_timestamps=sample["timestamps"][: real + 1 : stride].cpu().clone(),
             )
@@ -161,6 +163,7 @@ class CausalCosmos3OfflineRunner:
                     "generated uint8 RGB and final valid absolute action",
                     valid_actions=valid_actions,
                 )
+                # Decoded RGB already has one frame per video_stride actions.
                 pixels = prediction.video
                 state = prediction.actions[valid_actions - 1]
                 records[-1]["feedback_state"] = state.tolist()
