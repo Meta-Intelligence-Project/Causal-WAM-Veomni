@@ -140,7 +140,7 @@ sequenceDiagram
 | IDM 动作阶段 | 刚生成的视频 KV 临时供本阶段的所有去噪步读取。动作阶段结束时恢复原来的观测 KV。 |
 | 单个去噪步 | `CachedInference` 子类读取本分支 KV，计算当前时间步的速度预测。Sampler 按需合并 CFG 分支，用 `scheduler.step()` 更新带噪样本，再进入下一步。 |
 
-在 rollout 中，Runner 将第一块生成的 RGB 填入第二块的 `BlockInput`。这些帧经 VAE 重新编码后才写入观测历史。[观测提交](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L319) · [单块预测与阶段选择](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L354) · [采样器的时间步循环](../../veomni/models/diffusers/causal_cosmos3/inference/sampling.py#L114)
+在 rollout 中，Runner 将第一块生成的 RGB 填入第二块的 `BlockInput`。这些帧经 VAE 重新编码后才写入观测历史。[观测提交](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L293) · [单块预测与阶段选择](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L335) · [采样器的时间步循环](../../veomni/models/diffusers/causal_cosmos3/inference/sampling.py#L114)
 
 ### 3.2 职责边界
 

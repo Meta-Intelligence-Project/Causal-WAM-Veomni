@@ -14,7 +14,7 @@ export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 
 PYTHON_BIN="${PYTHON_BIN:-python}"
 INFER_CONFIG="${INFER_CONFIG:-configs/infer/causal_cosmos3_edge_action_policy.yaml}"
-CHECKPOINT_PATH="${CHECKPOINT_PATH:-outputs/robotwin_adjust_bottle_policy_8npu/checkpoints/global_step_2300/model/ckpt}"
+CHECKPOINT_PATH="${CHECKPOINT_PATH:-outputs/robotwin_adjust_bottle_policy_8npu/checkpoints/global_step_2300/hf_ckpt}"
 DATASET_ROOT="${DATASET_ROOT:-/mnt/sfs_turbo/public/datasets/robotwin_processed/RoboTwin__adjust_bottle/clean}"
 OUTPUT_DIR="${OUTPUT_DIR:-outputs/causal_cosmos3_action_policy_infer}"
 EPISODE="${EPISODE:-5}"

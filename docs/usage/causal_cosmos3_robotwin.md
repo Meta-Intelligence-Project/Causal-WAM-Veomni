@@ -4,7 +4,7 @@
 `cosmos_framework/inference/causal_action/`，保留其
 `cosmos-causal-action-v2` WebSocket + MessagePack/NumPy 协议、原生 joint/EEF
 字典、完整 block 反馈和客户端坐标转换，模型端使用 VeOmni 的
-[CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L127)。
+[CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L88)。
 运行时不依赖 Cosmos Framework checkout。
 
 服务端使用通用 unified55 状态/动作协议，不加载 RoboTwin 环境或资产。
@@ -26,8 +26,8 @@
 ## 两端启动
 
 server 在 VeOmni 推理环境运行，client 在已经能运行 RoboTwin 的仿真环境运行。
-两者可以分处不同机器。server 加载完整 native/HF action checkpoint 或原生 DCP 的 `global_step_N/model/ckpt`；旧格式权重先按
-[离线推理文档](causal_cosmos3_inference.md)转换。
+两者可以分处不同机器。server 加载完整的 safetensors 或 `.bin` 权重。
+如果只有 DCP，先按[离线推理文档](causal_cosmos3_inference.md#加载训练权重)导出权重并复制模型配置。
 
 在两端各自的 Python 环境安装额外的传输依赖；这是独立的可选工具依赖列表，
 无需在 RoboTwin 环境安装 VeOmni、Torch 或模型依赖：
@@ -40,13 +40,8 @@ client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命�
 用于保存真实观测视频。server 使用 VeOmni 原有的 PyAV 编码依赖。
 
 1. 编辑 [配置模板](../../configs/server/causal_cosmos3_server.yaml)，填写
-   `tokenizer`、`vae`、`statistics`。DCP 和 safetensors 都从传给 `--checkpoint`
-   的目录读取 `config.json`；用户须将对应训练的 `model_assets/config.json`
-   复制到该目录，推理 YAML 不再支持 `model_config`。例如：
-
-   ```bash
-   cp /path/to/run/model_assets/config.json /path/to/global_step_N/model/ckpt/config.json
-   ```
+   `tokenizer`、`vae`、`statistics`。确保 `--checkpoint` 指向的权重目录包含
+   对应训练的 `config.json`。推理 YAML 不支持 `model_config`。
 
    `geometry`、`source.resolution`、`fps`、
    `ops_implementation` 必须与训练对应；`fps` 是对齐后的 action/control FPS，
@@ -57,7 +52,7 @@ client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命�
    ```bash
    python -m tasks.client_server.server.server \
      --config configs/server/causal_cosmos3_server.yaml \
-     --checkpoint /path/to/global_step_N/model/ckpt \
+     --checkpoint /path/to/global_step_N/hf_ckpt \
      --device npu:0 --host 0.0.0.0 --port 8000
    ```
 
@@ -66,7 +61,7 @@ client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命�
    推理一致，单位是 latent 帧。默认 32 actions/block、20 步采样、guidance=1，
    每轮执行完整 32 步。`sampling.kv_cache: true` 默认开启跨请求缓存，也可显式传 `--kv-cache`。无需分布式初始化。
 
-   本机已配置的 adjust_bottle checkpoint 可直接启动：
+   准备好 adjust_bottle 第 2300 步的 `hf_ckpt` 后，可用默认脚本启动服务。
 
    ```bash
    bash scripts/causal_cosmos3/server_scripts/server.sh

@@ -1,5 +1,4 @@
-# Independent NPU inference; pass COMPLETE native/HF weights or a VeOmni model/ckpt DCP directory.
-# Save the matching trained config.json inside the checkpoint directory for both DCP and HF weights.
+# Pass a directory with complete safetensors or .bin weights and the matching config.json via --checkpoint.
 device: npu:0
 dtype: bfloat16
 attention_backend: npu_tnd

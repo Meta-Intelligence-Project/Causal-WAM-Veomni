@@ -136,7 +136,7 @@ def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", default="configs/server/causal_cosmos3_server.yaml")
     p.add_argument(
-        "--checkpoint", required=True, help="Native/HF checkpoint directory or DCP global_step_N/model/ckpt"
+        "--checkpoint", required=True, help="Directory with config.json and complete safetensors or .bin weights"
     )
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8000)

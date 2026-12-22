@@ -177,12 +177,8 @@ DCP 恢复模型、优化器、调度器和训练状态；动态数据加载器�
 
 ### 准备完整训练权重
 
-VeOmni DCP 可以直接把 `global_step_N/model/ckpt/` 传给推理的 `--checkpoint`，
-并在推理 YAML 中设置 `model_config: <训练输出目录>/model_assets/config.json`。
-加载器根据 `.metadata` 自动识别 DCP；只加载模型权重，无需恢复训练状态。
-详见[独立推理](docs/usage/causal_cosmos3_inference.md)。
-
-也可以先导出 safetensors，并保留该次训练的实际 `config.json`：
+在线和离线推理的 `--checkpoint` 都指向包含完整 safetensors 或 `.bin` 权重和匹配的 `config.json` 的目录。
+如果只有 VeOmni DCP，先导出 safetensors 并复制该次训练的模型配置。
 
 ```bash
 python scripts/merge_dcp_to_hf.py \
@@ -192,7 +188,7 @@ cp outputs/causal_cosmos3_edge/model_assets/config.json \
   outputs/causal_cosmos3_edge_1000_hf/config.json
 ```
 
-已有完整 native / HF 训练权重可直接使用。旧 Cosmos-framework DCP 使用 [专用转换脚本](scripts/causal_cosmos3/convert_inference_checkpoint.py)，命令见[推理文档](docs/usage/causal_cosmos3_inference.md)。
+旧 Cosmos-framework DCP 使用 [专用转换脚本](scripts/causal_cosmos3/convert_inference_checkpoint.py)，命令见[推理文档](docs/usage/causal_cosmos3_inference.md)。
 
 ### 修改推理配置
 

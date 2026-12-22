@@ -8,7 +8,7 @@
 | --- | --- | --- |
 | 在线 Session | 校验消息顺序、三路相机和机器人状态，返回 joint/EEF 动作，按需编码累计录像 | [CausalCosmos3ServerSession](../../tasks/client_server/server/session.py#L54) |
 | 离线 Runner | 读取 dataset/NPZ，逐块选择真实反馈或生成反馈，裁剪动作、生成时间戳与导出数据 | [CausalCosmos3OfflineRunner](../../veomni/models/diffusers/causal_cosmos3/inference/offline_runner.py#L19) |
-| 共用 Pipeline | 调用方串行执行 reset、预测与视频读取。Pipeline 负责观测编码、分支 KV、Policy/IDM 单块预测、物理动作还原和预测 RGB 提交 | [predict_next_block](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L354) |
+| 共用 Pipeline | 调用方串行执行 reset、预测与视频读取。Pipeline 负责观测编码、分支 KV、Policy/IDM 单块预测、物理动作还原和预测 RGB 提交 | [predict_next_block](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L335) |
 
 ## 实施中的问题和决定
 

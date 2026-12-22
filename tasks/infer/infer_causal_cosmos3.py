@@ -11,7 +11,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--config", default="configs/infer/causal_cosmos3.yaml")
     parser.add_argument(
-        "--checkpoint", required=True, help="Complete VeOmni model/ckpt DCP or native/HF weights directory"
+        "--checkpoint", required=True, help="Directory with config.json and complete safetensors or .bin weights"
     )
     parser.add_argument("--mode", choices=("teacher_forcing", "rollout"), required=True)
     parser.add_argument("--task", choices=("policy", "inverse_dynamics"), default="policy")

@@ -14,7 +14,6 @@ from veomni.arguments.arguments_types import OpsImplementationConfig
 from veomni.data.causal_cosmos3.transforms.layout import VIEW_DESCRIPTION, format_prompt
 from veomni.data.causal_cosmos3.transforms.processing import ActionProcessor, Geometry
 from veomni.data.causal_cosmos3.transforms.tokenization import build_prompt_tokenizer, tokenize_prompt
-from veomni.distributed.torch_parallelize import _to_empty_preserving_nonpersistent_buffers
 from veomni.models import build_foundation_model
 from veomni.models.checkpoint.weights import load_model_weights
 
@@ -43,44 +42,9 @@ def _empty_model(config, dtype, ops_implementation=None):
     )
 
 
-def _load_dcp_model(model, checkpoint, device):
-    """Load a native VeOmni model/ckpt directory without training state or collectives."""
-    import torch.distributed.checkpoint as dcp
-    from torch.distributed.checkpoint.metadata import TensorStorageMetadata
-
-    reader = dcp.FileSystemReader(checkpoint)
-    metadata = reader.read_metadata().state_dict_metadata
-    expected = {f"model.{name}": tensor for name, tensor in model.state_dict().items()}
-    missing = sorted(expected.keys() - metadata.keys())
-    if missing:
-        raise ValueError(f"Missing Cosmos3 weights in DCP: {missing}")
-    unexpected = sorted(metadata.keys() - expected.keys())
-    if unexpected:
-        raise ValueError(f"Unexpected Cosmos3 weights in DCP: {unexpected}; use the model/ckpt directory")
-    for name, tensor in expected.items():
-        stored = metadata[name]
-        if not isinstance(stored, TensorStorageMetadata) or tuple(stored.size) != tuple(tensor.shape):
-            raise ValueError(
-                f"Shape mismatch for {name}: checkpoint {getattr(stored, 'size', None)}, model {tuple(tensor.shape)}"
-            )
-    _to_empty_preserving_nonpersistent_buffers(model, device)
-    state = {"model": model.state_dict()}
-    dcp.load(state_dict=state, storage_reader=reader, no_dist=True)
-    model.load_state_dict(state["model"], strict=True)
-    model.config.weight_loading = {}
-    model.weight_loading_report = {
-        "mode": "complete",
-        "format": "dcp",
-        "loaded_count": sum(1 for _ in model.parameters()),
-        "initialized": [],
-        "skipped": [],
-    }
-
-
 def load_trained_model(checkpoint, *, device="cpu", dtype=torch.bfloat16, ops_implementation=None):
     """Load complete trained weights using the checkpoint's own config.json."""
     checkpoint = pathlib.Path(checkpoint)
-    is_dcp = (checkpoint / ".metadata").is_file()
     config_path = checkpoint / "config.json"
     if not config_path.is_file():
         raise FileNotFoundError(
@@ -91,10 +55,7 @@ def load_trained_model(checkpoint, *, device="cpu", dtype=torch.bfloat16, ops_im
     if config.action_interface != "shared" or config.action_dim != 55 or config.state_dim != 55:
         raise ValueError("Causal action inference requires the trained shared 55D action/state configuration")
     model = _empty_model(config, dtype, ops_implementation)
-    if is_dcp:
-        _load_dcp_model(model, checkpoint, device)
-    else:
-        load_model_weights(model, str(checkpoint), init_device=device)
+    load_model_weights(model, str(checkpoint), init_device=device)
     if model.weight_loading_report["mode"] != "complete":
         raise ValueError("Inference requires complete trained weights")
     return model.eval().requires_grad_(False)

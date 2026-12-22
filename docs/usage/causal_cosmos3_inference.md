@@ -24,34 +24,27 @@ runner = CausalCosmos3OfflineRunner(pipe)
 result = runner.teacher_forcing(dataset, episode=5, start=0, horizon=35, task="inverse_dynamics")
 ```
 
-无论使用 DCP 还是原生/HF 权重，加载器都从 checkpoint 目录内的 `config.json` 读取训练时的模型配置。因此，需将与权重匹配的训练配置放在同一目录。推理 YAML 中应省略 `model_config`，已有配置若为非空值，加载器会报错。对于 VeOmni DCP，将 `model/ckpt/` 目录本身传给加载器，并在推理前复制对应训练任务的配置文件。
+将 `--checkpoint` 指向包含完整 safetensors 或 `.bin` 权重和匹配的 `config.json` 的目录。加载器支持单文件和 HF 分片权重。推理 YAML 中应省略 `model_config`，非空值会触发报错。
+
+如果只有 VeOmni DCP，先按 [HF 导出流程](checkpoint_conversion.md)转换。将训练步目录传给转换工具，再把对应训练的模型配置复制到导出目录。
 
 ```bash
-cp outputs/robotwin_adjust_bottle_policy_8npu/model_assets/config.json \
-  outputs/robotwin_adjust_bottle_policy_8npu/checkpoints/global_step_2300/model/ckpt/config.json
+RUN=outputs/robotwin_adjust_bottle_policy_8npu
+STEP_DIR="$RUN/checkpoints/global_step_2300"
+python scripts/merge_dcp_to_hf.py --load-dir "$STEP_DIR"
+cp "$RUN/model_assets/config.json" "$STEP_DIR/hf_ckpt/config.json"
 ```
 
-DCP 目录应包含以下文件。
-
-```text
-model/ckpt/
-├── config.json
-├── .metadata
-└── *.distcp
-```
+推理时使用导出的 `hf_ckpt` 目录。
 
 ```bash
 python tasks/infer/infer_causal_cosmos3.py \
   --config /path/to/matching_robotwin_inference.yaml \
-  --checkpoint outputs/robotwin_adjust_bottle_policy_8npu/checkpoints/global_step_2300/model/ckpt \
+  --checkpoint outputs/robotwin_adjust_bottle_policy_8npu/checkpoints/global_step_2300/hf_ckpt \
   --mode teacher_forcing --task policy \
   --dataset /path/to/lerobot_v3 --episode 5 --start 0 --max-actions 160 \
   --output outputs/teacher_step2300_episode5
 ```
-
-加载器通过 `.metadata` 文件识别 DCP。如果缺少 `config.json`，错误信息会给出预期路径，并提示复制对应的训练配置。加载过程只读取模型权重，可在单进程中完成，无需恢复优化器、调度器或训练器状态，也无需初始化分布式进程组。参数名和形状必须与完整的原生模型匹配。传给推理接口的路径应指向模型权重目录，训练步根目录和优化器目录均不适用。
-
-目录中没有 `.metadata` 时，加载器会自动读取 safetensors 或 `.bin` 权重，也支持 HF 分片权重。无需指定格式，也可以使用已有的 [HF 导出流程](checkpoint_conversion.md)。
 
 旧版 Cosmos-framework DCP 需要先用独立的[转换工具](../../scripts/causal_cosmos3/convert_inference_checkpoint.py)处理，再启动推理。
 
@@ -77,7 +70,7 @@ ASCEND_RT_VISIBLE_DEVICES=0 EPISODE=8 OUTPUT_DIR=outputs/policy_step2300_ep8 \
   bash scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh --seed 123
 ```
 
-脚本默认以 `teacher_forcing` 模式执行 `policy` 任务，加载 `outputs/robotwin_adjust_bottle_policy_8npu` 下第 2300 步的 `model/ckpt` 权重目录，从编号为 5 的 episode 的第 0 步开始，最多预测 160 个动作，输出到 `outputs/causal_cosmos3_action_policy_infer`。可通过环境变量 `PYTHON_BIN`、`INFER_CONFIG`、`CHECKPOINT_PATH`、`DATASET_ROOT`、`OUTPUT_DIR`、`EPISODE`、`START`、`MAX_ACTIONS`、`NUM_STEPS`、`HISTORY`、`MAX_BLOCKS`、`GUIDANCE` 和 `SEED` 覆盖默认设置，脚本末尾追加的命令行参数优先级最高。切换训练任务时，应将该任务的 `config.json` 放入所选 checkpoint 目录，并同步调整数据资源。`CHECKPOINT_PATH` 支持 DCP 和原生/HF 权重目录。再次运行时请使用新的输出目录。
+脚本默认以 `teacher_forcing` 模式执行 `policy` 任务，加载 `outputs/robotwin_adjust_bottle_policy_8npu` 下第 2300 步的 `hf_ckpt` 权重目录，从编号为 5 的 episode 的第 0 步开始，最多预测 160 个动作，输出到 `outputs/causal_cosmos3_action_policy_infer`。可通过环境变量 `PYTHON_BIN`、`INFER_CONFIG`、`CHECKPOINT_PATH`、`DATASET_ROOT`、`OUTPUT_DIR`、`EPISODE`、`START`、`MAX_ACTIONS`、`NUM_STEPS`、`HISTORY`、`MAX_BLOCKS`、`GUIDANCE` 和 `SEED` 覆盖默认设置，脚本末尾追加的命令行参数优先级最高。切换训练任务时，应将该任务的 `config.json` 放入所选 checkpoint 目录，并同步调整数据资源。再次运行时请使用新的输出目录。
 
 所有推理入口都使用流式观测和 Transformer KV 缓存。旧配置可以显式指定 `sampling.observation_mode: streaming` 和 `sampling.kv_cache: true`。选择窗口模式、关闭 KV 缓存、或选择正向动力学（FD）或 `all` 任务，都会在启动时报错。
 
