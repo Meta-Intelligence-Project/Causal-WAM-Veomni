@@ -77,7 +77,7 @@ ASCEND_RT_VISIBLE_DEVICES=0 EPISODE=8 OUTPUT_DIR=outputs/policy_step2300_ep8 \
   bash scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh --seed 123
 ```
 
-脚本默认以 `teacher_forcing` 模式执行 `policy` 任务，加载 `outputs/robotwin_adjust_bottle_policy_8npu` 下第 2300 步的 `model/ckpt` 权重目录，从编号为 5 的 episode 的第 0 步开始，最多预测 160 个动作，输出到 `outputs/causal_cosmos3_action_policy_infer`。可通过环境变量 `PYTHON_BIN`、`INFER_CONFIG`、`CHECKPOINT_PATH`、`DATASET_ROOT`、`OUTPUT_DIR`、`EPISODE`、`START`、`MAX_ACTIONS`、`NUM_STEPS`、`HISTORY`、`GUIDANCE` 和 `SEED` 覆盖默认设置，脚本末尾追加的命令行参数优先级最高。切换训练任务时，应将该任务的 `config.json` 放入所选 checkpoint 目录，并同步调整数据资源。`CHECKPOINT_PATH` 支持 DCP 和原生/HF 权重目录。再次运行时请使用新的输出目录。
+脚本默认以 `teacher_forcing` 模式执行 `policy` 任务，加载 `outputs/robotwin_adjust_bottle_policy_8npu` 下第 2300 步的 `model/ckpt` 权重目录，从编号为 5 的 episode 的第 0 步开始，最多预测 160 个动作，输出到 `outputs/causal_cosmos3_action_policy_infer`。可通过环境变量 `PYTHON_BIN`、`INFER_CONFIG`、`CHECKPOINT_PATH`、`DATASET_ROOT`、`OUTPUT_DIR`、`EPISODE`、`START`、`MAX_ACTIONS`、`NUM_STEPS`、`HISTORY`、`MAX_BLOCKS`、`GUIDANCE` 和 `SEED` 覆盖默认设置，脚本末尾追加的命令行参数优先级最高。切换训练任务时，应将该任务的 `config.json` 放入所选 checkpoint 目录，并同步调整数据资源。`CHECKPOINT_PATH` 支持 DCP 和原生/HF 权重目录。再次运行时请使用新的输出目录。
 
 所有推理入口都使用流式观测和 Transformer KV 缓存。旧配置可以显式指定 `sampling.observation_mode: streaming` 和 `sampling.kv_cache: true`。选择窗口模式、关闭 KV 缓存、或选择正向动力学（FD）或 `all` 任务，都会在启动时报错。
 
@@ -106,7 +106,7 @@ python tasks/infer/infer_causal_cosmos3.py \
   --output outputs/rollout_npz
 ```
 
-可通过 `--steps`、`--history`、`--seed`、`--guidance`、`--prompt`、`--device`、`--dtype`、`--attention-backend`、`--guidance-interval LO HI`、`--normalize-cfg` / `--no-normalize-cfg` 和 `--fixed-step-sigmas SIGMA ...` 覆盖配置。命令行工具按 `device` 选择设备，例如指定 `npu:0` 时加载 NPU 运行时并选择该设备。默认配置使用 BF16、20 步 UniPC 采样、引导系数 1，并保留最近 32 个历史视频 latent 帧。训练期间的评估频率单独配置。
+可通过 `--steps`、`--history`、`--max-blocks`、`--seed`、`--guidance`、`--prompt`、`--device`、`--dtype`、`--attention-backend`、`--guidance-interval LO HI`、`--normalize-cfg` / `--no-normalize-cfg` 和 `--fixed-step-sigmas SIGMA ...` 覆盖配置。命令行工具按 `device` 选择设备，例如指定 `npu:0` 时加载 NPU 运行时并选择该设备。默认配置使用 BF16、20 步 UniPC 采样、引导系数 1，并保留最近 32 个历史视频 latent 帧。训练期间的评估频率单独配置。
 
 `ops_implementation` 必须与训练配置一致。NPU 示例与 `configs/dit/causal_cosmos3_edge_action.yaml` 一样，使用 `torch_npu` 实现的 RoPE 和 RMSNorm。切换为 eager 实现会改变 BF16 的舍入结果，进而影响模型预测。底层 `load_trained_model` 接口接受同一套算子配置。如果省略该配置，该接口使用 eager 实现，便于在 CPU 上独立检查。
 
@@ -143,9 +143,11 @@ sampling:
 
 ## 分块推理接口与输出
 
-每个 episode 开始时调用一次 `pipe.reset(prompt=caption, fps=control_fps)`。每次预测时，将新增观测封装为 `BlockInput`，传给 `pipe.predict_next_block`。输入包括 CPU 上形状为 `[3,T,H,W]` 的 uint8 RGB 帧、块起点处采用 unified55 布局和物理单位的机器人状态、统一通道布局的布尔掩码和任务类型。调用方按时间顺序提交各批观测。Pipeline 从自己的 `next_latent_index` 读取写入起点，在观测提交成功后按新增 latent 帧数推进。
+每个 episode 开始时调用一次 `pipe.reset(prompt=caption, fps=control_fps)`。每次预测时，将新增观测封装为 `BlockInput`，传给 `pipe.predict_next_block`。输入包括 CPU 上形状为 `[3,T,H,W]` 的 uint8 RGB 帧、块起点处采用 unified55 布局和物理单位的机器人状态、统一通道布局的布尔掩码和任务类型。调用方按时间顺序提交各批观测。Pipeline 通过 `next_latent_index` 维护整个 episode 的绝对 latent 时间。
 
 首次观测只有一帧 RGB，起点为 0。在默认分块配置下，后续每次输入 8 帧 RGB，对应的 latent 起点依次为 1、3、5 等。返回结果包含绝对位置范围、形状为 `[actions_per_block, 55]` 的整块物理动作、整块视频 latent，以及可选的当前块 RGB。离线 Runner 按剩余预测步数裁剪动作，并记录每块的有效步数。要读取所有成功块的视频，在重置前调用 `pipe.get_video_prediction()`。返回的视频快照在重置后仍然可用。
+
+离线配置默认 `sampling.max_blocks: null`，只按 `sampling.history` 限制历史视频 KV。设置 `sampling.max_blocks: 4` 或传入 `--max-blocks 4` 后，每预测 4 块，下一块先清空视频 KV 和 VAE 流状态，再用上一块反馈的末帧开始新段。Teacher forcing 使用实测末帧，rollout 使用预测末帧。两种模式都保留整段录像和文本 KV。模型的 mRoPE 时间索引从新段首帧的 0 重新开始，输出范围、时间戳和采样种子仍按 episode 全局位置计算。每块记录的 `context_reset` 表示本轮是否跨段，`input_pixel_frames` 和 `observation_start_frame` 仍描述调用方提交的完整反馈区间。
 
 Python 接口的 `return_video` 默认为 false。离线示例配置启用此项，以便 rollout 将预测 RGB 作为下一块的输入。使用自定义配置时，可通过 `--return-video` 启用当前块的 RGB 返回。Teacher forcing 和在线服务即使关闭逐块返回，也能保存完整的预测视频。保存在 CPU 上的 RGB 帧会随成功块数增加而占用更多内存。
 

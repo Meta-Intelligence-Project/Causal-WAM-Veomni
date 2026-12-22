@@ -185,7 +185,7 @@ Session 仍负责把客户端的每步多相机观测转成训练布局的 RGB �
 | --- | --- | --- |
 | `vae` 内的 `_enc_feat_map` / `_feat_map` | 新 RGB 推进编码缓存；已提交观测 latent 推进解码缓存，当前预测在临时解码分支中处理 | 调用 `vae.reset_stream()` 清空两套缓存，不重载权重 |
 | `kv_caches` | `update_und_cache` 初始化 cond/uncond 文本 KV；`update_video_cache` 提交视频历史；IDM 动作阶段临时追加生成视频 KV，结束后恢复 | 丢弃全部缓存对象及其文本、视频 KV 和位置 |
-| `next_latent_index` | Pipeline 唯一可变时间游标，表示下一段尚未提交为观测的绝对 latent 起始索引；encoder、全部 CFG 历史 KV 和观测 decoder 更新成功后增加本次 latent 数；预测不推进 | 归零，等待初始 latent 0 |
+| `next_latent_index` | Pipeline 唯一可变时间游标，表示下一段尚未提交为观测的绝对 latent 起始索引；encoder、全部 CFG 历史 KV 和观测 decoder 更新成功后推进至反馈区间末端的下一帧；预测不推进 | 归零，等待初始 latent 0 |
 | 本 episode 的 `caption` / `self.fps` | `reset(prompt=..., fps=...)` 绑定任务描述与动作控制 FPS；视频 FPS 由 `self.fps / geometry.video_stride` 推导 | 清除旧绑定后采用本次参数；未提供的字段为 None，不继承旧值或自动读取配置 |
 | 本 episode 绑定的 task/masks/几何 | 首次块输入绑定，后续输入校验一致 | 清除，允许新 episode 重新绑定 |
 | IDM 临时视频段与恢复信息 | 调用局部保存各 CFG 分支追加前的历史 KV、长度与位置；生成 V 的 KV 临时追加，动作阶段退出时恢复 | 清除临时视频段及恢复信息 |
@@ -292,7 +292,7 @@ video_start = 1 + (n - 1) * C     # 采样后 RGB 序列索引，初始 RGB 占 
 | 采样后的 RGB 视频 | `[video_start, video_start+V)` |
 | action 数组 | `[action_start, action_start+A)` |
 | 当前 state 的 latent 位置 | `n-1` |
-| action mRoPE 起始步位置 | `action_start+1`，沿用现有从 1 开始的约定 |
+| action mRoPE 起始步位置 | `1 + (n - segment_start - 1) * S * C`，每段从 1 开始 |
 
 `A`、`S`、`C` 必须为正整数且 `A % (S*C) == 0`，沿用
 [Geometry](../../veomni/data/causal_cosmos3/transforms/processing.py#L35) 的整组 latent 约束。
@@ -313,19 +313,20 @@ Pipeline 为每块生成完整动作和视频。Runner 仅保留尾块有效动�
 
 #### mRoPE 位置与游标的边界
 
-沿用当前 [缓存位置构造](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/inference_cache.py#L213)
+沿用当前 [缓存位置构造](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/inference_cache.py#L222)
 与 [mRoPE 公式](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/mrope.py#L168)，
 将原先从 revision 推导的位置改为从上述范围直接构造。每个 CFG 分支的
 `position_offset = len(text_ids) + temporal_modality_margin` 在 episode 内固定；不同分支的文本长度可以不同。
 
 - `temporal_offset=position_offset` 是 mRoPE 坐标空间的基础偏移，在 FPS 缩放后相加。
-- `start_frame_offset=start` 是本次片段的绝对 latent 起点，在 FPS 缩放前与局部帧索引相加。
+- `segment_start` 是本段首帧的全局 latent 编号。初始值为 0，触发 `max_blocks` 时更新为反馈末帧的编号，`history` 淘汰不改变它。
+- `start_frame_offset=start` 采用段内起点，在 FPS 缩放前与局部帧索引相加。观测帧的段内起点为全局编号减去 `segment_start`。
 - 视频使用 `fps=self.fps/S`、`temporal_compression_factor=C`，默认 base temporal compression 也为 C。
   `t = position_offset + (local_index + start) / (video_fps/C) * (base_fps/C)`。
 - 初始 latent 的 start=0、count=1，其所有 patch 的时间坐标均为 position_offset；
   h/w 按 patch 后网格从 0 展开，宽度变化最快。`next_latent_index=0` 不等于 mRoPE 时间坐标为 0。
-- 目标视频使用 start=n、count=B；state 沿用 latent 位置 n-1 和一个空间 token。
-  动作使用 start=action_start+1、count=A、1×1 网格、fps=self.fps、
+- 令 `local_n = n - segment_start`。目标视频使用 `start=local_n`、count=B，state 使用位置 `local_n-1` 和一个空间 token。
+  动作使用 `start=1+(local_n-1)*S*C`、count=A、1×1 网格、fps=self.fps、
   temporal_compression_factor=1、base_temporal_compression_factor=C，保持现有跨模态位置数学。
 - 默认 reset_spatial_indices=True，h/w 不加时间偏移；`next_latent_index` 不能同时加进 temporal_offset。
   函数返回的第二项 next_temporal_offset 是 mRoPE 坐标偏移，不能拿来更新 next_latent_index。
@@ -658,11 +659,8 @@ caption/FPS 从 `reset(prompt=..., fps=...)` 绑定的 Pipeline 字段读取，�
    next_latent_index。start=0 表示初始观测，随后只能接收完整反馈块，不允许在预测阶段重新进入。
 2. 从 `pixels.shape[-2:]` 取得 `image_size`，校验它与已绑定布局一致；检查各 CFG 分支的文本 KV，
    缺失时调用 `update_und_cache(image_size=...)`。必须在推进 VAE/视频历史前完成文本准备。
-3. 用 `vae.encode_stream()` 编码新增 RGB；首次必须得到一个 latent 帧，后续必须得到
-   `geometry.actions_per_block // geometry.actions_per_latent` 个新 latent 帧。
-4. 首次初始化视频历史，后续将新观测追加到各 CFG 分支。观测索引为 `[start,start+count)`，
-   count 为本次新 latent 数；分支只使用显式位置，不维护独立游标或版本。
-   保留原有绝对位置和历史预算淘汰规则；部分更新失败按第 4.5 节让整条序列失效。
+3. 每段首帧单独用 `vae.encode_stream()` 编码为一个 latent。触发 `max_blocks` 时先重置 VAE 流，仅取反馈末帧，`start` 指向该帧的全局位置。段内其他请求编码完整反馈，得到 `geometry.actions_per_block // geometry.actions_per_latent` 个新 latent 帧。
+4. 新段以段内位置 0 的末帧替换各 CFG 分支的旧视频 KV，保留文本 KV。段内请求才追加观测并按 `history` 淘汰。观测编号 `[start,start+count)` 保持全局连续的时间基准，部分更新失败按第 4.5 节让整条序列失效。
 5. 将本次已提交观测 latent 送入 `vae.decode_stream()`，丢弃其 RGB，
    使 decoder 历史与全部分支包含同一观测前缀；不累计完整 latent 前缀，不保存解码版本。
    编码、全部分支和 decoder 均成功后，一次性设置 next_latent_index=start+count。
@@ -696,7 +694,7 @@ def _sample_stage(
 - `video` 阶段只有视频噪声和视频去噪目标；不构造参与 attention 的当前块动作 token，
   不采样动作噪声、不计算动作速度，也不能以零动作条件或联合生成后丢弃动作代替。
   视频仅关注文本、历史视频和本块含噪视频。当前状态首次用于动作去噪。
-  输出完整 padded 当前块视频 latent，视频 token 使用本块的绝对位置。
+  输出完整 padded 当前块视频 latent，视频 token 使用本块的段内 mRoPE 位置。
 - `action` 阶段要求同一次调用、相同 ranges 的临时 V 已在所有 CFG 分支就绪；
   缺失、过期或部分分支未准备成功时拒绝执行。只采样动作噪声并计算动作速度，固定视频 KV 在去噪中复用。
 - `video` / `video_action` 不允许在已有临时 V 时开始；每次去噪不改写缓存。

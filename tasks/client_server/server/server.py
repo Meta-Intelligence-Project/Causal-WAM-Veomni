@@ -146,6 +146,7 @@ def parser():
     p.add_argument("--fps", type=float, help="Training-aligned action/control FPS")
     p.add_argument("--steps", type=int)
     p.add_argument("--history", type=int, help="History budget in latent frames, as in native inference")
+    p.add_argument("--max-blocks", type=int, help="Restart video context after this many predictions")
     p.add_argument("--seed", type=int)
     p.add_argument("--observation-mode", choices=("streaming",))
     p.add_argument("--return-video", action=argparse.BooleanOptionalAction, default=None)
@@ -183,10 +184,12 @@ def main():
     for name in ("device", "statistics", "fps", "return_video"):
         if getattr(args, name) is not None:
             config[name] = getattr(args, name)
-    for name in ("steps", "history", "seed"):
+    if args.max_blocks is not None:
+        config.pop("max_blocks", None)
+    for name in ("steps", "history", "max_blocks", "seed"):
         value = getattr(args, name)
         if value is not None:
-            if name in ("steps", "history") and value < 1:
+            if name in ("steps", "history", "max_blocks") and value < 1:
                 raise ValueError(f"{name} must be positive")
             config.setdefault("sampling", {})[name] = value
     if args.adapter_config:
@@ -213,6 +216,7 @@ def main():
     from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeline
 
     pipe = CausalCosmos3Pipeline.from_pretrained(args.checkpoint, config)
+    logger.info("Video history=%s latents, max_blocks=%s", pipe.history, pipe.max_blocks)
     session = CausalCosmos3ServerSession(pipe, fps=fps, task=task)
     with create_server(session, host=args.host, port=args.port) as server:
         logger.info("Causal inference listening on ws://%s:%s", args.host, server.socket.getsockname()[1])

@@ -107,6 +107,11 @@ def validate_task(task):
 
 def validate_inference_config(config):
     options = config.get("sampling", {})
+    if "max_blocks" in options and "max_blocks" in config:
+        raise ValueError("Specify max_blocks only once, preferably under sampling")
+    max_blocks = options.get("max_blocks", config.get("max_blocks"))
+    if max_blocks is not None and (type(max_blocks) is not int or max_blocks < 1):
+        raise ValueError("max_blocks must be a positive integer or null")
     if options.get("kv_cache", True) is not True or options.get("observation_mode", "streaming") != "streaming":
         raise ValueError("Causal inference requires sampling.kv_cache=true and observation_mode=streaming")
     if "initial_noise" in config or "initial_noise" in options:
@@ -143,6 +148,8 @@ class CausalCosmos3Pipeline:
             # The source inference entry uses distilled guidance, already learned by the student.
             options["guidance"] = 1.0
         self.history = options.get("history", 32)
+        # Also accept the top-level setting used by the segmented Policy server.
+        self.max_blocks = options.setdefault("max_blocks", self.config.pop("max_blocks", None))
         if type(self.history) is not int or self.history < 1:
             raise ValueError("history must be a positive integer")
         self.sampling_options = dict(
@@ -314,19 +321,35 @@ class CausalCosmos3Pipeline:
         }
         self._task = task
 
+    def _context_reset_due(self):
+        """Whether the next full feedback block starts a new video segment."""
+        if self.max_blocks is None or not self.next_latent_index:
+            return False
+        block_size = self.geometry.actions_per_block // self.geometry.actions_per_latent
+        completed = 1 + (self.next_latent_index - 1) // block_size
+        return completed % self.max_blocks == 0
+
     def update_video_cache(self, pixels, *, task=None):
         start = self.next_latent_index
         if not self.caches:
             self.update_und_cache(image_size=tuple(pixels.shape[-2:]), task=task)
+        reanchor = self._context_reset_due()
+        if reanchor:
+            # The endpoint shares the current physical state. Skip the rest of
+            # the feedback interval but keep the episode's absolute time axis.
+            start += self.geometry.actions_per_block // self.geometry.actions_per_latent - 1
+            pixels = pixels[:, -1:]
+            self.vae.reset_stream()
         observed = self.vae.encode_stream(pixels).to(self.device)
         for cache in self.caches.values():
-            cache.update(observed, start_frame=start)
+            cache.update(observed, start_frame=start, reanchor=reanchor)
         decoded = self.vae.decode_stream(observed)
         if decoded.shape != pixels.shape or decoded.dtype != torch.uint8 or decoded.device.type != "cpu":
             raise ValueError(
                 f"Observed decoder returned {decoded.shape} {decoded.dtype}, expected CPU uint8 {pixels.shape}"
             )
         self.next_latent_index = start + observed.shape[1]
+        return reanchor
 
     def _sample_stage(self, *, stage, start_frame, tables_by_branch, action_mask, state=None, state_mask=None):
         if self.next_latent_index != start_frame:
@@ -354,7 +377,7 @@ class CausalCosmos3Pipeline:
         anchor = self._validate_input(block)
         state, _ = self.processor.normalize(anchor[None].float(), block.state_mask, "state")
         try:
-            self.update_video_cache(block.pixels, task=block.task)
+            context_reset = self.update_video_cache(block.pixels, task=block.task)
             n = self.next_latent_index
             tables_by_branch = {name: cache.prediction_tables(n) for name, cache in self.caches.items()}
             args = dict(
@@ -408,6 +431,7 @@ class CausalCosmos3Pipeline:
                 video_range=(video_start, video_start + frames),
                 structured_prompt=self.structured_prompt,
                 geometry=asdict(self.geometry),
+                context_reset=context_reset,
             )
             self._masks = block.state_mask.clone(), block.action_mask.clone()
             self.video_prediction.append(pixels)

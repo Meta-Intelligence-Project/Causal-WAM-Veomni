@@ -30,3 +30,4 @@ class BlockPrediction:
     video_range: tuple[int, int]
     structured_prompt: str
     geometry: dict
+    context_reset: bool = False

@@ -93,6 +93,7 @@ class CausalCosmos3ServerSession:
             prediction_video_fps=self.fps / self.pipe.geometry.video_stride,
             camera_keys=list(CAMERA_KEYS),
             history_latents=self.pipe.history,
+            max_blocks=self.pipe.max_blocks,
             **self.adapter.metadata,
         )
 
@@ -224,6 +225,7 @@ class CausalCosmos3ServerSession:
             available_control_modes=self.adapter.available_control_modes,
             execute_steps=self.size,
             observation_step=step,
+            context_reset=result.context_reset,
         )
         if result.video is not None:
             response.update(

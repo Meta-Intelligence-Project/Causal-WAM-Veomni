@@ -21,9 +21,16 @@ EPISODE="${EPISODE:-5}"
 START="${START:-0}"
 MAX_ACTIONS="${MAX_ACTIONS:-160}"
 NUM_STEPS="${NUM_STEPS:-20}"
-HISTORY="${HISTORY:-32}"
 GUIDANCE="${GUIDANCE:-1}"
 SEED="${SEED:-42}"
+
+cache_args=()
+if [[ -n "${HISTORY:-}" ]]; then
+    cache_args+=(--history "$HISTORY")
+fi
+if [[ -n "${MAX_BLOCKS:-}" ]]; then
+    cache_args+=(--max-blocks "$MAX_BLOCKS")
+fi
 
 exec "$PYTHON_BIN" tasks/infer/infer_causal_cosmos3.py \
     --config "$INFER_CONFIG" \
@@ -35,7 +42,7 @@ exec "$PYTHON_BIN" tasks/infer/infer_causal_cosmos3.py \
     --start "$START" \
     --max-actions "$MAX_ACTIONS" \
     --steps "$NUM_STEPS" \
-    --history "$HISTORY" \
+    "${cache_args[@]}" \
     --guidance "$GUIDANCE" \
     --seed "$SEED" \
     --output "$OUTPUT_DIR" \

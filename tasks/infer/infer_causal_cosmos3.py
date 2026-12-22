@@ -29,6 +29,7 @@ def main():
     parser.add_argument("--steps", type=int)
     parser.add_argument("--observation-mode", choices=("streaming",))
     parser.add_argument("--history", type=int)
+    parser.add_argument("--max-blocks", type=int, help="Restart video context after this many predictions")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--guidance", type=float)
     parser.add_argument("--guidance-interval", nargs=2, type=float, metavar=("LO", "HI"))
@@ -45,6 +46,8 @@ def main():
     args = parser.parse_args()
     config = yaml.safe_load(Path(args.config).read_text())
     config.setdefault("sampling", {}).setdefault("kv_cache", True)
+    if args.max_blocks is not None:
+        config.pop("max_blocks", None)
     for name in ("device", "dtype", "fps", "attention_backend", "return_video"):
         value = getattr(args, name)
         if value is not None:
@@ -52,6 +55,7 @@ def main():
     for name in (
         "steps",
         "history",
+        "max_blocks",
         "seed",
         "guidance",
         "guidance_interval",

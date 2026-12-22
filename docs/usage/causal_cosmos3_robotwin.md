@@ -4,7 +4,7 @@
 `cosmos_framework/inference/causal_action/`，保留其
 `cosmos-causal-action-v2` WebSocket + MessagePack/NumPy 协议、原生 joint/EEF
 字典、完整 block 反馈和客户端坐标转换，模型端使用 VeOmni 的
-[CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L122)。
+[CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L127)。
 运行时不依赖 Cosmos Framework checkout。
 
 服务端使用通用 unified55 状态/动作协议，不加载 RoboTwin 环境或资产。
@@ -19,7 +19,7 @@
 - [RoboTwin 适配](../../tasks/client_server/client/robotwin/simulator.py#L137)提供 `RoboTwinDevice`，封装观测、动作执行、EEF 坐标转换和结束判断；runner 负责环境、任务与评测组织。
   从仓库根目录运行 `python -m tasks.client_server.client.robotwin`；在独立仿真环境中也可按下文的绝对路径启动。
 - [服务端](../../tasks/client_server/server/server.py#L19)负责连接和模型会话，模型推理由 Session 提交给 Pipeline。
-- [推理会话](../../tasks/client_server/server/session.py#L60)校验协议并把真实观测转换成 Pipeline 的 BlockInput。
+- [推理会话](../../tasks/client_server/server/session.py#L53)校验协议并把真实观测转换成 Pipeline 的 BlockInput。
 - [Unified55 适配](../../tasks/client_server/server/adapter.py#L11)将协议字典映射到 55 维状态/动作通道。
 - [通信协议](../../tasks/client_server/wire.py#L31)由 client 和 server 共用，不依赖 VeOmni/Torch。
 
@@ -62,7 +62,7 @@ client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命�
    ```
 
    等待 `Causal inference listening`。支持 `--statistics`、`--adapter-config`、
-   `--fps`、`--steps`、`--history`、`--seed` 覆盖；`--history` 与 VeOmni 原生
+   `--fps`、`--steps`、`--history`、`--max-blocks`、`--seed` 覆盖；`--history` 与 VeOmni 原生
    推理一致，单位是 latent 帧。默认 32 actions/block、20 步采样、guidance=1，
    每轮执行完整 32 步。`sampling.kv_cache: true` 默认开启跨请求缓存，也可显式传 `--kv-cache`。无需分布式初始化。
 
@@ -173,16 +173,23 @@ Server 同时接收一个客户端。新连接获得占用后绑定执行设备�
 同一条记录保留服务端的 `infer_ms`，用于分别查看服务端处理耗时和客户端完整请求耗时。
 reset 和 episode 结束时的 `finish_video` 请求不计入这些动作预测记录。
 
-默认缓存路径仅编码本请求新增的真实 RGB：首帧单独编码，后续 8 张抽帧图像分为两个 4 帧
-chunk，保留 Wan VAE 各层因果卷积状态。得到的两个 latent 作为一个完整训练 block
-联合 prefill，各层成功后提交 observed KV。Transformer text KV 每个 CFG 分支只预填一次，
-video KV 跨请求复用；denoise 只计算当前 video/action/state，不重算历史投影和 FFN。
+[Server 配置](../../configs/server/causal_cosmos3_server.yaml)分别控制段内历史长度和分段间隔。
 
-缓存按 `sampling.history` 保留最近的 latent 帧（默认 32），沿用 VeOmni 的帧预算语义；
-Cosmos 参考项目的 `history` 是训练块数，二者数值不能直接等同。淘汰后保留 episode
-绝对 mRoPE 时间坐标，state 和 action 从本轮实际观测边界对齐。当前 state 只用于本轮
-预测和相对动作解码，不写入视觉历史；预测视频、预测动作均不作为下一轮真实反馈。
-连接 metadata 包含 `kv_cache=true`、`observation_mode=streaming` 和 `video_decode_mode=whole_sequence`。
+```yaml
+sampling:
+  history: 32
+  max_blocks: 4
+```
+
+1. 先检查 `max_blocks`。达到指定的预测块数后，下一次请求只编码反馈末帧，并用同一时刻的机器人状态作为动作起点。本轮跳过 `history` 裁剪。设为 `null` 或省略时关闭分段。也支持旧配置的顶层 `max_blocks`，两个位置只能选一个。
+2. 未触发分段时才检查 `history`。它限制每个 CFG 分支保留的观测视频 KV，单位为 latent 帧。超过上限时淘汰最旧的帧，VAE 流继续。文本 KV 和 IDM 的临时预测视频 KV 不计入这个上限。
+
+启动脚本可用 `HISTORY` 和 `MAX_BLOCKS` 覆盖 YAML，显式传入的 `--history` 和 `--max-blocks` 优先级最高。
+
+默认每块执行 32 步。客户端始终反馈完整的 32 帧和末步状态。通常每次抽取 8 帧，编码成 2 个 latent。第 128 步请求开始新段时，Pipeline 重置 VAE 编解码流，使用第 128 步的单帧替换旧视频 KV。第 0、32、64、96、128、160 步预测时分别保留 1、3、5、7、1、3 个观测 latent。即使 `history` 为 32，每段也最多用到 7 个。
+
+每段首帧的 mRoPE 时间索引从 0 开始，段内滑动淘汰不会改变时间原点。第 128 步的观测和状态使用段内位置 0，预测视频使用 1、2，动作从 1 开始。客户端步数、输出范围和采样种子仍使用 episode 全局时间。文本 KV 每个 CFG 分支只预填一次。当前状态只用于本轮预测和动作解码。预测视频与动作不会写入实测历史。
+连接 metadata 包含 `history_latents`、`max_blocks`、`kv_cache=true`、`observation_mode=streaming` 和 `video_decode_mode=whole_sequence`。动作响应与客户端 `requests.json` 中的 `context_reset` 仅在跨段的请求上为 true。
 每个成功块都保存完整预测 RGB。显式 reset、新连接初始化和服务关闭清空累计录像。
 提前成功或到达任务上限时，客户端直接结束并读取录像，实际执行量记录在 executed_steps。
 

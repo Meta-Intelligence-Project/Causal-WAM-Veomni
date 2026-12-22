@@ -23,7 +23,8 @@ from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeli
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
-def test_measured_replay_with_real_vae_and_transformer_resets_between_samples(encoder, monkeypatch):
+@pytest.mark.parametrize("max_blocks", [None, 1])
+def test_measured_replay_with_real_vae_and_transformer_resets_between_samples(encoder, monkeypatch, max_blocks):
     initial, processor, source = feedback_fixture(horizon=35)
     states = torch.zeros(65, 55)
     states[:, 0] = 2 + torch.arange(65)
@@ -55,7 +56,7 @@ def test_measured_replay_with_real_vae_and_transformer_resets_between_samples(en
         encoder,
         processor,
         lambda prompt: [1, 2],
-        dict(source=source, sampling=dict(kv_cache=True, history=1, steps=2)),
+        dict(source=source, max_blocks=max_blocks, sampling=dict(kv_cache=True, history=1, steps=2)),
     )
     calls = []
     handle = model.embed_tokens.register_forward_pre_hook(lambda module, args: calls.append(len(args[0])))
@@ -69,6 +70,7 @@ def test_measured_replay_with_real_vae_and_transformer_resets_between_samples(en
         handle.remove()
     assert calls == [2, 2]
     for result in (first, second):
+        assert [record["context_reset"] for record in result.blocks] == [False, max_blocks == 1]
         assert result.actions.shape == (35, 55)
         assert result.video.shape == (3, 16, 16, 16)
         assert result.ground_truth_video.shape == (3, 9, 16, 16)

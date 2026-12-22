@@ -58,7 +58,7 @@ def test_server_startup_uses_yaml_fps_or_cli_override(monkeypatch, caplog, fps_o
     args.extend(["--task", task])
     expected_fps = 30 if fps_override is None else fps_override
     if fps_override is not None:
-        args.extend(["--fps", str(fps_override)])
+        args.extend(["--fps", str(fps_override), "--max-blocks", "2", "--history", "3"])
     pipe = policy_fixture().pipe
     loaded, served = [], []
 
@@ -80,6 +80,8 @@ def test_server_startup_uses_yaml_fps_or_cli_override(monkeypatch, caplog, fps_o
     with caplog.at_level(logging.INFO, logger=server_module.__name__):
         server_module.main()
     assert loaded[0]["fps"] == expected_fps
+    assert loaded[0]["sampling"]["max_blocks"] == (4 if fps_override is None else 2)
+    assert loaded[0]["sampling"]["history"] == (32 if fps_override is None else 3)
     assert served[0].task == task
     assert loaded[0]["task"] == task
     assert served[0].fps == expected_fps
@@ -90,8 +92,10 @@ def test_server_startup_uses_yaml_fps_or_cli_override(monkeypatch, caplog, fps_o
 class ObservedVAE:
     def __init__(self):
         self.inputs = []
+        self.resets = 0
 
     def reset_stream(self):
+        self.resets += 1
         self.initial = True
 
     def encode_stream(self, video):
@@ -106,7 +110,7 @@ class ObservedVAE:
         return torch.zeros((3, count, *self.shape), dtype=torch.uint8)
 
 
-def policy_fixture(history=2, *, guidance=1, task="policy", return_video=False):
+def policy_fixture(history=2, *, guidance=1, task="policy", return_video=False, max_blocks=None):
     mask = torch.zeros(55, dtype=torch.bool)
     mask[list(range(6)) + list(range(7, 13)) + [28, 29]] = True
     statistics = dict(
@@ -120,6 +124,7 @@ def policy_fixture(history=2, *, guidance=1, task="policy", return_video=False):
         return_video=return_video,
         sampling=dict(
             history=history,
+            max_blocks=max_blocks,
             steps=1,
             seed=42,
             guidance=guidance,
@@ -178,7 +183,8 @@ def test_cached_server_reuses_text_and_measured_history_across_requests_and_rese
         assert all(cache.frame_ids == (4, 5, 6) for cache in caches.values())
         assert policy.pipe.next_latent_index == 7
         policy.infer(dict(finish_video=True))
-        policy.infer(observation(128))
+        assert not policy.infer(observation(128))["context_reset"]
+        assert all(cache.frame_ids == (6, 7, 8) for cache in caches.values())
         assert text_calls == [2, 1]
         policy.reset()
         assert not policy.pipe.caches and policy.pipe.next_latent_index == 0
@@ -188,6 +194,68 @@ def test_cached_server_reuses_text_and_measured_history_across_requests_and_rese
         assert policy.infer(observation(32))["observation_step"] == 32
     finally:
         handle.remove()
+
+
+def test_max_blocks_precedes_history_eviction(monkeypatch):
+    session = policy_fixture(history=3, max_blocks=2)
+    session.reset("Move.", "joint")
+    session.infer(observation())
+    cache = session.pipe.caches["cond"]
+    prefill = cache._prefill_video
+    calls = []
+
+    def record(tokens, tables, *, max_tokens=None, reanchor=False):
+        calls.append((reanchor, max_tokens))
+        return prefill(tokens, tables, max_tokens=max_tokens, reanchor=reanchor)
+
+    monkeypatch.setattr(cache, "_prefill_video", record)
+    session.infer(observation(32))
+    assert cache.frame_ids == (0, 1, 2)
+    # Appending the full feedback would exceed history. Only re-anchor instead.
+    session.infer(observation(64))
+    assert cache.frame_ids == (4,)
+    session.infer(observation(96))
+    assert cache.frame_ids == (4, 5, 6)
+    assert calls == [(False, 3 * cache.patches), (True, None), (False, 3 * cache.patches)]
+
+
+@pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
+@pytest.mark.parametrize("history,max_blocks", [(32, 4), (2, 3), (1, 1)])
+def test_video_context_restart_keeps_episode_time_and_text(task, history, max_blocks):
+    session = policy_fixture(history=history, max_blocks=max_blocks, task=task, guidance=2)
+    assert session.metadata["max_blocks"] == max_blocks and session.metadata["history_latents"] == history
+    session.reset("Move.", "joint")
+    pipe = session.pipe
+    resets = pipe.vae.resets
+    for index in range(7):
+        step = index * 32
+        restart = index > 0 and index % max_blocks == 0
+        if restart:
+            with pytest.raises(ValueError, match="executed_steps"):
+                session.infer(dict(observation(step), executed_steps=1))
+            assert pipe.vae.resets == resets + (index - 1) // max_blocks
+        result = session.infer(observation(step))
+        assert result["context_reset"] is restart
+        assert result["observation_step"] == step and session.observation_step == step + 32
+        assert pipe.next_latent_index == 1 + 2 * index
+        assert pipe.vae.resets == resets + index // max_blocks
+        pixels = pipe.vae.inputs[-1]
+        expected = [step] if index % max_blocks == 0 else list(range(step - 28, step + 1, 4))
+        assert pixels[0, :, 0, 0].tolist() == expected
+        if index == 0:
+            text = {name: branch.layers[0].text_k for name, branch in pipe.caches.items()}
+            assert set(text) == {"cond", "uncond"}
+        start = 2 * (index - index % max_blocks)
+        ids = tuple(range(start, 2 * index + 1))[-history:]
+        for name, branch in pipe.caches.items():
+            assert branch.layers[0].text_k is text[name]
+            assert branch.frame_ids == ids
+            for layer in branch.layers:
+                assert len(layer.video_k) == len(layer.video_v) == len(ids) * branch.patches
+    assert pipe.get_video_prediction().shape[1] == 7 * 8
+    session.reset("New episode.", "joint")
+    assert not session.infer(observation())["context_reset"]
+    assert pipe.next_latent_index == 1 and pipe.get_video_prediction().shape[1] == 8
 
 
 @pytest.mark.parametrize(
@@ -266,7 +334,7 @@ def test_real_websocket_metadata_single_client_errors_and_reconnect(task):
     from tasks.client_server.server.server import create_server
     from tasks.client_server.wire import packb, unpackb
 
-    policy = policy_fixture(task=task)
+    policy = policy_fixture(task=task, max_blocks=1)
     with create_server(policy, host="127.0.0.1", port=0) as server:
         thread = threading.Thread(target=server.serve_forever)
         thread.start()
@@ -274,6 +342,7 @@ def test_real_websocket_metadata_single_client_errors_and_reconnect(task):
         try:
             with InferenceClient(uri) as client:
                 assert client.metadata["execute_steps"] == 32
+                assert client.metadata["max_blocks"] == 1
                 assert client.metadata["mode"] == task
                 assert "idm_algorithm" not in client.metadata
                 with pytest.raises(Exception, match="1013"):
@@ -292,6 +361,7 @@ def test_real_websocket_metadata_single_client_errors_and_reconnect(task):
                 assert initial["observation_step"] == 0
                 feedback = client.infer(observation(initial["execute_steps"]))
                 assert feedback["observation_step"] == 32
+                assert not initial["context_reset"] and feedback["context_reset"]
                 assert client.actions(feedback).shape == (32, 14)
             array = np.arange(12, dtype=np.float32).reshape(3, 4)[:, ::2]
             restored = unpackb(packb(dict(value=array)))["value"]

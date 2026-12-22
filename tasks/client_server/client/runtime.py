@@ -365,6 +365,7 @@ def run_episode(device: RobotDevice, client, *, prompt, output=None, video_fps=3
                 requests.append(
                     {
                         "observation_step": executed,
+                        "context_reset": response.get("context_reset", False),
                         **response.get("server_timing", {}),
                         "client_round_trip_ms": client_round_trip_ms,
                     }

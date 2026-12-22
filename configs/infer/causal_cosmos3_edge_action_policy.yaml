@@ -38,6 +38,7 @@ source:
 return_video: true
 sampling:
   history: 32
+  max_blocks: null  # Set to 4 to restart video KV and VAE streams every 4 predictions.
   steps: 20
   shift: 1.0
   guidance: 1.0

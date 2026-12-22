@@ -137,6 +137,8 @@ def test_cli_forwards_sampling_extensions_and_exports_resolved_config(tmp_path, 
             "unused",
             "--max-actions",
             "3",
+            "--max-blocks",
+            "4",
             "--guidance",
             "3",
             "--guidance-interval",
@@ -153,6 +155,7 @@ def test_cli_forwards_sampling_extensions_and_exports_resolved_config(tmp_path, 
     cli.main()
     assert saved["task"] == task
     assert saved["sampling"]["observation_mode"] == "streaming"
+    assert saved["sampling"]["max_blocks"] == 4
     assert devices == ["mock_device"]
     assert saved["sampling"]["guidance"] == 1
     assert saved["sampling"]["guidance_interval"] == [200, 800]
@@ -480,6 +483,28 @@ def block_fixture(*, return_video=False, sampling=None, task="policy"):
     )
     pipe = CausalCosmos3Pipeline(model, RecordingVAE(), processor, lambda prompt: [1, 2] if prompt else [3], config)
     return pipe, BlockInput(initial.image, initial.state, initial.state_mask, initial.action_mask, task)
+
+
+@pytest.mark.parametrize("invalid", [0, -1, True, 1.5, "4"])
+def test_invalid_max_blocks_rejected_before_loading(invalid):
+    with pytest.raises(ValueError, match="max_blocks"):
+        CausalCosmos3Pipeline.from_pretrained("unused", {"sampling": {"max_blocks": invalid}})
+
+
+def test_rollout_reanchors_on_generated_endpoint_and_keeps_absolute_ranges(monkeypatch):
+    from veomni.models.diffusers.causal_cosmos3.inference import offline_runner
+
+    pipe, _ = block_fixture(return_video=True, sampling=dict(max_blocks=2, history=32))
+    initial, _, _ = feedback_fixture(horizon=67)
+    monkeypatch.setattr(offline_runner, "read_initial_observation", lambda *args, **kwargs: initial)
+    result = offline_runner.CausalCosmos3OfflineRunner(pipe).rollout(dataset="fixture", horizon=67)
+    assert [record["context_reset"] for record in result.blocks] == [False, False, True]
+    assert [pixels.shape[1] for pixels in pipe.vae.inputs] == [1, 8, 1]
+    assert torch.equal(pipe.vae.inputs[-1], result.video[:, 15:16])
+    assert result.blocks[-1]["latent_range"] == (5, 7)
+    assert result.blocks[-1]["action_range"] == (64, 96)
+    assert result.blocks[-1]["video_range"] == (17, 25)
+    assert len(result.actions) == 67 and result.video.shape[1] == 24
 
 
 @pytest.mark.parametrize("return_video", [True, False])
@@ -819,6 +844,49 @@ def test_temporary_kv_alias_isolation_and_absolute_positions(monkeypatch):
         assert [start for _, start, _, _ in branch_calls] == [0, 1, 0, 1, 1, 3, 2, 33]
         assert branch_calls[0][-1] == branch.position_offset
         assert [fps for _, _, fps, _ in branch_calls] == [7.5, 7.5, 7.5, 30, 7.5, 7.5, 7.5, 30]
+
+
+@pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
+def test_segment_local_mrope_keeps_global_ranges_and_seeds(monkeypatch, task):
+    from dataclasses import replace
+
+    from veomni.models.diffusers.causal_cosmos3.cosmos3_core import mrope
+    from veomni.models.diffusers.causal_cosmos3.inference.sampling import noise_seed
+
+    # Evict the anchor within each segment to ensure eviction cannot move the RoPE origin.
+    pipe, block = block_fixture(task=task, sampling=dict(max_blocks=4, history=1, guidance=2))
+    pipe.reset(prompt="move", fps=30)
+    feedback = replace(block, pixels=block.pixels.expand(-1, 8, -1, -1))
+    calls = {}
+    original = mrope.get_3d_mrope_ids_vae_tokens
+
+    def positions(*args, **kwargs):
+        calls.setdefault(args[3], []).append((kwargs["start_frame_offset"], kwargs["fps"]))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(mrope, "get_3d_mrope_ids_vae_tokens", positions)
+    for index in range(9):
+        calls.clear()
+        result = pipe.predict_next_block(feedback if index else block)
+        local = index % 4
+        # Observed video, target video, state and action, in construction order.
+        expected = [
+            (2 * local - 1 if local else 0, 7.5),
+            (2 * local + 1, 7.5),
+            (2 * local, 7.5),
+            (32 * local + 1, 30),
+        ]
+        assert len(calls) == 2
+        for branch in pipe.caches.values():
+            assert calls[branch.position_offset] == expected
+            assert branch.frame_ids == (2 * index,)
+        start = 2 * index + 1
+        assert pipe.next_latent_index == start
+        assert result.latent_range == (start, start + 2)
+        assert result.action_range == (32 * index, 32 * (index + 1))
+        assert result.video_range == (8 * index + 1, 8 * index + 9)
+        seeds = result.seeds if task == "policy" else result.seeds["video"]
+        assert seeds["video"] == noise_seed(pipe.sampling_options["seed"], start, "video")
 
 
 def test_rollout_npz_default_fps_and_disabled_return(monkeypatch):

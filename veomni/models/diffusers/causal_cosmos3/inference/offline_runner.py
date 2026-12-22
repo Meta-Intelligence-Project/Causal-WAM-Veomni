@@ -52,6 +52,7 @@ class CausalCosmos3OfflineRunner:
                 block=len(records),
                 task=block.task,
                 observation_start_frame=observation_start_frame,
+                context_reset=result.context_reset,
                 valid_steps=valid_actions,
                 seeds=result.seeds,
                 anchor=block.anchor_state.tolist(),
