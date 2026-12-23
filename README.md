@@ -247,7 +247,7 @@ ROBOTWIN_ROOT=/path/to/RoboTwin SERVER_URI=ws://127.0.0.1:8000 \
 | `geometry` / `source.resolution` / `source.viewpoint` | 与训练一致；默认每块 32 个 action，video stride 为 4 |
 | `device` / `dtype` | 单卡 `npu:0` / `bfloat16` |
 | `attention_backend` / `ops_implementation` | 与训练一致；当前为 `npu_tnd` + `torch_npu` RoPE / RMSNorm |
-| `sampling` | 默认 20 步 UniPC、guidance=1、history=32；蒸馏权重可配置 fixed-step schedule |
+| `sampling` | 默认 20 步 UniPC、guidance=1、4 块 RGB 滑窗；蒸馏权重可配置 fixed-step schedule |
 
 ### 运行
 
@@ -276,7 +276,7 @@ python tasks/infer/infer_causal_cosmos3.py \
   --output outputs/rollout_episode0
 ```
 
-- 常用覆盖参数：`--steps 20 --history 32 --seed 42 --guidance 1`；`--max-actions` 为动作步数。
+- 常用覆盖参数：`--steps 20 --max-blocks 4 --context-mode sliding --window-source rgb --seed 42 --guidance 1`；`--max-actions` 为动作步数。
 - 初始 NPZ：将 `--dataset ... --episode ... --start ...` 换成 `--input-npz /path/to/initial.npz --fps 30`。内容为物理量 `state[55]`、RGB/HWC uint8 相机图像和非空 prompt；自定义机器人需配置有效通道 mask，详见推理文档。
 - 输出包含 `generated.mp4`、`actions.npz`、`actions.svg`、`run.json`、`blocks.jsonl`。已完成的输出目录不可重复使用。
 

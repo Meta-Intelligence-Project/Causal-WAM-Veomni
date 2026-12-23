@@ -57,8 +57,8 @@ client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命�
    ```
 
    等待 `Causal inference listening`。支持 `--statistics`、`--adapter-config`、
-   `--fps`、`--steps`、`--history`、`--max-blocks`、`--seed` 覆盖；`--history` 与 VeOmni 原生
-   推理一致，单位是 latent 帧。默认 32 actions/block、20 步采样、guidance=1，
+   `--fps`、`--steps`、`--max-blocks`、`--context-mode`、`--window-source` 和 `--seed` 覆盖。
+   默认 32 actions/block、20 步采样、guidance=1，
    每轮执行完整 32 步。服务端始终使用流式观测和跨请求 KV 缓存。升级旧启动脚本时，请删除
    `--kv-cache`、`--no-kv-cache` 和 `--observation-mode` 及其取值。无需分布式初始化。
 
@@ -169,23 +169,26 @@ Server 同时接收一个客户端。新连接获得占用后绑定执行设备�
 同一条记录保留服务端的 `infer_ms`，用于分别查看服务端处理耗时和客户端完整请求耗时。
 reset 和 episode 结束时的 `finish_video` 请求不计入这些动作预测记录。
 
-[Server 配置](../../configs/server/causal_cosmos3_server.yaml)分别控制段内历史长度和分段间隔。
+[Server 配置](../../configs/server/causal_cosmos3_server.yaml)默认使用 4 块的 RGB 滑窗。
 
 ```yaml
 sampling:
-  history: 32
   max_blocks: 4
+  context_mode: sliding
+  window_source: rgb
 ```
 
-1. 先检查 `max_blocks`。达到指定的预测块数后，下一次请求只编码反馈末帧，并用同一时刻的机器人状态作为动作起点。本轮跳过 `history` 裁剪。设为 `null` 或省略时关闭分段。也支持旧配置的顶层 `max_blocks`，两个位置只能选一个。
-2. 未触发分段时才检查 `history`。它限制每个 CFG 分支保留的观测视频 KV，单位为 latent 帧。超过上限时淘汰最旧的帧，VAE 流继续。文本 KV 和 IDM 的临时预测视频 KV 不计入这个上限。
+启动脚本支持 `MAX_BLOCKS`、`CONTEXT_MODE` 和 `WINDOW_SOURCE`，显式 CLI 参数优先。升级时请删除 `sampling.history`、`--history` 和 `HISTORY`。旧版顶层 `max_blocks` 和 `sampling.max_blocks` 只能选一个。省略或设为 `null` 时保留全部视频 KV，长 episode 会占用更多显存。
 
-启动脚本可用 `HISTORY` 和 `MAX_BLOCKS` 覆盖 YAML，显式传入的 `--history` 和 `--max-blocks` 优先级最高。
+| 参数 | 第 5、6 次预测前的观测 latent ID | VAE 行为 |
+|---|---|---|
+| `--context-mode reset` | 8，然后 8–10 | 每 4 块从反馈末帧重启 |
+| `--context-mode sliding --window-source rgb` | 2–8，然后 4–10 | 窗口移动后从首帧重放 RGB |
+| `--context-mode sliding --window-source latent` | 2–8，然后 4–10 | 保持流式状态，只编码新反馈 |
 
-默认每块执行 32 步。客户端每次反馈 8 帧和末步状态，通常编码成 2 个 latent。第 128 步请求开始新段时，Pipeline 重置 VAE 编解码流，使用第 128 步的单帧替换旧视频 KV。第 0、32、64、96、128、160 步预测时分别保留 1、3、5、7、1、3 个观测 latent。即使 `history` 为 32，每段也最多用到 7 个。
+两种滑窗都按新位置逐块重建视频 KV。第 5 次预测起，段内观测索引固定为 0–6，预测索引为 7、8。客户端仍提交完整 8 帧和末步状态。每个 CFG 分支保留文本 KV，预测视频和动作不会写入实测历史。详见[窗口重建与时间位置](../design/causal_cosmos3_kv_cache.md)。
 
-每段首帧的 mRoPE 时间索引从 0 开始，段内滑动淘汰不会改变时间原点。第 128 步的观测和状态使用段内位置 0，预测视频使用 1、2，动作从 1 开始。客户端步数、输出范围和采样种子仍使用 episode 全局时间。文本 KV 每个 CFG 分支只预填一次。当前状态只用于本轮预测和动作解码。预测视频与动作不会写入实测历史。
-连接 metadata 包含 `history_latents`、`max_blocks`、`kv_cache=true`、`observation_mode=streaming` 和 `video_decode_mode=whole_sequence`。动作响应与客户端 `requests.json` 中的 `context_reset` 仅在跨段的请求上为 true。
+连接 metadata 包含 `context_mode`、`window_source`、`max_blocks`、`kv_cache=true`、`observation_mode=streaming` 和 `video_decode_mode=whole_sequence`。动作响应与客户端 `requests.json` 中的 `context_reset` 表示是否重建视频 KV，滑窗满后每次移动都为 true。
 每个成功块都保存完整预测 RGB。显式 reset、新连接初始化和服务关闭清空累计录像。
 提前成功或到达任务上限时，客户端直接结束并读取录像，实际执行量记录在 executed_steps。
 

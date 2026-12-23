@@ -26,7 +26,9 @@ from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeli
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
-@pytest.mark.parametrize("setting", [["--kv-cache"], ["--no-kv-cache"], ["--observation-mode", "streaming"]])
+@pytest.mark.parametrize(
+    "setting", [["--history", "32"], ["--kv-cache"], ["--no-kv-cache"], ["--observation-mode", "streaming"]]
+)
 def test_server_rejects_removed_streaming_flags(setting):
     from tasks.client_server.server.server import parser
 
@@ -67,7 +69,9 @@ def test_server_startup_uses_yaml_fps_or_cli_override(monkeypatch, caplog, fps_o
     args.extend(["--task", task])
     expected_fps = 30 if fps_override is None else fps_override
     if fps_override is not None:
-        args.extend(["--fps", str(fps_override), "--max-blocks", "2", "--history", "3"])
+        args.extend(
+            ["--fps", str(fps_override), "--max-blocks", "2", "--context-mode", "reset", "--window-source", "latent"]
+        )
     pipe = policy_fixture().pipe
     loaded, served = [], []
 
@@ -90,7 +94,9 @@ def test_server_startup_uses_yaml_fps_or_cli_override(monkeypatch, caplog, fps_o
         server_module.main()
     assert loaded[0]["fps"] == expected_fps
     assert loaded[0]["sampling"]["max_blocks"] == (4 if fps_override is None else 2)
-    assert loaded[0]["sampling"]["history"] == (32 if fps_override is None else 3)
+    assert "history" not in loaded[0]["sampling"]
+    assert loaded[0]["sampling"]["context_mode"] == ("sliding" if fps_override is None else "reset")
+    assert loaded[0]["sampling"]["window_source"] == ("rgb" if fps_override is None else "latent")
     assert served[0].task == task
     assert loaded[0]["task"] == task
     assert served[0].fps == expected_fps
@@ -119,7 +125,16 @@ class ObservedVAE:
         return torch.zeros((3, count, *self.shape), dtype=torch.uint8)
 
 
-def policy_fixture(history=2, *, guidance=1, task="policy", return_video=False, max_blocks=None, expert=None):
+def policy_fixture(
+    *,
+    context_mode="sliding",
+    window_source="rgb",
+    guidance=1,
+    task="policy",
+    return_video=False,
+    max_blocks=None,
+    expert=None,
+):
     mask = torch.zeros(55, dtype=torch.bool)
     mask[list(range(6)) + list(range(7, 13)) + [28, 29]] = True
     statistics = dict(
@@ -132,7 +147,8 @@ def policy_fixture(history=2, *, guidance=1, task="policy", return_video=False, 
         statistics=statistics,
         return_video=return_video,
         sampling=dict(
-            history=history,
+            context_mode=context_mode,
+            window_source=window_source,
             max_blocks=max_blocks,
             steps=1,
             seed=42,
@@ -168,7 +184,7 @@ def observation(step=0):
 
 @pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
 def test_cached_server_reuses_text_and_measured_history_across_requests_and_reset(task):
-    policy = policy_fixture(history=3, guidance=2, task=task)
+    policy = policy_fixture(guidance=2, task=task)
     assert policy.metadata["mode"] == task
     assert policy.metadata["kv_cache"] is True
     assert policy.metadata["observation_mode"] == "streaming"
@@ -190,11 +206,11 @@ def test_cached_server_reuses_text_and_measured_history_across_requests_and_rese
             torch.testing.assert_close(
                 pixels[0, :, 0, 0], torch.arange((index - 1) * 32 + 4, index * 32 + 1, 4, dtype=torch.uint8)
             )
-        assert all(cache.frame_ids == (4, 5, 6) for cache in caches.values())
+        assert all(cache.frame_ids == tuple(range(7)) for cache in caches.values())
         assert policy.pipe.next_latent_index == 7
         policy.infer(dict(finish_video=True))
         assert not policy.infer(observation(128))["context_reset"]
-        assert all(cache.frame_ids == (6, 7, 8) for cache in caches.values())
+        assert all(cache.frame_ids == tuple(range(9)) for cache in caches.values())
         assert text_calls == [2, 1]
         policy.reset()
         assert not policy.pipe.caches and policy.pipe.next_latent_index == 0
@@ -206,57 +222,45 @@ def test_cached_server_reuses_text_and_measured_history_across_requests_and_rese
         handle.remove()
 
 
-def test_max_blocks_precedes_history_eviction(monkeypatch):
-    session = policy_fixture(history=3, max_blocks=2)
-    session.reset("Move.", "joint")
-    session.infer(observation())
-    cache = session.pipe.caches["cond"]
-    prefill = cache._prefill_video
-    calls = []
-
-    def record(tokens, tables, *, max_tokens=None, reanchor=False):
-        calls.append((reanchor, max_tokens))
-        return prefill(tokens, tables, max_tokens=max_tokens, reanchor=reanchor)
-
-    monkeypatch.setattr(cache, "_prefill_video", record)
-    session.infer(observation(32))
-    assert cache.frame_ids == (0, 1, 2)
-    # Appending the full feedback would exceed history. Only re-anchor instead.
-    session.infer(observation(64))
-    assert cache.frame_ids == (4,)
-    session.infer(observation(96))
-    assert cache.frame_ids == (4, 5, 6)
-    assert calls == [(False, 3 * cache.patches), (True, None), (False, 3 * cache.patches)]
-
-
 @pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
-@pytest.mark.parametrize("history,max_blocks", [(32, 4), (2, 3), (1, 1)])
-def test_video_context_restart_keeps_episode_time_and_text(task, history, max_blocks):
-    session = policy_fixture(history=history, max_blocks=max_blocks, task=task, guidance=2)
-    assert session.metadata["max_blocks"] == max_blocks and session.metadata["history_latents"] == history
+@pytest.mark.parametrize("context_mode,window_source", [("reset", "rgb"), ("sliding", "rgb"), ("sliding", "latent")])
+@pytest.mark.parametrize("max_blocks", [4, 1])
+def test_video_context_restart_keeps_episode_time_and_text(task, context_mode, window_source, max_blocks):
+    session = policy_fixture(
+        context_mode=context_mode, window_source=window_source, max_blocks=max_blocks, task=task, guidance=2
+    )
+    assert session.metadata["max_blocks"] == max_blocks and "history_latents" not in session.metadata
+    assert session.metadata["context_mode"] == context_mode and session.metadata["window_source"] == window_source
     session.reset("Move.", "joint")
     pipe = session.pipe
     resets = pipe.vae.resets
     for index in range(7):
         step = index * 32
-        restart = index > 0 and index % max_blocks == 0
+        sliding = context_mode == "sliding"
+        restart = index >= max_blocks if sliding else index > 0 and index % max_blocks == 0
+        origin = max(0, index - max_blocks + 1) if sliding else index - index % max_blocks
         if restart:
             with pytest.raises(ValueError, match="executed_steps"):
                 session.infer(dict(observation(step), executed_steps=1))
-            assert pipe.vae.resets == resets + (index - 1) // max_blocks
+            assert pipe.vae.resets == resets
+        before = len(pipe.vae.inputs)
         result = session.infer(observation(step))
         assert result["context_reset"] is restart
         assert result["observation_step"] == step and session.observation_step == step + 32
         assert pipe.next_latent_index == 1 + 2 * index
-        assert pipe.vae.resets == resets + index // max_blocks
-        pixels = pipe.vae.inputs[-1]
-        expected = [step] if index % max_blocks == 0 else list(range(step - 28, step + 1, 4))
+        if restart and window_source == "rgb":
+            resets += 1
+            expected = list(range(32 * origin, step + 1, 4))
+        else:
+            expected = list(range(step - 28, step + 1, 4)) if index else [0]
+        assert pipe.vae.resets == resets
+        pixels = torch.cat(pipe.vae.inputs[before:], dim=1)
         assert pixels[0, :, 0, 0].tolist() == expected
+        assert len(pipe._feedback) == (min(index, max_blocks - 1) if sliding else 0)
         if index == 0:
             text = {name: branch.layers[0].text_k for name, branch in pipe.caches.items()}
             assert set(text) == {"cond", "uncond"}
-        start = 2 * (index - index % max_blocks)
-        ids = tuple(range(start, 2 * index + 1))[-history:]
+        ids = tuple(range(2 * origin, 2 * index + 1))
         for name, branch in pipe.caches.items():
             assert branch.layers[0].text_k is text[name]
             assert branch.frame_ids == ids
@@ -264,6 +268,7 @@ def test_video_context_restart_keeps_episode_time_and_text(task, history, max_bl
                 assert len(layer.video_k) == len(layer.video_v) == len(ids) * branch.patches
     assert pipe.get_video_prediction().shape[1] == 7 * 8
     session.reset("New episode.", "joint")
+    assert not pipe._feedback
     assert not session.infer(observation())["context_reset"]
     assert pipe.next_latent_index == 1 and pipe.get_video_prediction().shape[1] == 8
 
@@ -585,7 +590,7 @@ def test_simulator_eef_conversion_round_trips_translated_rotated_base():
 def test_idm_action_stage_failure_discards_prefilled_episode(monkeypatch):
     from veomni.models.diffusers.causal_cosmos3.cosmos3_core import inference_cache
 
-    policy = policy_fixture(task="inverse_dynamics", guidance=2)
+    policy = policy_fixture(task="inverse_dynamics", guidance=2, max_blocks=2)
     policy.infer(dict(reset=True, prompt="Move.", control_mode="joint"))
     policy.infer(observation())
     old_caches = dict(policy.pipe.caches)
@@ -596,7 +601,7 @@ def test_idm_action_stage_failure_discards_prefilled_episode(monkeypatch):
     monkeypatch.setattr(inference_cache.CachedIDMInference, "predict_action", broken)
     with pytest.raises(RuntimeError, match="failed action"):
         policy.infer(observation(32))
-    assert policy.pipe.needs_reset and not policy.pipe.caches
+    assert policy.pipe.needs_reset and not policy.pipe.caches and not policy.pipe._feedback
     assert policy.pipe.get_video_prediction().shape[1] == 8
     assert all(c._condition is None for c in old_caches.values())
     policy.reset()

@@ -4,6 +4,7 @@
 import copy
 import math
 import pathlib
+from collections import deque
 from contextlib import ExitStack
 from dataclasses import asdict
 from functools import partial
@@ -68,6 +69,12 @@ def validate_task(task):
 
 def validate_inference_config(config):
     options = config.get("sampling", {})
+    if "history" in options or "history" in config:
+        raise ValueError("Remove history from inference config. Use sampling.max_blocks and sampling.context_mode.")
+    if options.get("context_mode", "sliding") not in ("reset", "sliding"):
+        raise ValueError("context_mode must be reset or sliding")
+    if options.get("window_source", "rgb") not in ("rgb", "latent"):
+        raise ValueError("window_source must be rgb or latent")
     if "max_blocks" in options and "max_blocks" in config:
         raise ValueError("Specify max_blocks only once, preferably under sampling")
     max_blocks = options.get("max_blocks", config.get("max_blocks"))
@@ -111,11 +118,10 @@ class CausalCosmos3Pipeline:
             options["fixed_step_sampler_config"] = copy.deepcopy(fixed_step)
             # The source inference entry uses distilled guidance, already learned by the student.
             options["guidance"] = 1.0
-        self.history = options.get("history", 32)
+        self.context_mode = options.setdefault("context_mode", "sliding")
+        self.window_source = options.setdefault("window_source", "rgb")
         # Also accept the top-level setting used by the segmented Policy server.
         self.max_blocks = options.setdefault("max_blocks", self.config.pop("max_blocks", None))
-        if type(self.history) is not int or self.history < 1:
-            raise ValueError("history must be a positive integer")
         self.sampling_options = dict(
             steps=options.get("steps", 20),
             shift=float(options.get("shift", 1.0)),
@@ -135,7 +141,6 @@ class CausalCosmos3Pipeline:
         self.config["geometry"] = asdict(self.geometry)
         self.config.setdefault("attention_backend", self.sampling_options["attention_backend"])
         options.setdefault("seed", self.sampling_options["seed"])
-        options.setdefault("history", self.history)
         options.setdefault("steps", self.sampling_options["steps"])
         if model.config.patch_size != self.geometry.patch_size:
             raise ValueError("Model and source patch sizes differ")
@@ -190,6 +195,7 @@ class CausalCosmos3Pipeline:
         # Once clearing starts, an unsuccessful device reset invalidates the old prefix.
         self.needs_reset = True
         self.caches = {}
+        self._feedback = deque()
         self.vae.reset_stream()
         self.caption, self.fps = prompt, float(fps) if fps is not None else None
         self.camera_presence = camera_presence
@@ -277,7 +283,6 @@ class CausalCosmos3Pipeline:
                 text_ids=ids,
                 block_size=self.geometry.actions_per_block // self.geometry.actions_per_latent,
                 actions_per_block=self.geometry.actions_per_block,
-                history=self.history,
                 conditioning_fps=self.fps / self.geometry.video_stride,
                 conditioning_fps_action=self.fps,
                 attention_backend=options["attention_backend"],
@@ -287,34 +292,53 @@ class CausalCosmos3Pipeline:
         }
         self._task = task
 
-    def _context_reset_due(self):
-        """Whether the next full feedback block starts a new video segment."""
-        if self.max_blocks is None or not self.next_latent_index:
-            return False
-        block_size = self.geometry.actions_per_block // self.geometry.actions_per_latent
-        completed = 1 + (self.next_latent_index - 1) // block_size
-        return completed % self.max_blocks == 0
-
-    def update_video_cache(self, pixels, *, task=None):
-        start = self.next_latent_index
-        if not self.caches:
-            self.update_und_cache(image_size=tuple(pixels.shape[-2:]), task=task)
-        reanchor = self._context_reset_due()
-        if reanchor:
-            # The endpoint shares the current physical state. Skip the rest of
-            # the feedback interval but keep the episode's absolute time axis.
-            start += self.geometry.actions_per_block // self.geometry.actions_per_latent - 1
-            pixels = pixels[:, -1:]
-            self.vae.reset_stream()
+    def _encode_observation(self, pixels):
+        """Advance both VAE streams once for a single observation chunk."""
         observed = self.vae.encode_stream(pixels).to(self.device)
-        for cache in self.caches.values():
-            cache.update(observed, start_frame=start, reanchor=reanchor)
         decoded = self.vae.decode_stream(observed)
         if decoded.shape != pixels.shape or decoded.dtype != torch.uint8 or decoded.device.type != "cpu":
             raise ValueError(
                 f"Observed decoder returned {decoded.shape} {decoded.dtype}, expected CPU uint8 {pixels.shape}"
             )
-        self.next_latent_index = start + observed.shape[1]
+        return observed
+
+    def update_video_cache(self, pixels, *, task=None):
+        if not self.caches:
+            self.update_und_cache(image_size=tuple(pixels.shape[-2:]), task=task)
+        start = self.next_latent_index
+        block_size = self.geometry.actions_per_block // self.geometry.actions_per_latent
+        chunks = (pixels,)
+        reanchor = False
+        reuse_latents = False
+        if start and self.max_blocks is not None:
+            endpoint = start + block_size - 1
+            if self.context_mode == "sliding":
+                # Store only complete feedback blocks. The oldest endpoint becomes
+                # the next anchor, followed by max_blocks - 1 causal updates.
+                reuse_latents = self.window_source == "latent"
+                chunk = self._encode_observation(pixels) if reuse_latents else pixels.clone()
+                self._feedback.append(chunk)
+                chunks = (chunk,)
+                if len(self._feedback) == self.max_blocks:
+                    anchor = self._feedback.popleft()[:, -1:]
+                    chunks = (anchor, *self._feedback)
+                    start = endpoint - len(self._feedback) * block_size
+                    reanchor = True
+            elif endpoint % (self.max_blocks * block_size) == 0:
+                chunks = (pixels[:, -1:],)
+                start = endpoint
+                reanchor = True
+
+        if reanchor and not reuse_latents:
+            self.vae.reset_stream()
+        # Preserve the clean block attention boundaries during replay. Concatenating
+        # all latents into one prefill would expose later frames to earlier blocks.
+        for index, chunk in enumerate(chunks):
+            observed = chunk if reuse_latents else self._encode_observation(chunk)
+            for cache in self.caches.values():
+                cache.update(observed, start_frame=start, reanchor=reanchor and index == 0)
+            start += observed.shape[1]
+        self.next_latent_index = start
         return reanchor
 
     def _sample_stage(self, *, stage, start_frame, tables_by_branch, action_mask, state=None, state_mask=None):
@@ -405,5 +429,6 @@ class CausalCosmos3Pipeline:
         except Exception:
             self.needs_reset = True
             self.caches.clear()
+            self._feedback.clear()
             self.vae.reset_stream()
             raise

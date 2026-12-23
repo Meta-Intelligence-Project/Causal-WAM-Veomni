@@ -33,7 +33,6 @@ class CachedInference:
         text_ids,
         block_size,
         actions_per_block,
-        history,
         conditioning_fps,
         conditioning_fps_action,
         attention_backend="grouped",
@@ -45,8 +44,8 @@ class CachedInference:
             raise ValueError("Observation KV cache requires shared action projections")
         if len(frame_shape) != 3 or min(frame_shape) < 1 or frame_shape[0] != model.config.latent_channels:
             raise ValueError("Cache requires model-aligned latent frame geometry [C,H,W]")
-        if any(type(value) is not int or value < 1 for value in (block_size, actions_per_block, history)):
-            raise ValueError("Cache block size, actions per block and history must be positive integers")
+        if any(type(value) is not int or value < 1 for value in (block_size, actions_per_block)):
+            raise ValueError("Cache block size and actions per block must be positive integers")
         if actions_per_block % block_size:
             raise ValueError("Cache requires a whole number of actions per latent")
         if text_ids.ndim != 1 or not text_ids.numel() or text_ids.dtype != torch.long:
@@ -74,7 +73,6 @@ class CachedInference:
             raise ValueError("Cache FPS/temporal compression must be finite and positive, with finite position margin")
         self.block_size = block_size
         self.actions_per_block = actions_per_block
-        self.history = history
         self.conditioning_fps = conditioning_fps
         self.conditioning_fps_action = conditioning_fps_action
         self.dtype = next(model.parameters()).dtype
@@ -87,9 +85,8 @@ class CachedInference:
         self.text_ids = text_ids.detach().cpu().clone()
         self.position_offset = len(self.text_ids) + margin
         self.layers = []
+        # frame_ids stay episode-global. mRoPE starts at the first retained frame.
         self.frame_ids = ()
-        # frame_ids stay episode-global even after the segment anchor is evicted.
-        self._segment_start_frame = 0
         self._prefill_text()
 
     def check_inference(self):
@@ -139,7 +136,7 @@ class CachedInference:
             staged.append(LayerKV(cross_k.detach().clone(), v.detach().clone(), k[:0].clone(), v[:0].clone()))
         self.layers = staged
 
-    def _prefill_video(self, gen, tables, *, max_tokens=None, reanchor=False):
+    def _prefill_video(self, gen, tables, *, reanchor=False):
         """Build the video KV for history plus one clean block without committing it."""
         staged = []
         for layer, entry in zip(self.model.layers, self.layers, strict=True):
@@ -151,9 +148,6 @@ class CachedInference:
             values = torch.cat((entry.text_v, video_v))
             gen = gen + attn.to_add_out(self.attend(q, keys, values).flatten(1))
             gen = gen + layer.mlp_moe_gen(layer.post_attention_layernorm_moe_gen(gen))
-            if max_tokens is not None and len(video_k) > max_tokens:
-                video_k = video_k[-max_tokens:].clone()
-                video_v = video_v[-max_tokens:].clone()
             staged.append(LayerKV(entry.text_k, entry.text_v, video_k, video_v))
         return staged
 
@@ -232,32 +226,33 @@ class CachedInference:
         return video_out, action_out
 
     def update(self, measured, *, start_frame, reanchor=False):
-        """Replace the video prefix at a segment boundary, otherwise append with bounded eviction."""
+        """Start a fresh video prefix or append a complete observed block."""
         self.check_inference()
-        expected = self.frame_ids[-1] + 1 if self.frame_ids else 0
-        count = self.block_size if expected else 1
         if reanchor:
-            expected += count - 1
-            count = 1
-        if type(start_frame) is not int or start_frame != expected:
-            raise ValueError(f"Expected measured start_frame={expected}, got {start_frame!r}")
+            if not self.frame_ids:
+                raise ValueError("Re-anchoring requires an existing video prefix")
+            # Either advance the window by one block or restart at the newest endpoint.
+            expected = (self.frame_ids[0] + self.block_size, self.frame_ids[-1] + self.block_size)
+        else:
+            expected = (self.frame_ids[-1] + 1,) if self.frame_ids else (0,)
+        if type(start_frame) is not int or start_frame not in expected:
+            raise ValueError(f"Expected measured start_frame in {expected}, got {start_frame!r}")
+        count = 1 if reanchor or not self.frame_ids else self.block_size
         if (
             tuple(measured.shape) != (self.frame_shape[0], count, *self.frame_shape[1:])
             or measured.device != self.device
             or not measured.is_floating_point()
         ):
             raise ValueError("Measured latent block differs from the bound cache geometry")
-        local_start = 0 if reanchor else start_frame - self._segment_start_frame
+        local_start = 0 if reanchor or not self.frame_ids else start_frame - self.frame_ids[0]
         tables = self._tables(self._video_positions(local_start, count))
         tokens = self._video_tokens(measured)
         if reanchor:
-            # max_blocks takes precedence. The single new anchor always fits.
             self.layers = self._prefill_video(tokens, tables, reanchor=True)
-            self._segment_start_frame = start_frame
             self.frame_ids = (start_frame,)
             return
-        self.layers = self._prefill_video(tokens, tables, max_tokens=self.history * self.patches)
-        self.frame_ids = (*self.frame_ids, *range(start_frame, start_frame + count))[-self.history :]
+        self.layers = self._prefill_video(tokens, tables)
+        self.frame_ids = (*self.frame_ids, *range(start_frame, start_frame + count))
 
     def _video_positions(self, start, count):
         """Use the full-pack FP32 mRoPE arithmetic for segment-local latent indexes."""
@@ -277,7 +272,7 @@ class CachedInference:
 
     def prediction_tables(self, start_frame):
         """Map the absolute prediction start to segment-local video/action/state positions."""
-        local_start = start_frame - self._segment_start_frame
+        local_start = start_frame - self.frame_ids[0]
         video = self._video_positions(local_start, self.block_size)
         state = self._video_positions(local_start - 1, 1)[:, :1]
         with torch.device("cpu"):

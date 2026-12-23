@@ -32,8 +32,9 @@ adapter:
   right_arm_dof: 6
 return_video: false
 sampling:
-  history: 32  # Maximum retained video KV, in latent frames.
-  max_blocks: 4  # Re-anchor on the latest observation every 4 predictions. null disables restarts.
+  max_blocks: 4  # Includes the prediction. null allows unbounded context.
+  context_mode: sliding  # sliding advances one block, reset restarts from the latest frame.
+  window_source: rgb  # Sliding only. rgb rebuilds both VAE streams, latent reuses streaming latents.
   steps: 20
   shift: 1.0
   guidance: 1.0

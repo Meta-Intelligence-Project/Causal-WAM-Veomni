@@ -38,8 +38,9 @@ source:
     target_offset: 0
 return_video: true
 sampling:
-  history: 32
-  max_blocks: null  # Set to 4 to restart video KV and VAE streams every 4 predictions.
+  max_blocks: 4  # Includes the prediction. null allows unbounded context.
+  context_mode: sliding  # sliding advances one block, reset restarts from the latest frame.
+  window_source: rgb  # Sliding only. rgb rebuilds both VAE streams, latent reuses streaming latents.
   steps: 20
   shift: 1.0
   guidance: 1.0

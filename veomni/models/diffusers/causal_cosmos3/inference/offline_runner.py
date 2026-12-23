@@ -85,7 +85,6 @@ class CausalCosmos3OfflineRunner:
                 geometry=pipe.geometry,
                 tokenize=pipe.tokenize,
                 task=task,
-                history=pipe.history,
                 prompt=prompt,
             )
             pipe.reset(

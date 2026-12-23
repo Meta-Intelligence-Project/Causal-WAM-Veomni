@@ -25,8 +25,11 @@ GUIDANCE="${GUIDANCE:-1}"
 SEED="${SEED:-42}"
 
 cache_args=()
-if [[ -n "${HISTORY:-}" ]]; then
-    cache_args+=(--history "$HISTORY")
+if [[ -n "${CONTEXT_MODE:-}" ]]; then
+    cache_args+=(--context-mode "$CONTEXT_MODE")
+fi
+if [[ -n "${WINDOW_SOURCE:-}" ]]; then
+    cache_args+=(--window-source "$WINDOW_SOURCE")
 fi
 if [[ -n "${MAX_BLOCKS:-}" ]]; then
     cache_args+=(--max-blocks "$MAX_BLOCKS")

@@ -688,7 +688,6 @@ def test_nullable_views_match_training_teacher_initial_npz_and_rollout(
         geometry=ds.geometry,
         tokenize=tokenize,
         task="policy",
-        history=1,
     )
     initial = read_initial_observation(
         multiview_root,
@@ -3463,7 +3462,6 @@ def test_inference_reader_samples_endpoints_relative_to_start(roots, monkeypatch
         geometry=Geometry(video_stride=stride),
         tokenize=tokenize,
         task="policy",
-        history=3,
     )
     assert sample["video"][0, :, 0, 0].tolist() == list(range(3, 68, stride))
     assert sample["conditioning_fps"] == 25 / stride
@@ -3488,7 +3486,6 @@ def test_inference_fps_prompt_and_payload_match_training_dataset(roots, monkeypa
         geometry=training.geometry,
         tokenize=tokenize,
         task="policy",
-        history=3,
     )
     assert actual["conditioning_fps_action"] == expected["conditioning_fps_action"] == 25
     assert actual["conditioning_fps"] == expected["conditioning_fps"] == 6.25
@@ -3553,7 +3550,6 @@ def test_inference_exports_measured_gt_before_normalization_clipping(roots, monk
         geometry=Geometry(),
         tokenize=tokenize,
         task="policy",
-        history=1,
     )
     assert sample["action"][:, 0].eq(1.5).all()
     torch.testing.assert_close(sample["ground_truth_actions"][:, 0], torch.arange(1, 33, dtype=torch.float32))

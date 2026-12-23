@@ -145,8 +145,9 @@ def parser():
     p.add_argument("--adapter-config", help="JSON with canonical unified55 masks and optional arm DOFs")
     p.add_argument("--fps", type=float, help="Training-aligned action/control FPS")
     p.add_argument("--steps", type=int)
-    p.add_argument("--history", type=int, help="History budget in latent frames, as in native inference")
-    p.add_argument("--max-blocks", type=int, help="Restart video context after this many predictions")
+    p.add_argument("--max-blocks", type=int, help="Video context size in blocks, including the prediction")
+    p.add_argument("--context-mode", choices=("reset", "sliding"))
+    p.add_argument("--window-source", choices=("rgb", "latent"), help="Sliding window replay source")
     p.add_argument("--seed", type=int)
     p.add_argument("--return-video", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--task", choices=("policy", "inverse_dynamics"), help="Override YAML task (default: policy)")
@@ -170,10 +171,10 @@ def main():
             config[name] = getattr(args, name)
     if args.max_blocks is not None:
         config.pop("max_blocks", None)
-    for name in ("steps", "history", "max_blocks", "seed"):
+    for name in ("steps", "context_mode", "window_source", "max_blocks", "seed"):
         value = getattr(args, name)
         if value is not None:
-            if name in ("steps", "history", "max_blocks") and value < 1:
+            if name in ("steps", "max_blocks") and value < 1:
                 raise ValueError(f"{name} must be positive")
             config.setdefault("sampling", {})[name] = value
     if args.adapter_config:
@@ -201,8 +202,9 @@ def main():
 
     pipe = CausalCosmos3Pipeline.from_pretrained(args.checkpoint, config)
     logger.info(
-        "Video history=%s latents, max_blocks=%s, use_action_expert=%s, action_layer_indices=%s",
-        pipe.history,
+        "Video context_mode=%s, window_source=%s, max_blocks=%s, use_action_expert=%s, action_layer_indices=%s",
+        pipe.context_mode,
+        pipe.window_source,
         pipe.max_blocks,
         pipe.model.config.use_action_expert,
         pipe.model.config.action_layer_indices,

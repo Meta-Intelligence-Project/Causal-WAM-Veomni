@@ -93,7 +93,8 @@ class CausalCosmos3ServerSession:
             video_decode_mode="whole_sequence",
             prediction_video_fps=self.fps / self.pipe.geometry.video_stride,
             camera_keys=list(CAMERA_KEYS),
-            history_latents=self.pipe.history,
+            context_mode=self.pipe.context_mode,
+            window_source=self.pipe.window_source,
             max_blocks=self.pipe.max_blocks,
             **self.adapter.metadata,
         )

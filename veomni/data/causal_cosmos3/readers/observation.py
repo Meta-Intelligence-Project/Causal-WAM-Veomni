@@ -97,10 +97,10 @@ def task_caption(root, task_index):
     return ""
 
 
-def make_sample(raw, *, source, processor, geometry, tokenize, caption, fps, task, history, camera_presence=None):
+def make_sample(raw, *, source, processor, geometry, tokenize, caption, fps, task, camera_presence=None):
     """Use the training transform/prompt/token geometry with explicit inference tasks."""
-    if task not in ("policy", "inverse_dynamics") or history < 1:
-        raise ValueError("An explicit task and positive history are required")
+    if task not in ("policy", "inverse_dynamics"):
+        raise ValueError("An explicit inference task is required")
     if not caption.strip():
         raise ValueError("A nonempty fixed task caption is required")
     sample = dict(raw, **processor(raw, geometry))
@@ -118,7 +118,6 @@ def make_sample(raw, *, source, processor, geometry, tokenize, caption, fps, tas
             )
     sample.update(
         mode=task,
-        history_blocks=history,
         block_size=geometry.actions_per_block // geometry.actions_per_latent,
         caption=caption,
         source=source.get("name", "inference"),
@@ -141,9 +140,7 @@ def make_sample(raw, *, source, processor, geometry, tokenize, caption, fps, tas
     return sample
 
 
-def read_teacher_window(
-    root, episode, start, horizon, *, source, processor, geometry, tokenize, task, history, prompt=None
-):
+def read_teacher_window(root, episode, start, horizon, *, source, processor, geometry, tokenize, task, prompt=None):
     window, fps, preprocessing = episode_window(root, episode, start, horizon, source, geometry)
     raw = read_window(window)
     caption = prompt if prompt is not None else task_caption(root, raw["task_index"])
@@ -156,7 +153,6 @@ def read_teacher_window(
         caption=caption,
         fps=fps,
         task=task,
-        history=history,
     )
     sample["identity"] = dict(
         dataset=str(Path(root).resolve()), episode=episode, start=start, preprocessing=preprocessing

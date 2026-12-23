@@ -4,30 +4,43 @@
 
 ## 观测与时间位置
 
-首帧确定图像尺寸后，每个 CFG 分支各预填充一次文本 KV。之后，每次收到观测，Pipeline 先调用 `encode_stream` 将新增 RGB 帧编码为视频 latent，再逐层更新观测视频 KV，最后调用 `decode_stream` 解码这些 latent 并提交解码器状态。三步完成后，`next_latent_index` 才前移至反馈区间末端的下一帧。
+首帧确定图像尺寸后，每个 CFG 分支预填充一次文本 KV。[Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py) 负责保存反馈、推进 VAE 编解码流并选择重建时机。所有分支共享同一份观测 latent，各自按时间顺序建立视频 KV。只有完成全部更新后，`next_latent_index` 才前移到下一次预测的全局起点。
 
-每个分支保留最近 `history` 个观测 latent 帧的绝对编号。构造预测位置表时，目标视频从待预测块的首个 latent 位置开始，当前机器人状态对应前一个 latent 位置，动作起点则以控制步为单位。旧帧被淘汰后，其余帧沿用原来的绝对编号。每个 CFG 分支只在新段开始时更新段首的绝对编号。计算 mRoPE 时，先从全局编号减去段首编号，再按模态换算时间位置。即使段首帧已被淘汰，段内时间原点仍保持不变。
+每个分支用 `frame_ids` 记录当前观测 KV 的全局 latent 编号。[CachedInference](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/inference_cache.py) 用首个编号作为窗口时间原点，末尾编号用于校验下次观测或预测的起点。视频、当前状态和动作的 mRoPE 都从窗口内的相对位置计算。输出范围和噪声种子始终使用 episode 全局时间。
 
-### 分段重置
+### 视频上下文
 
-`sampling.max_blocks` 指定每段的预测块数，省略或设为 `null` 时关闭分段。Pipeline 从绝对 latent 游标和每块的 latent 数推导已完成块数，滑动淘汰不会改变分段时机。跨段时仍先校验完整反馈。校验通过后重置 VAE 编码和解码流，仅用反馈末帧建立新段的观测 KV。各层计算新帧时只读取文本 KV 和新帧自身。所有 CFG 分支保留文本 KV，之前成功块的预测 RGB 继续保存在 CPU 上。
+`sampling.max_blocks` 包含即将预测的一个块。设窗口长度为 M，每块有 B 个 latent，预测前最多保留 `1 + (M - 1) × B` 个观测 latent。设为 `null` 或省略时保留全部观测，KV 随 episode 增长。在线和离线都先校验完整反馈。
 
-每次更新先判断 `max_blocks`。到达分段边界时只重建单帧视频 KV，跳过 `history` 裁剪。其余请求才追加观测并按 `history` 淘汰旧帧。
+- `context_mode: reset` 每预测 M 块，在下一次请求中重置 VAE 编解码流，以最新 RGB 末帧为新锚点。后续正常追加反馈。
+- `context_mode: sliding` 从第 M+1 次请求开始，每次向前移动一块。以最早一块反馈的末帧为锚点，再依次预填余下 M−1 块，保留原有因果注意力边界。每次移动都重新计算各层视频 KV，避免继续使用旧位置的旋转和旧窗口的注意力结果。两种模式都复用文本 KV，保留累计预测 RGB，并在重建时返回 `context_reset=true`。
 
-以每块 2 个 latent、每段 4 块为例，第 5 次请求提交前游标为 7。该请求仅编码全局位置 8 的末帧，视频 KV 的 `frame_ids` 为 `(8,)`。该帧和当前状态在段内的位置均为 0，目标视频用 1、2，动作用 1 至 32。各分支的文本长度和模态基础偏移保持不变。全局预测范围为 latent `[9, 11)` 和动作 `[128, 160)`，采样种子使用全局位置 9。
+滑窗的 `window_source: rgb` 在 CPU 上保留采样后的反馈图像。移动时重置 VAE，从新锚点开始逐块编码和解码，VAE 和视频 KV 都只依赖当前窗口。选择 `latent` 时只对新反馈运行一次流式 VAE，在模型设备上保留观测 latent。移动时用已有的末尾 latent 作锚点，重建视频 KV，VAE 的因果状态会带入更早的观测信息。两种来源在请求完成后都最多保留 M−1 个反馈块，显式 reset 和推理失败会释放它们。
+
+以 M=4、B=2 为例，区间均含两端。下表的 mRoPE 索引为 FPS 缩放与模态偏移前的时间索引。
+
+| 模式 | 预测块 | 观测全局 ID | 观测段内索引 | 预测全局 ID | 预测段内索引 |
+|---|---|---|---|---|---|
+| 两种 | 4 | 0–6 | 0–6 | 7、8 | 7、8 |
+| reset | 5 | 8 | 0 | 9、10 | 1、2 |
+| reset | 6 | 8–10 | 0–2 | 11、12 | 3、4 |
+| sliding | 5 | 2–8 | 0–6 | 9、10 | 7、8 |
+| sliding | 6 | 4–10 | 0–6 | 11、12 | 7、8 |
+
+默认每块执行 32 步。第 5、6 次滑窗预测的 RGB 窗口分别覆盖第 32–128 步和第 64–160 步，每隔 4 步取一帧，共 25 帧。状态均使用段内 latent 索引 6，动作起始索引为 97。客户端继续提交 8 帧反馈和最新状态。
 
 ## 单块预测
 
 首块的任务决定所有 CFG 分支使用的推理类，直到下次重置。`CachedInference` 管理观测 KV 缓存，提供视频、动作和状态的 token 编码器，并通过 `prediction_tables()` 构造位置表。
 
 - **Policy** 调用 `CachedPolicyInference.predict_video_action()`，在同一时间步对当前块的视频和动作联合去噪。
-- **逆动力学（IDM）** 先调用 `CachedIDMInference.predict_video()`，以文本和历史观测视频为条件生成当前块的视频。随后，每个 CFG 分支以文本、历史视频和刚生成的视频块为输入，预填充一次生成视频的 KV。各层的临时缓存先放当前保留的完整观测视频前缀，再接上生成视频的 KV。在每个动作去噪步，`CachedIDMInference.predict_action()` 对当前状态和带噪动作进行编码。动作 token 的查询可以读取文本、视频缓存、当前动作和状态，状态 token 的查询只读取文本和状态。调度器只更新动作。动作阶段结束后，各层恢复原来的缓存引用，临时 KV 不占用历史帧的保留配额。
+- **逆动力学（IDM）** 先调用 `CachedIDMInference.predict_video()`，以文本和历史观测视频为条件生成当前块的视频。随后，每个 CFG 分支以文本、历史视频和刚生成的视频块为输入，预填充一次生成视频的 KV。各层的临时缓存先放当前保留的完整观测视频前缀，再接上生成视频的 KV。在每个动作去噪步，`CachedIDMInference.predict_action()` 对当前状态和带噪动作进行编码。动作 token 的查询可以读取文本、视频缓存、当前动作和状态，状态 token 的查询只读取文本和状态。调度器只更新动作。动作阶段结束后，各层恢复原来的缓存引用，临时 KV 不写入反馈窗口。
 
 每个采样阶段独立执行完整的采样序列。
 
 ### 动作专家
 
-[缓存推理](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/inference_cache.py#L184)和训练复用[相同的 Q/K/V 投影](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/layers.py#L146)。仅去噪目标添加时间嵌入，即使目标时间步为零也要添加。实测视频、IDM 临时视频和状态均不添加时间嵌入。
+[缓存推理](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/inference_cache.py#L178)和训练复用[相同的 Q/K/V 投影](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/layers.py#L146)。仅去噪目标添加时间嵌入，即使目标时间步为零也要添加。实测视频、IDM 临时视频和状态均不添加时间嵌入。
 
 - 共享 GEN 时，视频、动作和状态按顺序拼接。
 - 独立专家使用 `action_time_embedder`、动作投影、归一化和 MLP。参与联合注意力的层分别计算视频与动作的查询，两者读取同一组 K/V，允许查询头数和隐藏宽度不同。状态只读取文本和自身。

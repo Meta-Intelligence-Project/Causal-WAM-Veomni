@@ -10,6 +10,7 @@ from tests.models.diffusers.test_causal_cosmos3 import tiny_config
 from tests.models.diffusers.test_causal_cosmos3_inference import feedback_fixture
 from veomni.data.causal_cosmos3.readers.observation import make_sample
 from veomni.data.causal_cosmos3.transforms.processing import Geometry
+from veomni.models.diffusers.causal_cosmos3.cosmos3_core.inference_cache import CachedPolicyInference
 from veomni.models.diffusers.causal_cosmos3.cosmos3_core.patching import patchify_video, unpatchify_video
 from veomni.models.diffusers.causal_cosmos3.cosmos3_core.vae import (
     ENCODE_CHUNK_FRAMES,
@@ -46,7 +47,6 @@ def test_measured_replay_with_real_vae_and_transformer_resets_between_samples(en
         caption="move",
         fps=30,
         task="policy",
-        history=1,
     )
     sample["ground_truth_actions"] = raw["action"][:35].clone()
     with ops_config_scope(eager_ops_config()):
@@ -56,7 +56,7 @@ def test_measured_replay_with_real_vae_and_transformer_resets_between_samples(en
         encoder,
         processor,
         lambda prompt: [1, 2],
-        dict(source=source, max_blocks=max_blocks, sampling=dict(history=1, steps=2)),
+        dict(source=source, max_blocks=max_blocks, sampling=dict(steps=2)),
     )
     calls = []
     handle = model.embed_tokens.register_forward_pre_hook(lambda module, args: calls.append(len(args[0])))
@@ -77,6 +77,53 @@ def test_measured_replay_with_real_vae_and_transformer_resets_between_samples(en
     assert pipe.next_latent_index == 0 and pipe.get_video_prediction() is None
     assert [record["input_pixel_frames"] for record in first.blocks] == [1, 8]
     assert first.blocks[-1]["valid_steps"] == 3
+
+
+@pytest.mark.parametrize("window_source", ["rgb", "latent"])
+@torch.no_grad()
+def test_sliding_window_matches_independent_vae_and_kv_replay(encoder, window_source):
+    """Compare blocks 5 and 6 against a fresh local prefix with real Wan features."""
+    _, processor, source = feedback_fixture()
+    with ops_config_scope(eager_ops_config()):
+        model = Cosmos3Model(tiny_config(action_dim=55, state_dim=55)).eval()
+    pipe = CausalCosmos3Pipeline(
+        model,
+        encoder,
+        processor,
+        lambda prompt: [1, 2],
+        dict(source=source, sampling=dict(max_blocks=4, context_mode="sliding", window_source=window_source)),
+    )
+    pipe.reset(prompt="move", fps=30)
+    video = torch.randint(0, 256, (3, 41, 32, 32), dtype=torch.uint8)
+    continuous = encoder(video)
+    for index in range(6):
+        end = 8 * index + 1
+        reset = pipe.update_video_cache(video[:, max(0, end - 8) : end])
+        assert reset == (index >= 4)
+        if not reset:
+            continue
+        start = 2 * (index - 3)
+        observed = encoder(video[:, end - 25 : end]) if window_source == "rgb" else continuous[:, start : start + 7]
+        reference = CachedPolicyInference(
+            model,
+            (2, 2, 2),
+            text_ids=torch.tensor([1, 2]),
+            block_size=2,
+            actions_per_block=32,
+            conditioning_fps=7.5,
+            conditioning_fps_action=30,
+        )
+        reference.update(observed[:, :1], start_frame=0)
+        for pos in (1, 3, 5):
+            reference.update(observed[:, pos : pos + 2], start_frame=pos)
+        actual = pipe.caches["cond"]
+        assert actual.frame_ids == tuple(range(start, start + 7))
+        assert pipe.next_latent_index == start + 7
+        for layer, expected in zip(actual.layers, reference.layers, strict=True):
+            torch.testing.assert_close(layer.video_k, expected.video_k, atol=1e-5, rtol=1e-4)
+            torch.testing.assert_close(layer.video_v, expected.video_v, atol=1e-5, rtol=1e-4)
+        torch.testing.assert_close(actual.prediction_tables(pipe.next_latent_index), reference.prediction_tables(7))
+    pipe.reset()
 
 
 def test_stream_cache_isolation_and_cold_start(encoder, monkeypatch):

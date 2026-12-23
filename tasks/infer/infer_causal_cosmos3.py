@@ -27,8 +27,9 @@ def main():
     parser.add_argument("--dtype", choices=("float32", "bfloat16", "float16"))
     parser.add_argument("--attention-backend", choices=("dense", "grouped", "npu_tnd"))
     parser.add_argument("--steps", type=int)
-    parser.add_argument("--history", type=int)
-    parser.add_argument("--max-blocks", type=int, help="Restart video context after this many predictions")
+    parser.add_argument("--max-blocks", type=int, help="Video context size in blocks, including the prediction")
+    parser.add_argument("--context-mode", choices=("reset", "sliding"))
+    parser.add_argument("--window-source", choices=("rgb", "latent"), help="Sliding window replay source")
     parser.add_argument("--seed", type=int)
     parser.add_argument("--guidance", type=float)
     parser.add_argument("--guidance-interval", nargs=2, type=float, metavar=("LO", "HI"))
@@ -46,7 +47,8 @@ def main():
             config[name] = value
     for name in (
         "steps",
-        "history",
+        "context_mode",
+        "window_source",
         "max_blocks",
         "seed",
         "guidance",

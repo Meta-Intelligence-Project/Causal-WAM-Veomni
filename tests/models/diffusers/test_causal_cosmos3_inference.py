@@ -138,6 +138,10 @@ def test_cli_forwards_sampling_extensions_and_exports_resolved_config(tmp_path, 
             "unused",
             "--max-actions",
             "3",
+            "--context-mode",
+            "sliding",
+            "--window-source",
+            "latent",
             "--max-blocks",
             "4",
             "--guidance",
@@ -157,6 +161,9 @@ def test_cli_forwards_sampling_extensions_and_exports_resolved_config(tmp_path, 
     assert saved["task"] == task
     assert {"observation_mode", "kv_cache"}.isdisjoint(saved["sampling"])
     assert saved["sampling"]["max_blocks"] == 4
+    assert saved["sampling"]["context_mode"] == "sliding"
+    assert saved["sampling"]["window_source"] == "latent"
+    assert "history" not in saved["sampling"]
     assert devices == ["mock_device"]
     assert saved["sampling"]["guidance"] == 1
     assert saved["sampling"]["guidance_interval"] == [200, 800]
@@ -448,9 +455,7 @@ def block_fixture(*, return_video=False, sampling=None, task="policy"):
     initial, processor, source = feedback_fixture()
     with ops_config_scope(eager_ops_config()):
         model = Cosmos3Model(tiny_config(action_dim=55, state_dim=55))
-    config = dict(
-        source=source, fps=60, return_video=return_video, sampling={"history": 1, "steps": 1, **(sampling or {})}
-    )
+    config = dict(source=source, fps=60, return_video=return_video, sampling={"steps": 1, **(sampling or {})})
     pipe = CausalCosmos3Pipeline(model, RecordingVAE(), processor, lambda prompt: [1, 2] if prompt else [3], config)
     return pipe, BlockInput(initial.image, initial.state, initial.state_mask, initial.action_mask, task)
 
@@ -470,7 +475,7 @@ def test_policy_cache_matches_dense_training_forward_across_blocks(variant, expe
     """Check target-only time conditioning, sparse layers, state visibility and GQA."""
     with ops_config_scope(eager_ops_config()):
         model = Cosmos3Model(tiny_config(variant, num_hidden_layers=4, **expert)).eval()
-    sample = payload_sample(actions=64, height=4, width=4, history=2)
+    sample = payload_sample(actions=64, height=4, width=4, history=5)
     measured = sample["video_latents"]
     video = measured.flip(1)
     action = sample["action"].flip(0)
@@ -483,7 +488,6 @@ def test_policy_cache_matches_dense_training_forward_across_blocks(variant, expe
         text_ids=sample["text_token_ids"],
         block_size=2,
         actions_per_block=32,
-        history=2,
         conditioning_fps=sample["conditioning_fps"],
         conditioning_fps_action=sample["conditioning_fps_action"],
     )
@@ -509,7 +513,8 @@ def test_policy_cache_matches_dense_training_forward_across_blocks(variant, expe
 @pytest.mark.launch_plan(provider=LaunchSpec())
 @pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires NPU")
 @torch.no_grad()
-def test_sparse_action_expert_cached_pipeline_on_npu():
+@pytest.mark.parametrize("source", ["rgb", "latent"])
+def test_sparse_action_expert_cached_pipeline_on_npu(source):
     config = tiny_config(
         action_dim=55,
         state_dim=55,
@@ -529,7 +534,7 @@ def test_sparse_action_expert_cached_pipeline_on_npu():
     ops = yaml.safe_load(path.read_text())["ops_implementation"]
     with ops_config_scope(OpsImplementationConfig(**ops)):
         model = Cosmos3Model(config).to(device="npu", dtype=torch.bfloat16)
-    pipe, block = block_fixture()
+    pipe, block = block_fixture(sampling=dict(max_blocks=4, window_source=source))
     pipe = CausalCosmos3Pipeline(
         model,
         pipe.vae,
@@ -540,9 +545,13 @@ def test_sparse_action_expert_cached_pipeline_on_npu():
     )
     for task in ("policy", "inverse_dynamics"):
         pipe.reset(prompt="move", fps=30)
-        result = pipe.predict_next_block(replace(block, task=task))
-        assert result.actions.shape == (32, 55) and torch.isfinite(result.actions).all()
-        assert result.video_latents.shape == (2, 2, 2, 2) and torch.isfinite(result.video_latents).all()
+        for index in range(6):
+            pixels = block.pixels.expand(-1, 8, -1, -1) if index else block.pixels
+            result = pipe.predict_next_block(replace(block, task=task, pixels=pixels))
+            assert result.actions.shape == (32, 55) and torch.isfinite(result.actions).all()
+            assert result.video_latents.shape == (2, 2, 2, 2) and torch.isfinite(result.video_latents).all()
+            assert result.context_reset == (index >= 4)
+        assert pipe.caches["cond"].frame_ids == (4, 5, 6, 7, 8, 9, 10)
 
 
 @pytest.mark.parametrize("invalid", [0, -1, True, 1.5, "4"])
@@ -551,16 +560,31 @@ def test_invalid_max_blocks_rejected_before_loading(invalid):
         CausalCosmos3Pipeline.from_pretrained("unused", {"sampling": {"max_blocks": invalid}})
 
 
-def test_rollout_reanchors_on_generated_endpoint_and_keeps_absolute_ranges(monkeypatch):
+@pytest.mark.parametrize("option", [{"history": 32}, {"context_mode": "bad"}, {"window_source": "bad"}])
+def test_invalid_context_rejected_before_loading(option):
+    with pytest.raises(ValueError, match=next(iter(option))):
+        CausalCosmos3Pipeline.from_pretrained("unused", {"sampling": option})
+
+
+@pytest.mark.parametrize("mode,source", [("reset", "rgb"), ("sliding", "rgb"), ("sliding", "latent")])
+def test_rollout_reanchors_on_generated_endpoint_and_keeps_absolute_ranges(monkeypatch, mode, source):
     from veomni.models.diffusers.causal_cosmos3.inference import offline_runner
 
-    pipe, _ = block_fixture(return_video=True, sampling=dict(max_blocks=2, history=32))
+    pipe, _ = block_fixture(return_video=True, sampling=dict(max_blocks=2, context_mode=mode, window_source=source))
     initial, _, _ = feedback_fixture(horizon=67)
     monkeypatch.setattr(offline_runner, "read_initial_observation", lambda *args, **kwargs: initial)
     result = offline_runner.CausalCosmos3OfflineRunner(pipe).rollout(dataset="fixture", horizon=67)
     assert [record["context_reset"] for record in result.blocks] == [False, False, True]
-    assert [pixels.shape[1] for pixels in pipe.vae.inputs] == [1, 8, 1]
-    assert torch.equal(pipe.vae.inputs[-1], result.video[:, 15:16])
+    if mode == "reset":
+        assert [pixels.shape[1] for pixels in pipe.vae.inputs] == [1, 8, 1]
+        assert torch.equal(pipe.vae.inputs[-1], result.video[:, 15:16])
+    elif source == "rgb":
+        assert [pixels.shape[1] for pixels in pipe.vae.inputs] == [1, 8, 1, 8]
+        assert torch.equal(pipe.vae.inputs[-2], result.video[:, 7:8])
+        assert torch.equal(pipe.vae.inputs[-1], result.video[:, 8:16])
+    else:
+        assert [pixels.shape[1] for pixels in pipe.vae.inputs] == [1, 8, 8]
+        assert torch.equal(pipe.vae.inputs[-1], result.video[:, 8:16])
     assert result.blocks[-1]["latent_range"] == (5, 7)
     assert result.blocks[-1]["action_range"] == (64, 96)
     assert result.blocks[-1]["video_range"] == (17, 25)
@@ -888,7 +912,7 @@ def test_temporary_kv_alias_isolation_and_absolute_positions(monkeypatch):
         prefix = [(l.video_k.clone(), l.video_v.clone()) for l in measured]
         ids = cache.frame_ids
         with original(cache, *args):
-            assert cache.frame_ids == ids and len(ids) == 1
+            assert cache.frame_ids == ids
             for layer in cache.layers:
                 layer.video_k[: cache.patches].zero_()
                 layer.video_v[: cache.patches].zero_()
@@ -902,7 +926,7 @@ def test_temporary_kv_alias_isolation_and_absolute_positions(monkeypatch):
     pipe.predict_next_block(block)
     pipe.predict_next_block(replace(block, pixels=block.pixels.expand(-1, 8, -1, -1)))
     for branch in pipe.caches.values():
-        assert branch.frame_ids == (2,)
+        assert branch.frame_ids == (0, 1, 2)
         branch_calls = [
             (shape[:3], start, fps, t) for shape, start, fps, t in calls if shape[3] == branch.position_offset
         ]
@@ -912,12 +936,14 @@ def test_temporary_kv_alias_isolation_and_absolute_positions(monkeypatch):
 
 
 @pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
-def test_segment_local_mrope_keeps_global_ranges_and_seeds(monkeypatch, task):
+@pytest.mark.parametrize("mode,source", [("reset", "rgb"), ("sliding", "rgb"), ("sliding", "latent")])
+def test_segment_local_mrope_keeps_global_ranges_and_seeds(monkeypatch, task, mode, source):
     from veomni.models.diffusers.causal_cosmos3.cosmos3_core import mrope
     from veomni.models.diffusers.causal_cosmos3.inference.sampling import noise_seed
 
-    # Evict the anchor within each segment to ensure eviction cannot move the RoPE origin.
-    pipe, block = block_fixture(task=task, sampling=dict(max_blocks=4, history=1, guidance=2))
+    pipe, block = block_fixture(
+        task=task, sampling=dict(max_blocks=4, context_mode=mode, window_source=source, guidance=2)
+    )
     pipe.reset(prompt="move", fps=30)
     feedback = replace(block, pixels=block.pixels.expand(-1, 8, -1, -1))
     calls = {}
@@ -931,10 +957,11 @@ def test_segment_local_mrope_keeps_global_ranges_and_seeds(monkeypatch, task):
     for index in range(9):
         calls.clear()
         result = pipe.predict_next_block(feedback if index else block)
-        local = index % 4
-        # Observed video, target video, state and action, in construction order.
-        expected = [
-            (2 * local - 1 if local else 0, 7.5),
+        local = min(index, 3) if mode == "sliding" else index % 4
+        # Sliding rebuilds the anchor followed by three separate clean blocks.
+        replay = mode == "sliding" and index >= 4
+        starts = [0, 1, 3, 5] if replay else [2 * local - 1 if local else 0]
+        expected = [(start, 7.5) for start in starts] + [
             (2 * local + 1, 7.5),
             (2 * local, 7.5),
             (32 * local + 1, 30),
@@ -942,7 +969,7 @@ def test_segment_local_mrope_keeps_global_ranges_and_seeds(monkeypatch, task):
         assert len(calls) == 2
         for branch in pipe.caches.values():
             assert calls[branch.position_offset] == expected
-            assert branch.frame_ids == (2 * index,)
+            assert branch.frame_ids == tuple(range(2 * (index - local), 2 * index + 1))
         start = 2 * index + 1
         assert pipe.next_latent_index == start
         assert result.latent_range == (start, start + 2)
@@ -976,6 +1003,7 @@ def test_rollout_npz_default_fps_and_disabled_return(monkeypatch):
     [
         ["--task", "all"],
         ["--task", "forward_dynamics"],
+        ["--history", "32"],
         ["--kv-cache"],
         ["--no-kv-cache"],
         ["--observation-mode", "streaming"],

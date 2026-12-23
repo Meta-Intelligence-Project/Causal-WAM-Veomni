@@ -211,6 +211,10 @@ Causal Cosmos3 Policy and IDM inference load complete HF weights and their confi
 Both use cosmos3_core/inference_cache.py for text/video KV and layer-specific Action/State
 routing. The checkpoint selects shared or independent experts for both online and offline use.
 The launchers live in scripts/causal_cosmos3/{server_scripts,client_scripts,infer_scripts}.
+The inference Pipeline manages max_blocks including the prediction block. Its reset mode
+restarts from the latest endpoint. Sliding mode rebuilds video KV one causal block at
+a time from retained RGB or streamed latents. Each cache uses frame_ids[0] as the
+mRoPE origin while preserving the absolute prediction cursor.
 Offline inference uses the training source-FPS override from
 `meta/episodes.jsonl` for prompts and mRoPE. Its `ops_implementation` mapping
 must match training as well: switching BF16 RoPE/RMSNorm between eager and

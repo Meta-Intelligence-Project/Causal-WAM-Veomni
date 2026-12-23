@@ -16,8 +16,11 @@ INFER_CONFIG="${INFER_CONFIG:-configs/server/causal_cosmos3_server.yaml}"
 CHECKPOINT_PATH="${CHECKPOINT_PATH:-outputs/robotwin_adjust_bottle_policy_8npu/checkpoints/global_step_2300/hf_ckpt}"
 
 cache_args=()
-if [[ -n "${HISTORY:-}" ]]; then
-    cache_args+=(--history "$HISTORY")
+if [[ -n "${CONTEXT_MODE:-}" ]]; then
+    cache_args+=(--context-mode "$CONTEXT_MODE")
+fi
+if [[ -n "${WINDOW_SOURCE:-}" ]]; then
+    cache_args+=(--window-source "$WINDOW_SOURCE")
 fi
 if [[ -n "${MAX_BLOCKS:-}" ]]; then
     cache_args+=(--max-blocks "$MAX_BLOCKS")

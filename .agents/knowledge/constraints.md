@@ -266,10 +266,12 @@ Core files:
 ## Causal Cosmos3 numerical compatibility
 
 - Online Policy and IDM use v3 client-side stride sampling. Append only measured
-  observations to persistent video KV. On max_blocks rollover validate the entire
-  feedback first, then reset both VAE streams and re-anchor video KV on the last
-  image at the measured state. Keep global observation and latent indexes monotonic
-  while resetting segment-local mRoPE. Preserve text KV across rollover.
+  observations to persistent video KV. Validate the entire feedback before rollover.
+  In reset mode restart both VAE streams from the latest image. In sliding mode
+  replay the anchor followed by max_blocks - 1 complete feedback blocks in order.
+  RGB replay resets both VAE streams. Latent replay preserves them and encodes only
+  new feedback. Rebuild video KV with window-local mRoPE, retain text KV and keep
+  the global observation and prediction cursors monotonic.
   Store complete predicted RGB blocks on CPU. Export is repeatable. Clear the episode
   on explicit reset, next connection initialization or shutdown. Failed computation
   invalidates KV and VAE state while keeping prior successful RGB until reset.
