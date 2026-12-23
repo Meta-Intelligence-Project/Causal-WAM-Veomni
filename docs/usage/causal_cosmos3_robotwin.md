@@ -1,0 +1,215 @@
+# RoboTwin client/server 闭环推理
+
+本适配参考 Cosmos Framework 的 `docs/causal_action_server.md` 和
+`cosmos_framework/inference/causal_action/`，使用
+`cosmos-causal-action-v3` WebSocket + MessagePack/NumPy 协议、原生 joint/EEF
+字典和客户端坐标转换。v3 将抽帧移到客户端，需同步升级两端。模型端使用 VeOmni 的
+[CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L88)。
+运行时不依赖 Cosmos Framework checkout。
+
+服务端使用通用 unified55 状态/动作协议，不加载 RoboTwin 环境或资产。
+本文以 RoboTwin 客户端为例；设备观测读取、控制执行和坐标转换由各自客户端负责。
+
+## 代码布局
+
+在线 client/server 代码统一放在 `tasks/client_server/`，共享通信协议和依赖列表位于该目录根部。
+
+- [通用客户端](../../tasks/client_server/client/runtime.py#L167)负责 WebSocket 请求。通用 episode 循环统一处理抽帧、计时、动作校验和文件记录。
+  设备接入约定见 [RobotDevice 接口](causal_policy_client.md)。
+- [RoboTwin 适配](../../tasks/client_server/client/robotwin/simulator.py#L137)提供 `RoboTwinDevice`，封装观测、动作执行、EEF 坐标转换和结束判断；runner 负责环境、任务与评测组织。
+  从仓库根目录运行 `python -m tasks.client_server.client.robotwin`；在独立仿真环境中也可按下文的绝对路径启动。
+- [服务端](../../tasks/client_server/server/server.py#L19)负责连接和模型会话，模型推理由 Session 提交给 Pipeline。
+- [推理会话](../../tasks/client_server/server/session.py#L54)校验协议并把真实观测转换成 Pipeline 的 BlockInput。
+- [Unified55 适配](../../tasks/client_server/server/adapter.py#L11)将协议字典映射到 55 维状态/动作通道。
+- [通信协议](../../tasks/client_server/wire.py#L31)由 client 和 server 共用，不依赖 VeOmni/Torch。
+
+## 两端启动
+
+server 在 VeOmni 推理环境运行，client 在已经能运行 RoboTwin 的仿真环境运行。
+两者可以分处不同机器。server 加载完整的 safetensors 或 `.bin` 权重。
+如果只有 DCP，先按[离线推理文档](causal_cosmos3_inference.md#加载训练权重)导出权重并复制模型配置。
+
+在两端各自的 Python 环境安装额外的传输依赖；这是独立的可选工具依赖列表，
+无需在 RoboTwin 环境安装 VeOmni、Torch 或模型依赖：
+
+```bash
+uv pip install -r tasks/client_server/requirements.txt
+```
+
+client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命令行程序，
+用于保存真实观测视频。server 使用 VeOmni 原有的 PyAV 编码依赖。
+
+1. 编辑 [配置模板](../../configs/server/causal_cosmos3_server.yaml)，填写
+   `tokenizer`、`vae`、`statistics`。确保 `--checkpoint` 指向的权重目录包含
+   对应训练的 `config.json`。推理 YAML 不支持 `model_config`。
+
+   `geometry`、`source.resolution`、`fps`、
+   `ops_implementation` 必须与训练对应；`fps` 是对齐后的 action/control FPS，
+   视频 FPS 为 `fps / video_stride`。Edge/Nano/Super 架构由 checkpoint 的
+   `config.json` 决定，tokenizer 必须匹配该模型。
+2. 在仓库根目录启动单进程模型服务，Ascend 环境先按本机设置加载驱动和 toolkit：
+
+   ```bash
+   python -m tasks.client_server.server.server \
+     --config configs/server/causal_cosmos3_server.yaml \
+     --checkpoint /path/to/global_step_N/hf_ckpt \
+     --device npu:0 --host 0.0.0.0 --port 8000
+   ```
+
+   等待 `Causal inference listening`。支持 `--statistics`、`--adapter-config`、
+   `--fps`、`--steps`、`--history`、`--max-blocks`、`--seed` 覆盖；`--history` 与 VeOmni 原生
+   推理一致，单位是 latent 帧。默认 32 actions/block、20 步采样、guidance=1，
+   每轮执行完整 32 步。`sampling.kv_cache: true` 默认开启跨请求缓存，也可显式传 `--kv-cache`。无需分布式初始化。
+
+   准备好 adjust_bottle 第 2300 步的 `hf_ckpt` 后，可用默认脚本启动服务。
+
+   ```bash
+   bash scripts/causal_cosmos3/server_scripts/server.sh
+   ```
+
+   可用 `PYTHON_BIN`、`INFER_CONFIG`、`CHECKPOINT_PATH`、`ASCEND_RT_VISIBLE_DEVICES`、`HOST`、`PORT` 环境变量覆盖启动参数。
+   `INFER_CONFIG` 如果已在当前终端导出，会覆盖脚本默认的服务端 YAML。
+   `configs/infer/causal_cosmos3_edge_action_policy.yaml` 也提供 `fps: 30.0`，可以继续用于本机
+   adjust_bottle 在线服务；离线 teacher forcing 仍从数据集读取实际 FPS。
+   server 会在加载权重前打印实际配置绝对路径并校验 FPS。
+   对默认 30 FPS 数据，可明确选择配置或补充 `--fps 30`：
+
+   ```bash
+   INFER_CONFIG=configs/server/causal_cosmos3_server.yaml \
+     bash scripts/causal_cosmos3/server_scripts/server.sh
+   # 复用缺少 fps 的离线配置时，显式指定与训练数据一致的 action/control FPS：
+   bash scripts/causal_cosmos3/server_scripts/server.sh --fps 30
+   ```
+3. 在仿真机器运行独立入口，路径指向这个仓库：
+
+   ```bash
+   python /path/to/Causal-WAM-Veomni/tasks/client_server/client/robotwin/__main__.py \
+     --robotwin-root /path/to/RoboTwin \
+     --server-uri ws://SERVER_IP:8000 \
+     --task-name adjust_bottle --task-config demo_clean \
+     --control-mode joint --state-source command \
+     --seed 100000 --episodes 1 --max-steps 64 \
+     --output /path/to/outputs/robotwin_sim
+   ```
+
+   也可在 RoboTwin 环境使用客户端 Shell 入口：
+
+   ```bash
+   ROBOTWIN_ROOT=/path/to/RoboTwin \
+   SERVER_URI=ws://SERVER_IP:8000 MAX_STEPS=64 \
+     bash scripts/causal_cosmos3/client_scripts/robotwin_client.sh
+   ```
+
+   脚本默认连接 `ws://127.0.0.1:8000`，运行 `adjust_bottle/demo_clean/joint`，
+   seed 为 100000、episodes 为 1，`ROBOTWIN_ROOT` 默认指向本仓库同级的 `RoboTwin`。
+   可通过 `PYTHON_BIN`、`ROBOTWIN_ROOT`、`SERVER_URI`、`TASK_NAME`、`TASK_CONFIG`、
+   `CONTROL_MODE`、`STATE_SOURCE`、`SEED`、`EPISODES`、`OUTPUT_DIR` 覆盖默认值。
+   `MAX_STEPS`、`INSTRUCTION`、`INSTRUCTION_TYPE` 仅在设置时传入；其余参数可直接
+   追加到脚本命令后，命令行参数优先于脚本默认值。
+
+   客户端内置共享 ALOHA 基座的 [T_WORLD_BASE](../../tasks/client_server/client/robotwin/simulator.py#L26)：位置 `[0, -0.65, 0]`，
+   四元数 `wxyz=[0.707, 0, 0, 0.707]`（使用前自动归一化），与当前处理后的
+   RoboTwin 数据集一致。joint 和 EEF 模式都使用这组变换，将观测转换为基座
+   `xyz+xyzw`，EEF 动作再转换回世界 `xyz+wxyz` 执行。启动时无需额外的 EEF
+   配置文件或数据集路径；更换基座安装方式时，修改客户端中的 `T_WORLD_BASE`。
+
+## 状态、动作与掩码
+
+server 从统计文件 `provenance.sources` 解析精确的 `state_mask` 和 `action_mask`。
+如果统计包含多个不同机器人/掩码，或缺少来源记录，必须通过 `--adapter-config`
+提供 JSON，字段为两个长度 55 的 0/1 数组 `state_mask`、`action_mask`，以及可选的
+`left_arm_dof`、`right_arm_dof`（默认均为 6，支持 1..7）。也可直接写入 YAML
+的 `adapter` 字段。掩码采用训练的 canonical unified55 顺序，不能用混合统计的
+`valid` 并集替代。
+
+`joint_action` 和 `endpose` 是 unified55 通道的命名表示，不要求由某个仿真器产生。
+当前 Adapter 的映射如下，区间采用左闭右开约定：
+
+| 协议字段 | unified55 通道 |
+| --- | --- |
+| `joint_action.left_arm` | `[0:7]` 内的前 `left_arm_dof` 个关节 |
+| `joint_action.right_arm` | `[7:14]` 内的前 `right_arm_dof` 个关节 |
+| `endpose.left_endpose` | `[14:21]`，数据坐标的 `xyz+xyzw` |
+| `endpose.right_endpose` | `[21:28]`，数据坐标的 `xyz+xyzw` |
+| `left_gripper` / `right_gripper` | `[28]` / `[29]`；可放在 `joint_action` 或 `endpose` 中，前者优先 |
+
+当前接口映射表中的关节、EEF 和夹爪通道，未使用的通道由 mask 屏蔽。
+metadata 的 `state_format` 和 `action_format` 均为 `unified55-native`。
+服务端配置使用 `adapter:`，外部 JSON 覆盖参数为 `--adapter-config`。
+
+服务端验证统计覆盖有效通道、相对动作所需状态锚点和统计中声明的 block/stride
+几何。joint 模式要求两个手臂和夹爪的动作通道完整；EEF 模式要求两组 EEF 和夹爪
+完整。缺失模式不会出现在连接 metadata 的 `available_control_modes` 中。
+
+客户端 `state_source=command` 使用 `get_obs()['joint_action']` 的 drive target；
+`measured` 使用实测关节 qpos。每轮发送 `joint_action` 和 `endpose` 字典，服务端
+组装 unified55，再使用训练统计归一化。返回的动作已经反归一化并完成 delta 解码，
+是绝对目标。joint 排列为左臂、左夹爪、右臂、右夹爪；EEF 为每臂
+`xyz + xyzw + gripper`，总宽度 16。
+
+EEF 协议始终使用数据集坐标的 `xyz+xyzw`。客户端负责与 RoboTwin 世界坐标
+`xyz+wxyz` 双向转换，服务端不重复转换。动作通过 RoboTwin 原有
+`take_action(..., action_type='qpos'/'ee')` 执行。
+
+## 请求生命周期与历史
+
+Server 同时接收一个客户端。新连接获得占用后绑定执行设备，调用
+`CausalCosmos3ServerSession.reset()` 清理旧 episode，再发送 metadata。占用期间其他连接以 1013 拒绝。
+
+1. 首次请求携带非空 prompt、三路真实 RGB、物理状态和 `observation_step=0`。客户端也可先单独发送 reset 绑定任务。
+2. 客户端逐步采集真实图像，按 metadata 的 `video_stride` 选取每组动作的末帧。默认执行 32 步，下一请求包含第 4、8、…、32 步后的 8 组三路图像、末步状态、`executed_steps=32` 和 `observation_step=32`。后续的 `observation_step` 继续按累计动作数递增。
+3. 服务端校验每路相机的反馈帧数等于 `actions_per_block // video_stride`，按训练布局缩放拼接后直接调用 Pipeline。响应返回动作、当前请求的 `observation_step`、本块的 `execute_steps` 和计时，首次附带 `structured_prompt`。
+4. 启用顶层 `return_video` 或 `--return-video` 时，响应另含 uint8 RGB `video[T,H,W,3]` 和 `video_fps`。默认只返回动作和元信息。
+5. 输入错误以 1008 关闭，计算、转换和编码等内部错误以 1011 关闭。服务端尽可能发送含 error、error_code、reset_required 和 connection_closing 的错误包。在途计算退出后释放连接占用。重新连接从新的真实观测开始。
+
+客户端还会将每次动作预测请求的 `client_round_trip_ms` 写入 `requests.json`，单位为毫秒。
+计时从调用 `client.infer(request)` 前开始，到包含 actions 的响应接收并解包后结束，
+包含请求封包、发送、服务端处理、响应传输和解包；不包含观测采集、动作执行和文件保存。
+同一条记录保留服务端的 `infer_ms`，用于分别查看服务端处理耗时和客户端完整请求耗时。
+reset 和 episode 结束时的 `finish_video` 请求不计入这些动作预测记录。
+
+[Server 配置](../../configs/server/causal_cosmos3_server.yaml)分别控制段内历史长度和分段间隔。
+
+```yaml
+sampling:
+  history: 32
+  max_blocks: 4
+```
+
+1. 先检查 `max_blocks`。达到指定的预测块数后，下一次请求只编码反馈末帧，并用同一时刻的机器人状态作为动作起点。本轮跳过 `history` 裁剪。设为 `null` 或省略时关闭分段。也支持旧配置的顶层 `max_blocks`，两个位置只能选一个。
+2. 未触发分段时才检查 `history`。它限制每个 CFG 分支保留的观测视频 KV，单位为 latent 帧。超过上限时淘汰最旧的帧，VAE 流继续。文本 KV 和 IDM 的临时预测视频 KV 不计入这个上限。
+
+启动脚本可用 `HISTORY` 和 `MAX_BLOCKS` 覆盖 YAML，显式传入的 `--history` 和 `--max-blocks` 优先级最高。
+
+默认每块执行 32 步。客户端每次反馈 8 帧和末步状态，通常编码成 2 个 latent。第 128 步请求开始新段时，Pipeline 重置 VAE 编解码流，使用第 128 步的单帧替换旧视频 KV。第 0、32、64、96、128、160 步预测时分别保留 1、3、5、7、1、3 个观测 latent。即使 `history` 为 32，每段也最多用到 7 个。
+
+每段首帧的 mRoPE 时间索引从 0 开始，段内滑动淘汰不会改变时间原点。第 128 步的观测和状态使用段内位置 0，预测视频使用 1、2，动作从 1 开始。客户端步数、输出范围和采样种子仍使用 episode 全局时间。文本 KV 每个 CFG 分支只预填一次。当前状态只用于本轮预测和动作解码。预测视频与动作不会写入实测历史。
+连接 metadata 包含 `history_latents`、`max_blocks`、`kv_cache=true`、`observation_mode=streaming` 和 `video_decode_mode=whole_sequence`。动作响应与客户端 `requests.json` 中的 `context_reset` 仅在跨段的请求上为 true。
+每个成功块都保存完整预测 RGB。显式 reset、新连接初始化和服务关闭清空累计录像。
+提前成功或到达任务上限时，客户端直接结束并读取录像，实际执行量记录在 executed_steps。
+
+## 仿真与产物
+
+客户端读取 `--robotwin-root` 下的 `scripts/eval_policy_xpolicylab.py`，复用其
+任务配置、环境创建、instruction 和清理辅助函数，不进入原来的 RPC 循环。
+不传 `--instruction` 时先执行专家过程生成文本，再以相同 seed 重建初始场景；
+专家观测不会发送到模型。可用 `--instruction "..."` 覆盖并跳过该过程。
+
+`--task-name`、`--task-config`、`--control-mode` 支持逗号分隔，顺序执行笛卡尔积。
+每组输出到 `<output>/<task>/<config>/<mode>/`，包含 `metrics.json` 和
+`seed<seed>/` 下的 `action_joint.npy` 或 `action_eef.npy`、`requests.json`、
+`structured_prompt.json`、`info.json`、真实观测 `video.mp4` 和预测 `prediction.mp4`。
+同一路径再次运行会覆盖本轮文件，应为不同实验选择不同输出目录。
+metrics 记录已完成/成功轮数和 `success_rate`；不稳定 seed 与专家失败的 seed 不计入
+成功率分母。`--max-steps` 单位是 `take_action()` 次数；client 场景 seed 和 server
+采样 seed 各自独立。
+
+指定输出目录且存在成功预测时，客户端在正常连接内发送 `finish_video`，以
+`fps/video_stride` 保存累计的完整预测块。录像从第一张预测 RGB 开始，最后一个块中途结束也保留整块。
+同一连接可以重复读取录像。客户端实测观测录像使用 `--video-fps` 指定的帧率。
+
+## Policy 与 IDM
+
+`--task policy` 联合生成视频与动作。`--task inverse_dynamics` 先生成视频，在每个 CFG 分支
+临时压入视频 KV 后再采样动作。两阶段沿用同一组模型权重和同一目标范围。下一块仍使用机器人真实反馈。
+服务端自动使用 checkpoint 中的 `use_action_expert` 和 `action_layer_indices`。两种任务都支持共享 GEN 和独立动作专家，无需更改客户端。两端共用相同的 unified55 物理动作接口。详见[推理缓存与专家路由](../design/causal_cosmos3_kv_cache.md)。

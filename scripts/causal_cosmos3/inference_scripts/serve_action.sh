@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Serve real-observation Policy inference in an activated accelerator environment.
+# Serve real-observation Policy/IDM inference in an activated accelerator environment.
 # Usage: bash scripts/causal_cosmos3/inference_scripts/serve_action.sh \
-#   --checkpoint /path/to/run/checkpoints/global_step_17184 \
+#   --checkpoint /path/to/run/checkpoints/global_step_17184/hf_ckpt \
 #   --config /path/to/matched_server.yaml
 set -euo pipefail
 

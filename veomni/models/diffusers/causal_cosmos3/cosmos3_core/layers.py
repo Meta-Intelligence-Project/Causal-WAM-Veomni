@@ -143,32 +143,48 @@ class Cosmos3Attention(nn.Module):
         )
         return query.squeeze(0), key.squeeze(0)
 
-    def forward(self, und, gen, tables, plan, act=None):
-        ui = plan.modality_indexes[0]
-        gi = plan.gen_indexes if self.expert_mode is ExpertMode.SHARED_ACTION else plan.modality_indexes[1]
-        (cu, su), (cg, sg), action_rope = tables
+    def project_text(self, und, tables):
+        """Return UND Q/K/V and the separately normalized text K read by GEN."""
+        cu, su = tables
         qu = self.norm_q(self.to_q(und).view(-1, self.num_heads, self.head_dim))
         raw_ku = self.to_k(und).view(-1, self.num_kv_heads, self.head_dim)
         ku = self.norm_k(raw_ku)
         vu = self.to_v(und).view(-1, self.num_kv_heads, self.head_dim)
-        qg = self.norm_added_q(self.add_q_proj(gen).view(-1, self.num_heads, self.head_dim))
-        kg = self.norm_added_k(self.add_k_proj(gen).view(-1, self.num_kv_heads, self.head_dim))
-        vg = self.add_v_proj(gen).view(-1, self.num_kv_heads, self.head_dim)
         qu, ku = self.apply_rope(qu, ku, cu, su)
-        qg, kg = self.apply_rope(qg, kg, cg, sg)
         cross_ku = ku
         if self.k_norm_und_for_gen is not None:
             cross_ku = self.k_norm_und_for_gen(raw_ku)
             _, cross_ku = self.apply_rope(cross_ku, cross_ku, cu, su)
+        return qu, ku, vu, cross_ku
+
+    def project_generation(self, gen, tables):
+        """Project current GEN rows with the same norm/RoPE path as full forward."""
+        cg, sg = tables
+        qg = self.norm_added_q(self.add_q_proj(gen).view(-1, self.num_heads, self.head_dim))
+        kg = self.norm_added_k(self.add_k_proj(gen).view(-1, self.num_kv_heads, self.head_dim))
+        vg = self.add_v_proj(gen).view(-1, self.num_kv_heads, self.head_dim)
+        qg, kg = self.apply_rope(qg, kg, cg, sg)
+        return qg, kg, vg
+
+    def project_action(self, act, tables):
+        """Action queries may have fewer heads than video, with the same KV geometry."""
+        qa = self.norm_action_q(self.action_q_proj(act).view(-1, self.action_num_heads, self.head_dim))
+        ka = self.norm_action_k(self.action_k_proj(act).view(-1, self.num_kv_heads, self.head_dim))
+        va = self.action_v_proj(act).view(-1, self.num_kv_heads, self.head_dim)
+        if len(act):
+            qa, ka = self.apply_rope(qa, ka, *tables)
+        return qa, ka, va
+
+    def forward(self, und, gen, tables, plan, act=None):
+        ui = plan.modality_indexes[0]
+        gi = plan.gen_indexes if self.expert_mode is ExpertMode.SHARED_ACTION else plan.modality_indexes[1]
+        qu, ku, vu, cross_ku = self.project_text(und, tables[0])
+        qg, kg, vg = self.project_generation(gen, tables[1])
         ou = understanding_attention(qu, ku, vu, plan)
 
         action_out = None
         if self.expert_mode is ExpertMode.JOINT_ACTION:
-            qa = self.norm_action_q(self.action_q_proj(act).view(-1, self.action_num_heads, self.head_dim))
-            ka = self.norm_action_k(self.action_k_proj(act).view(-1, self.num_kv_heads, self.head_dim))
-            va = self.action_v_proj(act).view(-1, self.num_kv_heads, self.head_dim)
-            if len(act):
-                qa, ka = self.apply_rope(qa, ka, *action_rope)
+            qa, ka, va = self.project_action(act, tables[2])
 
         if plan.domain_order_kv:
             if self.expert_mode is ExpertMode.JOINT_ACTION and len(act):

@@ -47,6 +47,11 @@ class Geometry:
     def actions_per_latent(self):
         return self.video_stride * self.temporal_compression
 
+    @property
+    def video_frames_per_block(self):
+        """RGB endpoints at stride, 2 * stride, ..., actions_per_block, excluding the initial frame."""
+        return self.actions_per_block // self.video_stride
+
     def token_layout(self, actions, height, width, text_tokens):
         """Full clean/target teacher-forcing video, one action/step and state/block."""
         if actions % self.actions_per_block or height % self.spatial_compression or width % self.spatial_compression:

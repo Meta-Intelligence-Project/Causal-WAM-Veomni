@@ -36,6 +36,8 @@ data/causal_cosmos3/datasets.md
 data/causal_cosmos3/frame_dataset.md
 data/causal_cosmos3/dense_subtask_caption_handoff.md
 usage/causal_cosmos3_inference.md
+usage/causal_cosmos3_robotwin.md
+usage/causal_policy_client.md
 usage/support_new_models/guide_and_checklist.md
 usage/support_new_models/qwen3_vl_example.md
 usage/support_new_models/qwen3_omni_moe_example.md
@@ -124,6 +126,7 @@ seed_omni/mixins/offline_encoding.md
 :caption: Design
 
 design/lerobot_frame_dataset.md
+design/causal_cosmos3_kv_cache.md
 design/causal_cosmos3_weighted_fixed_packing.md
 design/causal_cosmos3_sampling_groups.md
 design/ci_case_scheduling.md

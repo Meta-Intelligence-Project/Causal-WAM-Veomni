@@ -1,6 +1,6 @@
 # Causal-WAM-Veomni
 
-基于 VeOmni 的 Causal Cosmos3 视频 / 动作联合训练与推理，支持 FD（动作预测视频）、ID（视频预测动作）和 Policy（联合预测）。默认配置为 Cosmos3-Edge、55D 动作 / 状态接口、Ascend NPU。
+基于 VeOmni 的 Causal Cosmos3 视频 / 动作联合训练与推理。训练支持 FD、ID 和 Policy，在线和离线推理支持 Policy 与逆动力学（IDM）。默认配置为 Cosmos3-Edge、55D 动作 / 状态接口、Ascend NPU。
 
 以下命令均在 `Causal-WAM-Veomni/` 根目录执行，`/path/to/...` 需替换为实际路径。
 
@@ -44,11 +44,13 @@ source /usr/local/Ascend/ascend-toolkit/set_env.sh
 Causal-WAM-Veomni/
 ├── tasks/
 │   ├── train_causal_cosmos3.py          # 训练入口、资源路径解析、梯度累积
+│   ├── client_server/                  # WebSocket 服务端和 RoboTwin 客户端
 │   └── infer/infer_causal_cosmos3.py    # 单卡推理 CLI
 ├── configs/
 │   ├── dit/causal_cosmos3_edge_action.yaml     # 模型、优化器、并行、训练参数
 │   ├── data/action_datasets.yaml       # 动作数据源、采样、验证集划分
 │   ├── data/video_datasets.yaml        # 视频数据源、采样、验证集划分
+│   ├── server/causal_cosmos3_server.yaml # 在线服务配置
 │   ├── infer/causal_cosmos3.yaml        # 推理资源、输入语义、采样参数
 │   └── model_configs/causal_cosmos3/    # Edge / Nano / Super 结构与 condition 配置
 ├── veomni/
@@ -60,7 +62,7 @@ Causal-WAM-Veomni/
 │   │   ├── cosmos3_condition/          # VAE 编码、时间步 / 噪声、训练输入准备
 │   │   ├── cosmos3_transformer/        # 主网络、权重加载、参数冻结、loss
 │   │   ├── cosmos3_core/               # Attention、mRoPE、packing、VAE、采样器
-│   │   └── inference.py                # 模型加载、分块生成、rollout、结果导出
+│   │   └── inference/                  # 流式分块推理、离线 Runner、结果导出
 │   └── trainer/causal_cosmos3.py        # 接入 DiTTrainer，训练与定期验证
 ├── scripts/causal_cosmos3/             # 网络校验、旧 Cosmos checkpoint 转换
 └── train.sh                            # 通用 torchrun 启动脚本
@@ -215,9 +217,25 @@ cp outputs/causal_cosmos3_edge/model_assets/config.json \
   outputs/causal_cosmos3_edge_1000_hf/config.json
 ```
 
-已有完整 native / HF 训练权重可直接使用。旧 Cosmos-framework DCP 使用 [专用转换脚本](scripts/causal_cosmos3/convert_inference_checkpoint.py)，命令见[推理文档](docs/usage/causal_cosmos3_inference.md)。
+已有完整 safetensors 或 `.bin` 权重和配套 `config.json` 的目录可直接使用。旧 Cosmos-framework DCP 使用 [专用转换脚本](scripts/causal_cosmos3/convert_inference_checkpoint.py)，命令见[推理文档](docs/usage/causal_cosmos3_inference.md)。
 
-### 修改推理配置
+### 在线推理
+
+在线和离线入口均从训练导出的 `config.json` 读取 `use_action_expert`。共享 GEN 和独立动作专家使用相同的 55 维输入输出。独立专家可以使用不同的隐藏宽度、查询头数和 `action_layer_indices`。请使用训练输出的配置，仓库中的基础模型 JSON 尚未合入训练时的动作接口配置。
+
+```bash
+# 在 VeOmni 环境运行，按需将 policy 换成 inverse_dynamics
+CHECKPOINT_PATH=/path/to/global_step_N/hf_ckpt \
+  bash scripts/causal_cosmos3/server_scripts/server.sh --task policy
+
+# 在 RoboTwin 环境的另一个终端运行
+ROBOTWIN_ROOT=/path/to/RoboTwin SERVER_URI=ws://127.0.0.1:8000 \
+  bash scripts/causal_cosmos3/client_scripts/robotwin_client.sh
+```
+
+两端使用 v3 协议。默认首个请求传 1 帧，后续每执行 32 步，客户端按步幅 4 选取 8 帧及末步状态。传输依赖、配置与动作坐标约定见 [RoboTwin 闭环推理](docs/usage/causal_cosmos3_robotwin.md)。
+
+### 离线推理配置
 
 编辑 `configs/infer/causal_cosmos3.yaml`；其中现有资源路径为 1030 POC 示例。
 
@@ -235,17 +253,17 @@ cp outputs/causal_cosmos3_edge/model_assets/config.json \
 
 | 模式 | 行为 |
 | --- | --- |
-| `teacher_forcing` | 每块使用真实历史与状态；`--task all` 分别运行 FD / ID / Policy |
-| `rollout` | 仅用初始图像 / 状态，后续反馈生成像素和预测动作；仅支持 `policy` |
+| `teacher_forcing` | 每块使用真实历史与状态，支持 `policy` 和 `inverse_dynamics` |
+| `rollout` | 仅用初始图像 / 状态，后续反馈生成像素和预测动作，两种任务均需 `return_video: true` |
 
 ```bash
 export ASCEND_RT_VISIBLE_DEVICES=0  # 物理卡映射为逻辑 npu:0
 
-# 使用真实历史，预览三种任务
+# 使用真实历史，预览 Policy 预测
 python tasks/infer/infer_causal_cosmos3.py \
   --config configs/infer/causal_cosmos3.yaml \
   --checkpoint outputs/causal_cosmos3_edge_1000_hf \
-  --mode teacher_forcing --task all \
+  --mode teacher_forcing --task policy \
   --dataset /path/to/lerobot_v3 --episode 0 --start 0 --max-actions 64 \
   --output outputs/teacher_episode0
 
@@ -260,7 +278,7 @@ python tasks/infer/infer_causal_cosmos3.py \
 
 - 常用覆盖参数：`--steps 20 --history 32 --seed 42 --guidance 1`；`--max-actions` 为动作步数。
 - 初始 NPZ：将 `--dataset ... --episode ... --start ...` 换成 `--input-npz /path/to/initial.npz --fps 30`。内容为物理量 `state[55]`、RGB/HWC uint8 相机图像和非空 prompt；自定义机器人需配置有效通道 mask，详见推理文档。
-- 输出包含 `generated.mp4`、`actions.npz`、`actions.svg`、`run.json`、`blocks.jsonl`；`--task all` 按任务创建子目录。已完成的输出目录不可重复使用。
+- 输出包含 `generated.mp4`、`actions.npz`、`actions.svg`、`run.json`、`blocks.jsonl`。已完成的输出目录不可重复使用。
 
 ## 6. 详细文档
 

@@ -85,12 +85,11 @@ veomni/
 │   ├── vlm_trainer.py  VLMTrainer: vision-language model training
 │   ├── dit_trainer.py  DitTrainer: diffusion transformer training
 │   ├── causal_cosmos3.py  Cosmos3 video/action training and packing; shared fixed-noise validation and periodic callback
-│   │   Independent generation lives in models/diffusers/causal_cosmos3/inference.py;
+│   │   models/diffusers/causal_cosmos3/inference/ owns the streaming Pipeline, sampler and OfflineRunner.
 │   │   tasks/infer/infer_causal_cosmos3.py provides teacher forcing and pixel-feedback rollout.
-│   │   tasks/client_server/server/ serves real feedback with streaming VAE, non-KV sampling,
-│   │   and max_blocks-bounded segments (latest-image/state re-anchor; default 128 actions).
-│   │   Optional prediction recording keeps separate CPU latent segments; finish_video returns an MP4
-│   │   after independent per-segment decoding and removal of duplicate boundary frames.
+│   │   tasks/client_server/server/session.py converts measured feedback into the same BlockInput.
+│   │   tasks/client_server/client/runtime.py owns the v3 WebSocket client and stride sampling.
+│   │   tasks/client_server/client/robotwin/ adapts simulator observations and controls.
 │   ├── text_dpo_trainer.py  DPO training for text models
 │   ├── base_rl_trainer.py   Base RL trainer for RLHF
 │   ├── omni/           SeedOmni orchestrators (not BaseTrainer subclasses):
@@ -208,7 +207,11 @@ The training recipe selects the JSON via `model.config_path`. Only the weight lo
 `model.model_config.weight_loading.action_expert_init`. See
 [the training guide](../../docs/usage/causal_cosmos3_training.md#independent-action-experts).
 
-Causal Cosmos3 inference uses the training source-FPS override from
+Causal Cosmos3 Policy and IDM inference load complete HF weights and their config.json.
+Both use cosmos3_core/inference_cache.py for text/video KV and layer-specific Action/State
+routing. The checkpoint selects shared or independent experts for both online and offline use.
+The launchers live in scripts/causal_cosmos3/{server_scripts,client_scripts,infer_scripts}.
+Offline inference uses the training source-FPS override from
 `meta/episodes.jsonl` for prompts and mRoPE. Its `ops_implementation` mapping
 must match training as well: switching BF16 RoPE/RMSNorm between eager and
 `torch_npu` changes predictions, even with identical prepared input tensors.

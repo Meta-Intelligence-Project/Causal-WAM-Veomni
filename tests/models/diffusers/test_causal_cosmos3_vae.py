@@ -5,12 +5,115 @@ import torch
 from diffusers import AutoencoderKLWan
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from tests.models.compare import eager_ops_config, ops_config_scope
+from tests.models.diffusers.test_causal_cosmos3 import tiny_config
+from tests.models.diffusers.test_causal_cosmos3_inference import feedback_fixture
+from veomni.data.causal_cosmos3.readers.observation import make_sample
+from veomni.data.causal_cosmos3.transforms.processing import Geometry
 from veomni.models.diffusers.causal_cosmos3.cosmos3_core.patching import patchify_video, unpatchify_video
 from veomni.models.diffusers.causal_cosmos3.cosmos3_core.vae import (
     ENCODE_CHUNK_FRAMES,
     Cosmos3VideoVAE,
     _encode_chunk_frames,
 )
+from veomni.models.diffusers.causal_cosmos3.cosmos3_transformer.modeling_cosmos3_transformer import Cosmos3Model
+from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeline, offline_runner
+
+
+pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+
+
+@pytest.mark.parametrize("max_blocks", [None, 1])
+def test_measured_replay_with_real_vae_and_transformer_resets_between_samples(encoder, monkeypatch, max_blocks):
+    initial, processor, source = feedback_fixture(horizon=35)
+    states = torch.zeros(65, 55)
+    states[:, 0] = 2 + torch.arange(65)
+    raw = dict(
+        video=torch.randint(0, 256, (3, 17, 16, 16), dtype=torch.uint8),
+        state=states,
+        action=states[1:].clone(),
+        state_mask=initial.state_mask,
+        action_mask=initial.action_mask,
+        real_action_steps=35,
+        timestamps=torch.arange(65) / 30,
+    )
+    sample = make_sample(
+        raw,
+        source=source,
+        processor=processor,
+        geometry=Geometry(),
+        tokenize=lambda prompt: [1, 2],
+        caption="move",
+        fps=30,
+        task="policy",
+        history=1,
+    )
+    sample["ground_truth_actions"] = raw["action"][:35].clone()
+    with ops_config_scope(eager_ops_config()):
+        model = Cosmos3Model(tiny_config(action_dim=55, state_dim=55)).eval()
+    pipe = CausalCosmos3Pipeline(
+        model,
+        encoder,
+        processor,
+        lambda prompt: [1, 2],
+        dict(source=source, max_blocks=max_blocks, sampling=dict(kv_cache=True, history=1, steps=2)),
+    )
+    calls = []
+    handle = model.embed_tokens.register_forward_pre_hook(lambda module, args: calls.append(len(args[0])))
+    try:
+        sample["identity"] = {"episode": 0}
+        monkeypatch.setattr(offline_runner, "read_teacher_window", lambda *args, **kwargs: sample)
+        runner = offline_runner.CausalCosmos3OfflineRunner(pipe)
+        first = runner.teacher_forcing("dataset", 0, 0, 35)
+        second = runner.teacher_forcing("dataset", 0, 0, 35, task="inverse_dynamics")
+    finally:
+        handle.remove()
+    assert calls == [2, 2]
+    for result in (first, second):
+        assert [record["context_reset"] for record in result.blocks] == [False, max_blocks == 1]
+        assert result.actions.shape == (35, 55)
+        assert result.video.shape == (3, 16, 16, 16)
+        assert result.ground_truth_video.shape == (3, 9, 16, 16)
+    assert pipe.next_latent_index == 0 and pipe.get_video_prediction() is None
+    assert [record["input_pixel_frames"] for record in first.blocks] == [1, 8]
+    assert first.blocks[-1]["valid_steps"] == 3
+
+
+def test_stream_cache_isolation_and_cold_start(encoder, monkeypatch):
+    encoder.reset_stream()
+    video = torch.zeros(3, 9, 16, 16, dtype=torch.uint8)
+    with pytest.raises(ValueError, match="initial RGB"):
+        encoder.encode_stream(video)
+    first = encoder.encode_stream(video[:, :1])
+    latent = encoder.encode_stream(video[:, 1:])
+    assert latent.shape[1] == 2
+    enc = encoder.vae._enc_feat_map
+    assert encoder.decode_stream(latent, commit_cache=False).shape[1] == 5
+    assert all(x is None for x in encoder.vae._feat_map)
+    assert encoder.decode_stream(first).shape[1] == 1
+    dec = encoder.vae._feat_map
+    snapshot = [x.clone() if isinstance(x, torch.Tensor) else x for x in dec]
+    assert encoder.decode_stream(latent, commit_cache=False).shape[1] == 8
+    assert encoder.vae._feat_map is dec
+    assert all(
+        torch.equal(a, b) if isinstance(a, torch.Tensor) else a == b for a, b in zip(snapshot, dec, strict=True)
+    )
+    encoder.decode(first)
+    encoder.encode_pack([dict(video=video)])
+    assert encoder.vae._enc_feat_map is enc and encoder.vae._feat_map is dec
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("injected failure")
+
+    monkeypatch.setattr(encoder.vae.encoder, "forward", fail)
+    with pytest.raises(RuntimeError, match="injected"):
+        encoder(video)
+    assert encoder.vae._enc_feat_map is enc and encoder.vae._feat_map is dec
+    with pytest.raises(ValueError, match="complete temporal"):
+        encoder.encode_stream(video[:, :3])
+    with pytest.raises(RuntimeError, match="injected"):
+        encoder.encode_stream(video[:, 1:])
+    assert all(x is None for x in encoder.vae._feat_map + encoder.vae._enc_feat_map)
 
 
 @pytest.fixture(scope="module")
@@ -59,31 +162,6 @@ def test_vae_normalization_shapes_and_patches(encoder, frames):
     patches = patchify_video(latent, 2)
     assert patches.shape == (latent.shape[1] * 2, 8)
     torch.testing.assert_close(unpatchify_video(patches, latent.shape, 2), latent)
-
-
-@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
-def test_streaming_state_is_session_owned_and_reset_discards_all_features(encoder):
-    """Exercise lifecycle only; numerical streaming/full-window parity is separate."""
-    stream = encoder.stream_encoder()
-    video = torch.randint(0, 256, (3, 9, 16, 16), dtype=torch.uint8)
-    first = stream.encode(video[:, :1])
-    assert first.shape[1] == 1
-    assert any(feature is not None for feature in stream.features)
-    features = stream.features
-    encoder(video[:, :5])  # An unrelated encode clears the model-owned cache only.
-    assert stream.features is features and any(feature is not None for feature in features)
-    saved = [feature.clone() if feature is not None else None for feature in features]
-    assert encoder.decode(first).shape == (3, 1, 16, 16)
-    assert stream.features is features
-    for before, after in zip(saved, features, strict=True):
-        torch.testing.assert_close(before, after)  # Video export must preserve the live stream.
-    assert stream.encode(video[:, 1:]).shape[1] == 2
-    stream.reset()
-    assert stream.shape is None and all(feature is None for feature in stream.features)
-    assert stream.features is not features
-    with pytest.raises(ValueError, match="one initial RGB frame"):
-        stream.encode(video[:, 1:])
-    assert stream.encode(video[:, -1:]).shape[1] == 1
 
 
 def test_vae_pack_and_future_frames_do_not_contaminate_prefix(encoder):
@@ -170,3 +248,54 @@ def test_vae_clears_cache_after_chunk_failure(encoder, monkeypatch):
             encoder(torch.zeros(3, 9, 16, 16, dtype=torch.uint8))
     assert all(x is None for x in encoder.vae._enc_feat_map)
     assert torch.isfinite(encoder(torch.zeros(3, 5, 16, 16, dtype=torch.uint8))).all()
+
+
+def test_decoder_fork_isolates_inplace_writes_and_resets_both_streams_on_failure(encoder, monkeypatch):
+    encoder.reset_stream()
+    latent = encoder.encode_stream(torch.zeros(3, 1, 16, 16, dtype=torch.uint8))
+    encoder.decode_stream(latent, commit_cache=True)
+    original = encoder.vae.decoder.forward
+    persistent = encoder.vae._feat_map
+    slot = next(i for i, value in enumerate(persistent) if isinstance(value, torch.Tensor))
+    before = persistent[slot].clone()
+
+    def mutate(*args, **kwargs):
+        kwargs["feat_cache"][slot].add_(1)
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(encoder.vae.decoder, "forward", mutate)
+    result = encoder.decode_stream(latent, commit_cache=False)
+    assert result.shape == (3, 4, 16, 16) and torch.equal(before, persistent[slot])
+    with monkeypatch.context() as patch:
+        patch.setattr(encoder.vae, "use_tiling", True)
+        with pytest.raises(ValueError, match="tiling"):
+            encoder.decode_stream(latent)
+        with pytest.raises(ValueError, match="tiling"):
+            encoder.encode_stream(torch.zeros(3, 4, 16, 16, dtype=torch.uint8))
+
+    def fail(*args, **kwargs):
+        raise RuntimeError("decoder failure")
+
+    monkeypatch.setattr(encoder.vae.decoder, "forward", fail)
+    with pytest.raises(RuntimeError, match="decoder failure"):
+        encoder.decode_stream(latent, commit_cache=False)
+    assert all(x is None for x in encoder.vae._enc_feat_map + encoder.vae._feat_map)
+
+
+def test_failed_decoder_restore_invalidates_both_streams(encoder, monkeypatch):
+    encoder.reset_stream()
+    latent = encoder.encode_stream(torch.zeros(3, 1, 16, 16, dtype=torch.uint8))
+    encoder.decode_stream(latent)
+    persistent = encoder.vae._feat_map
+    backend = type(encoder.vae)
+    assign = backend.__setattr__
+
+    def fault(instance, key, value):
+        if instance is encoder.vae and key == "_feat_map" and value is persistent:
+            raise RuntimeError("injected decoder restoration failure")
+        assign(instance, key, value)
+
+    monkeypatch.setattr(backend, "__setattr__", fault)
+    with pytest.raises(RuntimeError, match="restoration failure"):
+        encoder.decode_stream(latent, commit_cache=False)
+    assert all(x is None for x in encoder.vae._enc_feat_map + encoder.vae._feat_map)

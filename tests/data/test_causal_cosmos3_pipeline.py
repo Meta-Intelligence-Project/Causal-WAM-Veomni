@@ -642,12 +642,13 @@ def test_nullable_views_match_training_teacher_initial_npz_and_rollout(
     multiview_root, tmp_path, monkeypatch, left, right
 ):
     import veomni.data.causal_cosmos3.readers.lerobot as reader
+    from tests.models.diffusers.test_causal_cosmos3_inference import block_fixture
     from veomni.data.causal_cosmos3.readers.observation import (
         read_initial_observation,
         read_npz_observation,
         read_teacher_window,
     )
-    from veomni.models.diffusers.causal_cosmos3.inference import rollout_sample
+    from veomni.models.diffusers.causal_cosmos3.inference import offline_runner
 
     colors = dict(head=13, hand_left=31, hand_right=79)
     monkeypatch.setattr(
@@ -720,20 +721,11 @@ def test_nullable_views_match_training_teacher_initial_npz_and_rollout(
     for obs in (initial, npz):
         assert obs.camera_presence == (True, left, right)
         torch.testing.assert_close(obs.image, training["video"][:, :1], atol=0, rtol=0)
-        sample, _ = rollout_sample(
-            obs,
-            obs.state,
-            obs.image,
-            source=source,
-            processor=ds.processor,
-            geometry=ds.geometry,
-            tokenize=tokenize,
-            history_blocks=1,
-            valid=32,
-        )
-        assert sample["prompt"] == training["prompt"]
-        assert sample["camera_presence"] == training["camera_presence"]
-        torch.testing.assert_close(sample["text_token_ids"], training["text_token_ids"], atol=0, rtol=0)
+        pipe, _ = block_fixture(return_video=True)
+        pipe.source, pipe.processor = source, ds.processor
+        monkeypatch.setattr(offline_runner, "read_initial_observation", lambda *args, obs=obs, **kwargs: obs)
+        result = offline_runner.CausalCosmos3OfflineRunner(pipe).rollout(dataset=multiview_root, horizon=32)
+        assert result.blocks[0]["structured_prompt"] == training["prompt"]
 
 
 def test_resolve_camera_roles_validates_explicit_mapping():
@@ -3448,6 +3440,33 @@ def test_inference_initial_reader_requests_only_one_observation(roots, monkeypat
     assert initial.fps == 25
     assert initial.image.shape == (3, 1, 256, 256)
     assert initial.image.eq(37).all()
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("stride", [2, 4])
+def test_inference_reader_samples_endpoints_relative_to_start(roots, monkeypatch, stride):
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+    from veomni.data.causal_cosmos3.readers.observation import read_teacher_window
+    from veomni.data.causal_cosmos3.transforms.processing import Geometry
+
+    def decode(path, timestamps, output, **kwargs):
+        output[:] = np.rint(timestamps * 30).astype(np.uint8)[None, :, None, None]
+
+    monkeypatch.setattr(reader, "decode_into", decode)
+    sample = read_teacher_window(
+        roots[0],
+        17,
+        3,
+        64,
+        source=dict(cameras=dict(head="cam"), viewpoint="ego_view"),
+        processor=ActionProcessor(statistics()),
+        geometry=Geometry(video_stride=stride),
+        tokenize=tokenize,
+        task="policy",
+        history=3,
+    )
+    assert sample["video"][0, :, 0, 0].tolist() == list(range(3, 68, stride))
+    assert sample["conditioning_fps"] == 25 / stride
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
