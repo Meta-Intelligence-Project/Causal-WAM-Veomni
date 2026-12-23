@@ -1,0 +1,45 @@
+# Pass --checkpoint RUN/checkpoints/global_step_N; config.json is resolved from RUN/model_assets.
+device: npu:0
+task: policy
+max_blocks: 3  # Match training candidates.max_blocks; (max_blocks - 1) * 48 + 1 = 97 RGB ring-buffer frames.
+receding_horizon: 48  # Executed action steps per call (1..48), e.g. 48, 32, or 16; override via --receding-horizon.
+dtype: bfloat16
+attention_backend: npu_tnd
+ops_implementation:
+  attn_implementation: eager
+  rotary_pos_emb_implementation: torch_npu
+  rms_norm_implementation: torch_npu
+tokenizer: /mnt/sfs_turbo/public/ckpts/Cosmos/Cosmos3-Edge/text_tokenizer
+vae: /mnt/sfs_turbo/public/ckpts/Cosmos/Cosmos3-Edge/vae
+statistics: /mnt/sfs_turbo/guzhai/data/robotwin_statistics/robotwin_all_statistics_minmax_block48.json
+# Actual action/control FPS after dataset alignment, before video subsampling.
+fps: 30.0
+base_fps: 24.0
+temporal_modality_margin: 15000
+geometry:
+  actions_per_block: 48
+  video_stride: 4
+  temporal_compression: 4
+  spatial_compression: 16
+  patch_size: 2
+source:
+  name: online
+  resolution: '256'  # '256' (default) or '480'; match training resolution, override via --resolution.
+  viewpoint: concat_view
+# If masks differ across statistics sources, supply --adapter-config; never use
+# the union of statistics.valid as the adapter mask. Default arm DOFs are 6/6.
+adapter:
+  left_arm_dof: 6
+  right_arm_dof: 6
+sampling:
+  observation_mode: window
+  kv_cache: false
+  # Full-window VAE re-encoding over stride-aligned frames from the RGB ring buffer.
+  steps: 20
+  shift: 1.0  # Flow-matching UniPC timestep shift (>0; e.g. 1.0 default, or 3.0/5.0 for 480); override via --shift.
+  guidance: 1.0
+  guidance_interval: null
+  normalize_cfg: false
+  fixed_step_sampler_config: null
+  seed: 42
+  negative_prompt: ''
