@@ -75,8 +75,8 @@ class CausalCosmos3ServerSession:
         return dict(
             protocol=PROTOCOL,
             implementation="veomni-observation-kv",
-            observation_mode=self.pipe.observation_mode,
-            kv_cache=self.pipe.kv_cache,
+            observation_mode="streaming",
+            kv_cache=True,
             mode=self.task,
             action_dim=55,
             actions_per_block=self.size,

@@ -4,7 +4,7 @@
 `cosmos_framework/inference/causal_action/`，使用
 `cosmos-causal-action-v3` WebSocket + MessagePack/NumPy 协议、原生 joint/EEF
 字典和客户端坐标转换。v3 将抽帧移到客户端，需同步升级两端。模型端使用 VeOmni 的
-[CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L88)。
+[CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L90)。
 运行时不依赖 Cosmos Framework checkout。
 
 服务端使用通用 unified55 状态/动作协议，不加载 RoboTwin 环境或资产。
@@ -59,7 +59,8 @@ client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命�
    等待 `Causal inference listening`。支持 `--statistics`、`--adapter-config`、
    `--fps`、`--steps`、`--history`、`--max-blocks`、`--seed` 覆盖；`--history` 与 VeOmni 原生
    推理一致，单位是 latent 帧。默认 32 actions/block、20 步采样、guidance=1，
-   每轮执行完整 32 步。`sampling.kv_cache: true` 默认开启跨请求缓存，也可显式传 `--kv-cache`。无需分布式初始化。
+   每轮执行完整 32 步。服务端始终使用流式观测和跨请求 KV 缓存。升级旧启动脚本时，请删除
+   `--kv-cache`、`--no-kv-cache` 和 `--observation-mode` 及其取值。无需分布式初始化。
 
    准备好 adjust_bottle 第 2300 步的 `hf_ckpt` 后，可用默认脚本启动服务。
 

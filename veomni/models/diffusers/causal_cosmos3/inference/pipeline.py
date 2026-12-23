@@ -73,8 +73,10 @@ def validate_inference_config(config):
     max_blocks = options.get("max_blocks", config.get("max_blocks"))
     if max_blocks is not None and (type(max_blocks) is not int or max_blocks < 1):
         raise ValueError("max_blocks must be a positive integer or null")
-    if options.get("kv_cache", True) is not True or options.get("observation_mode", "streaming") != "streaming":
-        raise ValueError("Causal inference requires sampling.kv_cache=true and observation_mode=streaming")
+    if options.get("kv_cache", True) is not True:
+        raise ValueError("Remove sampling.kv_cache from the YAML. Inference always uses KV caching.")
+    if options.get("observation_mode", "streaming") != "streaming":
+        raise ValueError("Remove sampling.observation_mode from the YAML. Inference always streams observations.")
     if "initial_noise" in config or "initial_noise" in options:
         raise ValueError("initial_noise is no longer supported")
     if type(config.get("return_video", False)) is not bool:
@@ -99,8 +101,9 @@ class CausalCosmos3Pipeline:
         options = self.config.setdefault("sampling", {})
         validate_inference_config(config)
         self.return_video = self.config.setdefault("return_video", False)
-        self.kv_cache = options.setdefault("kv_cache", True)
-        self.observation_mode = options.setdefault("observation_mode", "streaming")
+        # Accept matching legacy YAML without exporting fixed behavior as sampling options.
+        options.pop("kv_cache", None)
+        options.pop("observation_mode", None)
         fixed_step = options.get("fixed_step_sampler_config") or getattr(
             model.config, "fixed_step_sampler_config", None
         )

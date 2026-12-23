@@ -76,7 +76,6 @@ def test_pipeline_inherits_distilled_schedule_and_records_effective_guidance(ove
     pipe = CausalCosmos3Pipeline(
         model, SimpleNamespace(reset_stream=lambda: None), processor, lambda text: [1, 2], config
     )
-    assert pipe.kv_cache is True and pipe.config["sampling"]["kv_cache"] is True
     expected = options["fixed_step_sampler_config"] if override else model.config.fixed_step_sampler_config
     assert pipe.sampling_options["fixed_step_sampler_config"] == expected
     assert pipe.config["sampling"]["fixed_step_sampler_config"] == expected
@@ -134,8 +133,6 @@ def test_cli_forwards_sampling_extensions_and_exports_resolved_config(tmp_path, 
             mode,
             "--task",
             task,
-            "--observation-mode",
-            "streaming",
             "--return-video",
             "--dataset",
             "unused",
@@ -158,13 +155,12 @@ def test_cli_forwards_sampling_extensions_and_exports_resolved_config(tmp_path, 
     )
     cli.main()
     assert saved["task"] == task
-    assert saved["sampling"]["observation_mode"] == "streaming"
+    assert {"observation_mode", "kv_cache"}.isdisjoint(saved["sampling"])
     assert saved["sampling"]["max_blocks"] == 4
     assert devices == ["mock_device"]
     assert saved["sampling"]["guidance"] == 1
     assert saved["sampling"]["guidance_interval"] == [200, 800]
     assert saved["sampling"]["normalize_cfg"] is normalize
-    assert saved["sampling"]["kv_cache"] is True
     assert saved["sampling"]["fixed_step_sampler_config"] == dict(t_list=[0.999, 0.5], sample_type="sde")
 
 
@@ -770,14 +766,23 @@ def test_idm_stages_have_independent_complete_schedules_and_scoped_suffix(monkey
     assert [commit for commit, _ in pipe.vae.decodes] == [True, False]
 
 
+def test_matching_legacy_streaming_settings_are_omitted_from_effective_config():
+    pipe, _ = block_fixture(sampling={"kv_cache": True, "observation_mode": "streaming"})
+    assert {"observation_mode", "kv_cache"}.isdisjoint(pipe.config["sampling"])
+
+
+@pytest.mark.parametrize("key,value", [("kv_cache", False), ("kv_cache", "true"), ("observation_mode", "window")])
+def test_incompatible_legacy_settings_identify_yaml_key_before_loading(key, value):
+    with pytest.raises(ValueError, match=rf"Remove sampling\.{key} "):
+        CausalCosmos3Pipeline.from_pretrained("unused", {"sampling": {key: value}})
+
+
 def test_removed_modes_and_entrypoints_fail_before_loading():
     from veomni.models.diffusers.causal_cosmos3 import inference
     from veomni.models.diffusers.causal_cosmos3.cosmos3_core import inference_cache, vae
     from veomni.models.diffusers.causal_cosmos3.inference import BlockInput, sampling
 
     for options in (
-        {"sampling": {"kv_cache": False}},
-        {"sampling": {"observation_mode": "window"}},
         {"task": "all"},
         {"task": "forward_dynamics"},
         {"sampling": {"initial_noise": {}}},
@@ -967,7 +972,14 @@ def test_rollout_npz_default_fps_and_disabled_return(monkeypatch):
 
 
 @pytest.mark.parametrize(
-    "setting", [["--task", "all"], ["--task", "forward_dynamics"], ["--no-kv-cache"], ["--observation-mode", "window"]]
+    "setting",
+    [
+        ["--task", "all"],
+        ["--task", "forward_dynamics"],
+        ["--kv-cache"],
+        ["--no-kv-cache"],
+        ["--observation-mode", "streaming"],
+    ],
 )
 def test_cli_removed_capabilities_fail_before_weights(monkeypatch, tmp_path, setting):
     from tasks.infer import infer_causal_cosmos3 as cli

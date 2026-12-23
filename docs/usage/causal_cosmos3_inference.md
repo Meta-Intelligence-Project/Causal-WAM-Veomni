@@ -86,7 +86,7 @@ ASCEND_RT_VISIBLE_DEVICES=0 EPISODE=8 OUTPUT_DIR=outputs/policy_step2300_ep8 \
 
 脚本默认以 `teacher_forcing` 模式执行 `policy` 任务，加载 `outputs/robotwin_adjust_bottle_policy_8npu` 下第 2300 步的 `hf_ckpt` 权重目录，从编号为 5 的 episode 的第 0 步开始，最多预测 160 个动作，输出到 `outputs/causal_cosmos3_action_policy_infer`。可通过环境变量 `PYTHON_BIN`、`INFER_CONFIG`、`CHECKPOINT_PATH`、`DATASET_ROOT`、`OUTPUT_DIR`、`EPISODE`、`START`、`MAX_ACTIONS`、`NUM_STEPS`、`HISTORY`、`MAX_BLOCKS`、`GUIDANCE` 和 `SEED` 覆盖默认设置，脚本末尾追加的命令行参数优先级最高。切换训练任务时，应将该任务的 `config.json` 放入所选 checkpoint 目录，并同步调整数据资源。再次运行时请使用新的输出目录。
 
-所有推理入口都使用流式观测和 Transformer KV 缓存。旧配置可以显式指定 `sampling.observation_mode: streaming` 和 `sampling.kv_cache: true`。选择窗口模式、关闭 KV 缓存、或选择正向动力学（FD）或 `all` 任务，都会在启动时报错。
+在线和离线推理始终使用流式观测和 Transformer KV 缓存。升级时请从启动命令中删除 `--observation-mode` 及其取值、`--kv-cache` 和 `--no-kv-cache`，从 YAML 的 `sampling` 中删除 `observation_mode` 和 `kv_cache`。旧 YAML 中的 `streaming` 和布尔值 `true` 仍可兼容，这两个字段不会写入生效配置。其他取值会在加载权重前报错。推理任务仅支持 `policy` 和 `inverse_dynamics`。
 
 在[推理配置](../../configs/infer/causal_cosmos3.yaml)中指定分词器、VAE、基于实测数据的统计量、相机和设备。示例路径指向已获授权的 1030 POC 资源。导出模型的 `config.json` 应与权重放在同一目录。
 

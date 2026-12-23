@@ -56,7 +56,7 @@ def test_measured_replay_with_real_vae_and_transformer_resets_between_samples(en
         encoder,
         processor,
         lambda prompt: [1, 2],
-        dict(source=source, max_blocks=max_blocks, sampling=dict(kv_cache=True, history=1, steps=2)),
+        dict(source=source, max_blocks=max_blocks, sampling=dict(history=1, steps=2)),
     )
     calls = []
     handle = model.embed_tokens.register_forward_pre_hook(lambda module, args: calls.append(len(args[0])))

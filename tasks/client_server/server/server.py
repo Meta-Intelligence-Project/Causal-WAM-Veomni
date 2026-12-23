@@ -148,15 +148,8 @@ def parser():
     p.add_argument("--history", type=int, help="History budget in latent frames, as in native inference")
     p.add_argument("--max-blocks", type=int, help="Restart video context after this many predictions")
     p.add_argument("--seed", type=int)
-    p.add_argument("--observation-mode", choices=("streaming",))
     p.add_argument("--return-video", action=argparse.BooleanOptionalAction, default=None)
     p.add_argument("--task", choices=("policy", "inverse_dynamics"), help="Override YAML task (default: policy)")
-    p.add_argument(
-        "--kv-cache",
-        action=argparse.BooleanOptionalAction,
-        default=None,
-        help="Reuse Transformer K/V with the selected observation strategy (default: enabled)",
-    )
     return p
 
 
@@ -172,15 +165,6 @@ def main():
     if task not in ("policy", "inverse_dynamics"):
         raise ValueError("Server task must be policy or inverse_dynamics")
     config["task"] = task
-    if args.observation_mode is not None:
-        config.setdefault("sampling", {})["observation_mode"] = args.observation_mode
-    if args.kv_cache is not None:
-        config.setdefault("sampling", {})["kv_cache"] = args.kv_cache
-    if (
-        config.get("sampling", {}).get("kv_cache", True) is not True
-        or config.get("sampling", {}).get("observation_mode", "streaming") != "streaming"
-    ):
-        raise ValueError("Server requires streaming inference with KV caching")
     for name in ("device", "statistics", "fps", "return_video"):
         if getattr(args, name) is not None:
             config[name] = getattr(args, name)
@@ -203,7 +187,7 @@ def main():
             "Set fps in this YAML or pass --fps matching the training-aligned action/control rate. "
             "The launcher reads INFER_CONFIG, which may select an offline inference YAML without fps."
         )
-    logger.info("Inference fps=%s, task=%s, kv_cache=%s", fps, task, config.get("sampling", {}).get("kv_cache", True))
+    logger.info("Inference fps=%s, task=%s", fps, task)
     import torch
 
     if str(config["device"]).split(":")[0] == "npu":

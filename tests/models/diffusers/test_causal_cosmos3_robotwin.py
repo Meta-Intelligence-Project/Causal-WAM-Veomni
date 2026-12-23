@@ -26,6 +26,15 @@ from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeli
 pytestmark = pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 
 
+@pytest.mark.parametrize("setting", [["--kv-cache"], ["--no-kv-cache"], ["--observation-mode", "streaming"]])
+def test_server_rejects_removed_streaming_flags(setting):
+    from tasks.client_server.server.server import parser
+
+    with pytest.raises(SystemExit) as error:
+        parser().parse_args(["--checkpoint", "unused", *setting])
+    assert error.value.code == 2
+
+
 @pytest.mark.parametrize("fps", [None, 0, -30, float("nan"), float("inf"), True, "30"])
 def test_server_rejects_missing_or_invalid_fps_before_loading_weights(tmp_path, monkeypatch, fps):
     import yaml
@@ -162,6 +171,7 @@ def test_cached_server_reuses_text_and_measured_history_across_requests_and_rese
     policy = policy_fixture(history=3, guidance=2, task=task)
     assert policy.metadata["mode"] == task
     assert policy.metadata["kv_cache"] is True
+    assert policy.metadata["observation_mode"] == "streaming"
     text_calls = []
     handle = policy.pipe.model.embed_tokens.register_forward_pre_hook(
         lambda module, args: text_calls.append(len(args[0]))
