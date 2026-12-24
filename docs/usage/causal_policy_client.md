@@ -65,8 +65,8 @@ reset 和最终预测视频请求不作为动作预测记录写入 `requests.jso
 
 ## RoboTwin 接入示例
 
-RoboTwin 的 [RoboTwinDevice](../../tasks/client_server/client/robotwin/simulator.py#L137)
-实现四个设备方法。[rollout()](../../tasks/client_server/client/robotwin/simulator.py#L165)
+RoboTwin 的 [RoboTwinDevice](../../tasks/client_server/client/robotwin/simulator.py#L138)
+实现四个设备方法。[rollout()](../../tasks/client_server/client/robotwin/simulator.py#L166)
 保留现有入口签名，创建这个设备后调用通用循环。
 任务创建、专家指令生成、seed、环境清理和成功率汇总仍由 RoboTwin runner 管理。
 

@@ -14,6 +14,7 @@ import os
 import sys
 from itertools import product
 from pathlib import Path
+from uuid import uuid4
 
 import numpy as np
 
@@ -229,7 +230,16 @@ def parser():
     p.add_argument("--instruction-type", choices=["seen", "unseen"], help="Default: task config eval_instruction")
     p.add_argument("--seed", type=int, default=100000, help="First simulator seed; incremented after every attempt")
     p.add_argument(
-        "--episodes", type=positive_int, default=1, help="Episodes per task/config/control-mode combination"
+        "--episodes",
+        type=positive_int,
+        default=1,
+        help="Total finished episodes per task/config/control-mode combination",
+    )
+    p.add_argument(
+        "--resume",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="Continue from metrics.json by default. Use --no-resume to run again from the initial seed.",
     )
     p.add_argument("--control-mode", type=control_modes, default="joint", help="Comma-separated modes: joint, eef")
     p.add_argument("--state-source", choices=["command", "measured"], default="command")
@@ -264,10 +274,102 @@ def main():
         run(run_args, output=run_output, pose_converter=pose_converter)
 
 
+def _write_json(path, value):
+    """Replace a complete snapshot so an interruption cannot truncate the previous one."""
+    temporary = path.with_name(f".{path.name}.{uuid4().hex}.tmp")
+    try:
+        temporary.write_text(json.dumps(value, ensure_ascii=False, indent=2), encoding="utf-8")
+        temporary.replace(path)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def _save_metrics(path, summary):
+    finished = [item for item in summary["episodes"] if item.get("status") == "finished"]
+    summary["completed_episodes"] = len(finished)
+    summary["successful_episodes"] = sum(item["success"] for item in finished)
+    summary["success_rate"] = summary["successful_episodes"] / len(finished) if finished else None
+    _write_json(path, summary)
+
+
+def _check_settings(saved, current, path):
+    changed = [key for key, value in current.items() if key in saved and saved[key] != value]
+    if changed:
+        raise ValueError(
+            f"Cannot resume {path}: different {', '.join(changed)}. Use a different --output or --no-resume."
+        )
+
+
+def _restore_progress(path, summary):
+    """Resume a serial seed sequence, including metrics from before --resume existed."""
+    try:
+        saved = json.loads(path.read_text(encoding="utf-8"))
+    except json.JSONDecodeError as error:
+        raise ValueError(f"Invalid {path}. Restore the file or use --no-resume to start over.") from error
+    keys = (
+        "task",
+        "task_config",
+        "control_mode",
+        "state_source",
+        "instruction",
+        "initial_seed",
+        "max_steps",
+        "enable_active_failure",
+    )
+    _check_settings(saved, {key: summary[key] for key in keys}, path)
+    finished = [entry for entry in saved["episodes"] if entry.get("status") == "finished"]
+    skipped = saved["skipped_seeds"]
+    if any(entry["status"] not in ("skipped_expert", "skipped_unstable") for entry in skipped):
+        raise ValueError(f"Unexpected skipped seed in {path}")
+    seed = summary["initial_seed"]
+    episode = 0
+    for entry in sorted(finished + skipped, key=lambda row: row["seed"]):
+        if entry["seed"] != seed or entry["episode"] != episode:
+            raise ValueError(f"Inconsistent episode or seed in {path}, expected episode {episode}, seed {seed}")
+        seed += 1
+        episode += entry["status"] == "finished"
+    summary.update(episodes=finished, skipped_seeds=skipped)
+    if "run_id" in saved:
+        summary["run_id"] = saved["run_id"]
+        # A process may have exited after committing info.json but before metrics.json.
+        # Never import stale seed directories left behind by --no-resume.
+        info_path = path.parent / f"seed{seed}" / "info.json"
+        if info_path.is_file():
+            try:
+                info = json.loads(info_path.read_text(encoding="utf-8"))
+            except json.JSONDecodeError:
+                info = {}  # An incomplete seed must run again.
+            if info.get("run_id") == summary["run_id"] and info.get("status") == "finished":
+                _check_settings(info, dict(seed=seed, episode=episode), info_path)
+                finished.append({key: value for key, value in info.items() if key not in _INFO_FIELDS})
+                _save_metrics(path, dict(saved, episodes=finished))
+    return saved
+
+
+_INFO_FIELDS = {
+    "task",
+    "task_config",
+    "server_uri",
+    "control_mode",
+    "state_source",
+    "eef_pose_frame",
+    "T_world_base",
+    "step_limit",
+    "client_args",
+    "server_metadata",
+    "run_id",
+}
+
+
 def run(args, *, output, pose_converter):
     """Run one task/config/control-mode combination with its own connection and artifacts."""
     output.mkdir(parents=True, exist_ok=True)
+    metrics_path = output / "metrics.json"
     summary = dict(
+        run_id=uuid4().hex,
+        initial_seed=args.seed,
+        max_steps=args.max_steps,
+        enable_active_failure=args.enable_active_failure,
         task=args.task_name,
         task_config=args.task_config,
         instruction=args.instruction,
@@ -280,6 +382,16 @@ def run(args, *, output, pose_converter):
         episodes=[],
         skipped_seeds=[],
     )
+    saved = {}
+    if args.resume and metrics_path.is_file():
+        saved = _restore_progress(metrics_path, summary)
+    episode = len(summary["episodes"])
+    seed = args.seed + episode + len(summary["skipped_seeds"])
+    if episode >= args.episodes:
+        print(f"Already finished {episode}/{args.episodes} episodes in {output}, skipping.", flush=True)
+        return
+    if saved:
+        print(f"Resuming {episode}/{args.episodes} finished episodes at seed {seed}", flush=True)
     with InferenceClient(args.server_uri, control_mode=args.control_mode) as client:
         helpers = load_robotwin(args.robotwin_root)
         task_args, _ = helpers.load_task_args(
@@ -298,8 +410,22 @@ def run(args, *, output, pose_converter):
             if args.instruction is None
             else None
         )
-        summary["instruction_type"] = instruction_type
-        episode, seed = 0, args.seed
+        server_keys = (
+            "mode",
+            "steps",
+            "seed",
+            "fps",
+            "actions_per_block",
+            "video_stride",
+            "max_blocks",
+            "context_mode",
+            "window_source",
+        )
+        settings = {key: client.metadata.get(key) for key in server_keys}
+        _check_settings(saved, dict(instruction_type=instruction_type), metrics_path)
+        _check_settings(saved.get("server_settings", {}), settings, metrics_path)
+        summary.update(instruction_type=instruction_type, server_settings=settings)
+        _save_metrics(metrics_path, summary)
         while episode < args.episodes:
             env = None
             record = dict(episode=episode, seed=seed)
@@ -359,10 +485,10 @@ def run(args, *, output, pose_converter):
                 )
                 record.pop("requests")
                 requests_path = Path(record["requests_path"])
-                record["status"] = "finished"
                 info_path = requests_path.with_name("info.json")
                 record["info_path"] = str(info_path)
                 info = dict(
+                    run_id=summary["run_id"],
                     task=args.task_name,
                     task_config=args.task_config,
                     server_uri=args.server_uri,
@@ -375,7 +501,8 @@ def run(args, *, output, pose_converter):
                     server_metadata=client.metadata,
                     **record,
                 )
-                info_path.write_text(json.dumps(info, ensure_ascii=False, indent=2))
+                _write_json(info_path, dict(info, status="finished"))
+                record["status"] = "finished"
                 print(json.dumps(record, ensure_ascii=False), flush=True)
             except helpers.UnStableError as error:
                 record.update(status="skipped_unstable", error=f"{type(error).__name__}: {error}")
@@ -389,15 +516,12 @@ def run(args, *, output, pose_converter):
             finally:
                 if env is not None:
                     helpers.safe_close_env(env)
+                record.setdefault("status", "interrupted")
                 summary[
                     "skipped_seeds" if record.get("status") in ("skipped_unstable", "skipped_expert") else "episodes"
                 ].append(record)
-                finished = [item for item in summary["episodes"] if item["status"] == "finished"]
-                summary["completed_episodes"] = len(finished)
-                summary["successful_episodes"] = sum(item["success"] for item in finished)
-                summary["success_rate"] = summary["successful_episodes"] / len(finished) if finished else None
-                (output / "metrics.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2))
-                print(f"Metrics saved: {output / 'metrics.json'}", flush=True)
+                _save_metrics(metrics_path, summary)
+                print(f"Metrics saved: {metrics_path}", flush=True)
                 seed += 1
             episode += 1
 

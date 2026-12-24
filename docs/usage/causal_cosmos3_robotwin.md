@@ -16,7 +16,7 @@
 
 - [通用客户端](../../tasks/client_server/client/runtime.py#L167)负责 WebSocket 请求。通用 episode 循环统一处理抽帧、计时、动作校验和文件记录。
   设备接入约定见 [RobotDevice 接口](causal_policy_client.md)。
-- [RoboTwin 适配](../../tasks/client_server/client/robotwin/simulator.py#L137)提供 `RoboTwinDevice`，封装观测、动作执行、EEF 坐标转换和结束判断；runner 负责环境、任务与评测组织。
+- [RoboTwin 适配](../../tasks/client_server/client/robotwin/simulator.py#L138)提供 `RoboTwinDevice`，封装观测、动作执行、EEF 坐标转换和结束判断；runner 负责环境、任务与评测组织。
   从仓库根目录运行 `python -m tasks.client_server.client.robotwin`；在独立仿真环境中也可按下文的绝对路径启动。
 - [服务端](../../tasks/client_server/server/server.py#L19)负责连接和模型会话，模型推理由 Session 提交给 Pipeline。
 - [推理会话](../../tasks/client_server/server/session.py#L54)校验协议并把真实观测转换成 Pipeline 的 BlockInput。
@@ -108,7 +108,7 @@ client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命�
    `MAX_STEPS`、`INSTRUCTION`、`INSTRUCTION_TYPE` 仅在设置时传入；其余参数可直接
    追加到脚本命令后，命令行参数优先于脚本默认值。
 
-   客户端内置共享 ALOHA 基座的 [T_WORLD_BASE](../../tasks/client_server/client/robotwin/simulator.py#L26)：位置 `[0, -0.65, 0]`，
+   客户端内置共享 ALOHA 基座的 [T_WORLD_BASE](../../tasks/client_server/client/robotwin/simulator.py#L27)：位置 `[0, -0.65, 0]`，
    四元数 `wxyz=[0.707, 0, 0, 0.707]`（使用前自动归一化），与当前处理后的
    RoboTwin 数据集一致。joint 和 EEF 模式都使用这组变换，将观测转换为基座
    `xyz+xyzw`，EEF 动作再转换回世界 `xyz+wxyz` 执行。启动时无需额外的 EEF
@@ -203,7 +203,6 @@ sampling:
 每组输出到 `<output>/<task>/<config>/<mode>/`，包含 `metrics.json` 和
 `seed<seed>/` 下的 `action_joint.npy` 或 `action_eef.npy`、`requests.json`、
 `structured_prompt.json`、`info.json`、真实观测 `video.mp4` 和预测 `prediction.mp4`。
-同一路径再次运行会覆盖本轮文件，应为不同实验选择不同输出目录。
 metrics 记录已完成/成功轮数和 `success_rate`；不稳定 seed 与专家失败的 seed 不计入
 成功率分母。`--max-steps` 单位是 `take_action()` 次数；client 场景 seed 和 server
 采样 seed 各自独立。
@@ -211,6 +210,22 @@ metrics 记录已完成/成功轮数和 `success_rate`；不稳定 seed 与专�
 指定输出目录且存在成功预测时，客户端在正常连接内发送 `finish_video`，以
 `fps/video_stride` 保存累计的完整预测块。录像从第一张预测 RGB 开始，最后一个块中途结束也保留整块。
 同一连接可以重复读取录像。客户端实测观测录像使用 `--video-fps` 指定的帧率。
+
+### 断点续评
+
+客户端默认启用 `--resume`。中断后保持相同的输出目录、起始 seed 和评测配置，再次执行原命令即可。
+每个任务、配置、控制模式组合独立读取自己的 `metrics.json`，也支持升级前保存的汇总文件。
+`--episodes` 表示希望累计完成的总数。比如设为 10，已完成 4 轮，就再跑 6 轮。
+已达目标的组合直接跳过，无需连接 Server。调大总数可继续补跑。
+
+- 已完成的 `finished` 轮次无论任务成功或失败都保留，成功率按全部已完成轮次重新计算。
+- 已记录的 `skipped_expert`、`skipped_unstable` 不再尝试，也不占完成名额。
+- `error` 或中断的轮次从该 seed 的初始场景重跑。不会从中途动作或 KV 缓存继续。
+- 客户端逐次原子替换汇总文件。若新版客户端已写完 `info.json` 但还没更新汇总，重启会按同一次评测的 `run_id` 补回该轮记录。
+
+保留 `metrics.json`，缺少它时客户端从头开始。显式传入 `--no-resume` 也会从头评测，覆盖这次写到的同名文件，未重新访问的旧 seed 目录仍会保留。Python 和 Shell 入口都接受这两个选项。
+续评时客户端会核对已记录的起始 seed、状态来源、步数限制等参数，连接后还会校验已记录的推理模式和滑窗设置。
+Server 元数据不含 checkpoint 身份，不同权重请使用不同的 `--output`，避免混合统计。
 
 ## Policy 与 IDM
 

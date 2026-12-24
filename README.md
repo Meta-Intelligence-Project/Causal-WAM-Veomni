@@ -233,6 +233,8 @@ ROBOTWIN_ROOT=/path/to/RoboTwin SERVER_URI=ws://127.0.0.1:8000 \
   bash scripts/causal_cosmos3/client_scripts/robotwin_client.sh
 ```
 
+RoboTwin 客户端默认按输出目录中的 `metrics.json` 续评，`--episodes` 指累计完成的目标轮数。传入 `--no-resume` 可从头评测。更换模型权重时请使用新的输出目录。
+
 两端使用 v3 协议。默认首个请求传 1 帧，后续每执行 32 步，客户端按步幅 4 选取 8 帧及末步状态。传输依赖、配置与动作坐标约定见 [RoboTwin 闭环推理](docs/usage/causal_cosmos3_robotwin.md)。
 
 ### 离线推理配置

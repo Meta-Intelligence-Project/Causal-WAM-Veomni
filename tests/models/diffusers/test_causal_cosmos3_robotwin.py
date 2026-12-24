@@ -1,6 +1,7 @@
 """RoboTwin measured feedback, native sampling and real local wire transport."""
 
 import copy
+import json
 import os
 import subprocess
 import sys
@@ -417,6 +418,167 @@ def test_simulator_help_does_not_import_torch_or_veomni(tmp_path, entrypoint):
     )
     assert result.returncode == 0, result.stderr
     assert "--robotwin-root" in result.stdout
+
+
+@pytest.fixture
+def resume_client(tmp_path, monkeypatch):
+    from tasks.client_server.client.robotwin import simulator
+
+    class Unstable(Exception):
+        pass
+
+    state = SimpleNamespace(
+        attempts=[],
+        connections=0,
+        interrupt=None,
+        metadata=dict(left_arm_dof=6, right_arm_dof=6, context_mode="sliding"),
+    )
+
+    @contextmanager
+    def connect(*args, **kwargs):
+        state.connections += 1
+        yield SimpleNamespace(metadata=state.metadata)
+
+    class Env:
+        robot = SimpleNamespace(left_arm_joints=range(6), right_arm_joints=range(6))
+        step_lim = 400
+
+        def setup_demo(self, *, seed, **kwargs):
+            self.seed = seed
+            self.plan_success = seed != 101
+
+        def play_once(self):
+            state.attempts.append((self.test_num, self.seed))
+            if self.seed == 102:
+                raise Unstable
+            return {}
+
+        def check_success(self):
+            return True
+
+        def set_instruction(self, **kwargs):
+            pass
+
+    helpers = SimpleNamespace(
+        load_task_args=lambda options: (dict(camera={}, data_type={}), None),
+        resolve_eval_instruction=lambda *args: "seen",
+        class_decorator=lambda task: Env(),
+        build_instruction=lambda *args: "Move the bottle.",
+        safe_close_env=lambda env: None,
+        UnStableError=Unstable,
+    )
+
+    def rollout(env, client, *, output, **kwargs):
+        output.mkdir(exist_ok=True)
+        if state.interrupt == env.seed:
+            raise KeyboardInterrupt
+        return dict(success=env.seed != 103, requests=[], requests_path=str(output / "requests.json"))
+
+    monkeypatch.setattr(simulator, "InferenceClient", connect)
+    monkeypatch.setattr(simulator, "load_robotwin", lambda root: helpers)
+    monkeypatch.setattr(simulator, "rollout", rollout)
+    state.path = tmp_path / "adjust_bottle/demo_clean/joint/metrics.json"
+
+    def run(count, *extra):
+        monkeypatch.setattr(
+            sys,
+            "argv",
+            [
+                "client",
+                "--robotwin-root",
+                str(tmp_path),
+                "--output",
+                str(tmp_path),
+                "--seed",
+                "100",
+                "--episodes",
+                str(count),
+                *extra,
+            ],
+        )
+        simulator.main()
+        return json.loads(state.path.read_text())
+
+    state.run = run
+    return state
+
+
+def test_client_resumes_finished_skipped_and_interrupted_seeds(resume_client):
+    client = resume_client
+    client.interrupt = 104
+    with pytest.raises(KeyboardInterrupt):
+        client.run(3)
+    partial = json.loads(client.path.read_text())
+    assert partial["completed_episodes"] == 2 and partial["success_rate"] == 0.5
+    assert partial["episodes"][-1]["status"] == "interrupted"
+    assert [row["status"] for row in partial["skipped_seeds"]] == ["skipped_expert", "skipped_unstable"]
+    assert client.attempts == [(0, 100), (1, 101), (1, 102), (1, 103), (2, 104)]
+    client.interrupt = None
+    client.attempts.clear()
+    result = client.run(3)
+    assert client.attempts == [(2, 104)]
+    assert result["episodes"][:2] == partial["episodes"][:2]
+    assert result["skipped_seeds"] == partial["skipped_seeds"]
+    assert result["completed_episodes"] == 3 and result["success_rate"] == 2 / 3
+    assert [row["seed"] for row in result["episodes"]] == [100, 103, 104]
+    assert client.run(3, "--resume") == client.run(1) == result
+    assert client.connections == 2
+
+
+def test_client_resumes_legacy_metrics_and_retries_error(resume_client):
+    client = resume_client
+    client.path.parent.mkdir(parents=True)
+    client.path.write_text(
+        json.dumps(
+            dict(
+                episodes=[
+                    dict(episode=0, seed=100, status="finished", success=False),
+                    dict(episode=1, seed=103, status="error"),
+                ],
+                skipped_seeds=[
+                    dict(episode=1, seed=101, status="skipped_expert"),
+                    dict(episode=1, seed=102, status="skipped_unstable"),
+                ],
+            )
+        )
+    )
+    result = client.run(2)
+    assert client.attempts == [(1, 103)]
+    assert result["completed_episodes"] == 2 and result["success_rate"] == 0
+    assert len(result["episodes"]) == 2
+
+
+def test_client_resume_recovers_info_and_ignores_stale_outputs(resume_client):
+    client = resume_client
+    partial = client.run(2)
+    result = client.run(3)
+    # Simulate a kill after seed104/info.json was committed but before metrics.json.
+    client.path.write_text(json.dumps(partial))
+    client.attempts.clear()
+    assert client.run(3) == result
+    assert client.attempts == [] and client.connections == 2
+    fresh = client.run(2, "--no-resume")
+    assert fresh["run_id"] != partial["run_id"]
+    assert client.attempts == [(0, 100), (1, 101), (1, 102), (1, 103)]
+    assert client.run(3)["completed_episodes"] == 3
+    assert client.attempts[-1] == (2, 104)
+
+
+def test_client_resume_does_not_overwrite_incompatible_or_corrupt_metrics(resume_client):
+    client = resume_client
+    client.run(1)
+    original = client.path.read_bytes()
+    with pytest.raises(ValueError, match="initial_seed"):
+        client.run(2, "--seed", "200")
+    client.metadata["context_mode"] = "reset"
+    with pytest.raises(ValueError, match="context_mode"):
+        client.run(2)
+    assert client.path.read_bytes() == original
+    client.path.write_text("{")
+    with pytest.raises(ValueError, match="--no-resume"):
+        client.run(2)
+    assert client.path.read_text() == "{"
+    assert client.run(1, "--no-resume")["completed_episodes"] == 1
 
 
 def test_server_shutdown_closes_connected_idle_client_and_resets_session():
