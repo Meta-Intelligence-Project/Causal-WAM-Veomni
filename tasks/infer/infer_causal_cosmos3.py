@@ -27,6 +27,9 @@ def main():
     parser.add_argument("--dtype", choices=("float32", "bfloat16", "float16"))
     parser.add_argument("--attention-backend", choices=("dense", "grouped", "npu_tnd"))
     parser.add_argument("--steps", type=int)
+    parser.add_argument(
+        "--npu-graph", action=argparse.BooleanOptionalAction, default=None, help="Replay Policy denoising on Ascend"
+    )
     parser.add_argument("--max-blocks", type=int, help="Video context size in blocks, including the prediction")
     parser.add_argument("--context-mode", choices=("reset", "sliding"))
     parser.add_argument("--window-source", choices=("rgb", "latent"), help="Sliding window replay source")
@@ -47,6 +50,7 @@ def main():
             config[name] = value
     for name in (
         "steps",
+        "npu_graph",
         "context_mode",
         "window_source",
         "max_blocks",

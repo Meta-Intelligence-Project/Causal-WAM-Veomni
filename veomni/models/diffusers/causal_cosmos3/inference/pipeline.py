@@ -80,6 +80,15 @@ def validate_inference_config(config):
     max_blocks = options.get("max_blocks", config.get("max_blocks"))
     if max_blocks is not None and (type(max_blocks) is not int or max_blocks < 1):
         raise ValueError("max_blocks must be a positive integer or null")
+    if type(options.get("npu_graph", False)) is not bool:
+        raise ValueError("sampling.npu_graph must be a boolean")
+    if options.get("npu_graph"):
+        if max_blocks is None:
+            raise ValueError("sampling.npu_graph requires a finite max_blocks")
+        if "device" in config and str(config["device"]).split(":")[0] != "npu":
+            raise ValueError("sampling.npu_graph requires an Ascend NPU")
+        if config.get("attention_backend") != "npu_tnd" or config.get("dtype", "bfloat16") != "bfloat16":
+            raise ValueError("sampling.npu_graph requires npu_tnd attention and bfloat16")
     if options.get("kv_cache", True) is not True:
         raise ValueError("Remove sampling.kv_cache from the YAML. Inference always uses KV caching.")
     if options.get("observation_mode", "streaming") != "streaming":
@@ -122,6 +131,8 @@ class CausalCosmos3Pipeline:
         self.window_source = options.setdefault("window_source", "rgb")
         # Also accept the top-level setting used by the segmented Policy server.
         self.max_blocks = options.setdefault("max_blocks", self.config.pop("max_blocks", None))
+        # 按 CFG 分支和历史长度缓存图，跨 episode 复用时重新写入当前块的条件。
+        self._policy_graphs = {} if options.setdefault("npu_graph", False) else None
         self.sampling_options = dict(
             steps=options.get("steps", 20),
             shift=float(options.get("shift", 1.0)),
@@ -353,6 +364,7 @@ class CausalCosmos3Pipeline:
             self.caches,
             tables_by_branch,
             predict=stage,
+            policy_graphs=self._policy_graphs,
             start_frame=start_frame,
             state=state,
             state_mask=state_mask,
@@ -429,6 +441,8 @@ class CausalCosmos3Pipeline:
         except Exception:
             self.needs_reset = True
             self.caches.clear()
+            if self._policy_graphs is not None:
+                self._policy_graphs.clear()
             self._feedback.clear()
             self.vae.reset_stream()
             raise
