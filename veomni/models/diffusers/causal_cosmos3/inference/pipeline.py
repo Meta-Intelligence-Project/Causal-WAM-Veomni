@@ -85,7 +85,7 @@ def validate_inference_config(config):
     if options.get("npu_graph"):
         if max_blocks is None:
             raise ValueError("sampling.npu_graph requires a finite max_blocks")
-        if "device" in config and str(config["device"]).split(":")[0] != "npu":
+        if str(config.get("device", "cpu")).split(":", 1)[0] != "npu":
             raise ValueError("sampling.npu_graph requires an Ascend NPU")
         if config.get("attention_backend") != "npu_tnd" or config.get("dtype", "bfloat16") != "bfloat16":
             raise ValueError("sampling.npu_graph requires npu_tnd attention and bfloat16")
@@ -115,7 +115,7 @@ class CausalCosmos3Pipeline:
         if any(type(value) is not int for value in asdict(self.geometry).values()):
             raise ValueError("Inference geometry must contain positive integers")
         options = self.config.setdefault("sampling", {})
-        validate_inference_config(config)
+        validate_inference_config(dict(config, device=self.device))
         self.return_video = self.config.setdefault("return_video", False)
         # Accept matching legacy YAML without exporting fixed behavior as sampling options.
         options.pop("kv_cache", None)

@@ -564,8 +564,14 @@ def test_sparse_action_expert_cached_pipeline_on_npu(source):
         {"sampling": {"npu_graph": "false"}},
         {"sampling": {"npu_graph": True}},
         {"sampling": {"npu_graph": True, "max_blocks": 2}, "attention_backend": "npu_tnd", "device": "cpu"},
-        {"sampling": {"npu_graph": True, "max_blocks": 2}, "attention_backend": "grouped"},
-        {"sampling": {"npu_graph": True, "max_blocks": 2}, "attention_backend": "npu_tnd", "dtype": "float32"},
+        {"sampling": {"npu_graph": True, "max_blocks": 2}, "attention_backend": "npu_tnd"},
+        {"sampling": {"npu_graph": True, "max_blocks": 2}, "attention_backend": "grouped", "device": "npu:0"},
+        {
+            "sampling": {"npu_graph": True, "max_blocks": 2},
+            "attention_backend": "npu_tnd",
+            "dtype": "float32",
+            "device": "npu:0",
+        },
     ],
 )
 def test_invalid_policy_graph_rejected_before_loading(options):
