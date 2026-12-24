@@ -1225,7 +1225,7 @@ def test_piper_handoff_blend_steps_config_and_disable(tmp_path):
     assert blended[0, 0] == 0.0 and blended[8, 0] == 1.0
 
 
-def test_piper_rtc_rejects_smoother_with_dual_joint_and_eef_prefix():
+def test_piper_rtc_allows_smoother_with_dual_joint_and_eef_prefix():
     from tasks.client_server.client.piper.protocol import CosmosProtocol, _build_rtc_prefix
 
     client = SimpleNamespace(
@@ -1240,9 +1240,12 @@ def test_piper_rtc_rejects_smoother_with_dual_joint_and_eef_prefix():
         )
     )
     cfg = SimpleNamespace(model_fps=30.0, control_mode="movejs", smooth_method="spline")
-    with pytest.raises(ValueError, match="EEF"):
-        CosmosProtocol(client, cfg)
+    protocol = CosmosProtocol(client, cfg)
+    assert protocol.rtc_enabled and protocol.rtc_action_prefix
 
-    result = dict(action=dict(joint=np.zeros((32, 14)), eef=np.zeros((32, 16))))
-    with pytest.raises(ValueError, match="EEF"):
-        _build_rtc_prefix(result, np.zeros((32, 14)), np.arange(32), 16, 8, smoother=object())
+    raw_eef = np.arange(32 * 16, dtype=np.float64).reshape(32, 16)
+    smoothed_joint = np.ones((32, 14), dtype=np.float64) * 3.0
+    result = dict(action=dict(joint=np.zeros((32, 14)), eef=raw_eef))
+    prefix = _build_rtc_prefix(result, smoothed_joint, np.arange(32), 16, 8, smoother=object())
+    np.testing.assert_array_equal(prefix["joint"], smoothed_joint[16:24])
+    np.testing.assert_array_equal(prefix["eef"], raw_eef[16:24])

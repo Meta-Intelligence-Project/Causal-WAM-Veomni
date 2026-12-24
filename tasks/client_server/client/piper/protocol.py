@@ -48,11 +48,6 @@ def _build_rtc_prefix(result, actions, mapping, rtc_stride, rtc_delay, smoother)
         if val is not None
     }
     if smoother is not None and "joint" in prefix:
-        if "eef" in prefix:
-            raise ValueError(
-                "RTC with joint smoothing and action_prefix is unsupported when server also requires EEF actions; "
-                "set smooth_method='none'"
-            )
         prefix["joint"] = actions[mapping[rtc_stride : rtc_stride + rtc_delay]]
     return prefix
 
@@ -250,15 +245,6 @@ class CosmosProtocol:
                 raise ValueError("rtc_delay must not exceed actions_per_block / 2")
             if self.block % 2 or cfg.control_mode == "eef":
                 raise ValueError("RTC requires an even horizon and joint controls")
-            if (
-                self.rtc_action_prefix
-                and getattr(cfg, "smooth_method", "none") != "none"
-                and "eef" in (meta.get("available_control_modes") or ())
-            ):
-                raise ValueError(
-                    "RTC with joint smoothing and action_prefix is unsupported when server also requires EEF actions; "
-                    "set smooth_method='none'"
-                )
             if (
                 getattr(cfg, "save_prediction_video", False)
                 and meta.get("rtc_prediction_video") != "per_request_on_disconnect"

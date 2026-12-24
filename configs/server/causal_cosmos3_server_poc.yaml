@@ -1,6 +1,4 @@
-# 4-step ODE distilled policy server config.
-# Residual reuse is disabled; fixed_step_sampler_config is loaded automatically from
-# the distilled checkpoint's config.json (or can be overridden here).
+# 10-step non-distilled policy server config (no residual reuse).
 device: cuda:0
 task: policy
 max_blocks: 4  # Match training candidates.max_blocks; 4 x 32 = 128 executed steps per segment.
@@ -13,7 +11,7 @@ ops_implementation:
   rms_norm_implementation: eager
 tokenizer: /home/agilex/models/causal-cosmos/ckpts/shared_assets/Cosmos3-Edge/text_tokenizer
 vae: pretrains/Wan2.2-TI2V-5B-Diffusers/vae
-statistics: ckpts/1230poc_4step_from_step2847/stats.json
+statistics: ckpts/posttrain_1230poc_action_prefix_1222/stats.json
 fps: 30.0
 base_fps: 24.0
 temporal_modality_margin: 15000
@@ -45,17 +43,17 @@ source:
 sampling:
   observation_mode: streaming
   kv_cache: true
-  steps: 4
-  residual_reuse_full_steps: null  # Disabled for 4-step distilled inference.
+  steps: 10
+  residual_reuse_full_steps: null  # Disabled per user request (full 10-step denoising).
   shift: 5.0
   guidance: 1.0
   guidance_interval: null
   normalize_cfg: false
-  fixed_step_sampler_config: null  # Inherited from distilled checkpoint config.json.
+  fixed_step_sampler_config: null  # Non-distilled checkpoint uses standard UniPC sampler.
   seed: 42
   negative_prompt: ''
 async_infer:
   rtc_enabled: true  # Set true for Piper async RTC (supports joint smoothers such as spline).
-  rtc_delay: 8  # Old-plan action steps executed after submitting the next request.
+  rtc_delay: 14  # 10-step full denoising with rtc_history_blocks=3; 14 steps @ 30 Hz gives ~500 ms overlap window.
   rtc_action_prefix: true  # Condition each prefetched RTC forecast on the d upcoming old-plan actions.
-  rtc_history_blocks: 2  # Retain up to 2 historical visual blocks via dual-parity streaming KV (0 = stateless current_frame).
+  rtc_history_blocks: 3  # Retain up to 3 historical visual blocks (+1 current = 4 blocks, matching max_blocks=4).
