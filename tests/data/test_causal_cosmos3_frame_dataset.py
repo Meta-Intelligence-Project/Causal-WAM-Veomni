@@ -22,6 +22,7 @@ from veomni.data.causal_cosmos3 import (
     ActionFrameDataset,
     ActionProcessor,
     CandidateConfig,
+    EgoSuiteFrameDataset,
     FrameCandidateConfig,
     FrameLabelConfig,
     LeRobotFrameDataset,
@@ -30,6 +31,7 @@ from veomni.data.causal_cosmos3 import (
     build_dataset,
     iter_frame_samples,
 )
+from veomni.data.causal_cosmos3.datasets.frame_dataset import NoValidSampleError
 from veomni.data.causal_cosmos3.datasets.pipeline import (
     FrameEpochSampler,
     build_fixed_sample_dataloader,
@@ -841,6 +843,204 @@ def action_dataset(root, **kwargs):
         | kwargs
     )
     return ActionFrameDataset(root, **options)
+
+
+def egosuite_config(root, bad_frames):
+    column = "annotation.bad_frame.pose_hand"
+    info_path = root / "meta/info.json"
+    info = json.loads(info_path.read_text())
+    info["features"][column] = dict(dtype="bool", shape=[1])
+    info_path.write_text(json.dumps(info))
+    path = root / "data/chunk-000/file-000.parquet"
+    table = pq.read_table(path)
+    flags = np.zeros(len(table), dtype=bool)
+    flags[bad_frames] = True
+    pq.write_table(table.append_column(column, pa.array(flags)), path, row_group_size=13)
+    cfg = config(root)
+    cfg.update(stage="action", sample=dict(full_history=True, subtask_mode="task"))
+    cfg["sources"][0].update(dataset_type="egosuite", statistics=block_statistics())
+    return cfg
+
+
+def test_egosuite_checks_actual_window_before_video_and_replays_retries(long_root, monkeypatch):
+    import veomni.data.causal_cosmos3.datasets.pipeline as pipeline
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+
+    monkeypatch.setattr(pipeline, "get_parallel_state", lambda: SimpleNamespace(sp_size=1, dp_rank=-1))
+    cfg = egosuite_config(long_root, [32, 65])
+    cfg["sources"][0].update(episodes=[7], read=dict(video=True))
+    ds = dataset_subsets(build_dataset(cfg, tokenize))[0]
+    assert isinstance(ds, EgoSuiteFrameDataset)
+    assert ds.rank == 0
+    decoded = []
+    reads = []
+    original = reader.read_rows
+
+    def read(path, start, stop, columns):
+        reads.append(columns)
+        return original(path, start, stop, columns)
+
+    def decode(path, queries, output, **kwargs):
+        decoded.append(queries.copy())
+        output[:] = 0
+
+    monkeypatch.setattr(reader, "read_rows", read)
+    monkeypatch.setattr(reader, "decode_into", decode)
+    # 32 is the endpoint of the first block. 65 is not a sampled video frame.
+    for index in (0, 1, 2):
+        with pytest.raises(EmptyTemporalSampleError, match="pose_hand"):
+            ds.make_sample(index)
+    assert not decoded and len(reads) == 3
+    assert all(columns.count(ds.bad_frame_column) == 1 for columns in reads)
+    # Frame 65 is in the probe for anchor 96, outside its final [96, 128] window.
+    assert ds.make_sample(3)["candidate_index"] == 3
+    before = ds.state_dict()
+    sample = ds[0]
+    assert sample["candidate_index"] in (3, 4)
+    assert len(decoded) == 2 and ds.state_dict() != before
+    ds.load_state_dict(before)
+    assert ds[0]["candidate_index"] == sample["candidate_index"]
+
+
+def test_egosuite_split_and_validation_screen_without_replacement(long_root):
+    cfg = egosuite_config(long_root, [32, 65])
+    cfg["validation"] = dict(split_ratio=0.5)
+    train, validation, _ = split_dataset_config(cfg)
+    for part in (train, validation):
+        subset = dataset_subsets(build_dataset(part, tokenize))[0]
+        assert isinstance(subset, EgoSuiteFrameDataset)
+    built = build_dataset(cfg, tokenize)
+    ds = dataset_subsets(built)[0]
+    indices = build_validation_indices(built)
+    assert [index for _, index in indices] == [3, 4, 5, 6]
+    assert len(list(iter_validation_batches(built, indices=indices))) == 4
+    assert ds.state_dict() == {"rng": None}
+    cfg["sources"][0].pop("dataset_type")
+    ordinary = build_dataset(cfg, tokenize)
+    assert len(build_validation_indices(ordinary)) == 7
+    assert ordinary[0]["candidate_index"] == 0
+
+
+def test_egosuite_exhausted_root_only_retries_within_source(long_root, tmp_path_factory, monkeypatch):
+    import shutil
+
+    other = tmp_path_factory.mktemp("ego-clean")
+    shutil.copytree(long_root, other, dirs_exist_ok=True)
+    cfg = egosuite_config(long_root, slice(None))
+    egosuite_config(other, [])
+    broken = build_dataset(cfg, tokenize)
+    with pytest.raises(RuntimeError, match="No valid sample after trying 7 candidates"):
+        broken[0]
+    with pytest.raises(ValueError, match="at least one legal window"):
+        build_validation_indices(broken)
+    cfg["sources"][0]["roots"].append(str(other))
+    dataset = build_dataset(cfg, tokenize)
+    assert dataset[0]["subset"] == str(other)
+    assert all(ds.root == str(other) for ds, _ in build_validation_indices(dataset))
+    monkeypatch.setattr("veomni.data.dataset.get_parallel_state", lambda: SimpleNamespace(dp_size=1, dp_rank=0))
+    cfg["sampling"] = "source_weighted"
+    weighted = build_dataset(cfg, tokenize)
+    assert all(sample["subset"] == str(other) for sample in islice(weighted, 8))
+
+
+@pytest.mark.parametrize("stage", ["action", "video"])
+@pytest.mark.parametrize("sampling", ["sample_uniform", "source_weighted"])
+def test_frame_source_retries_within_source_and_replays(long_root, tmp_path_factory, monkeypatch, stage, sampling):
+    import shutil
+
+    monkeypatch.setattr("veomni.data.dataset.get_parallel_state", lambda: SimpleNamespace(dp_size=1, dp_rank=0))
+    other = shutil.copytree(long_root, tmp_path_factory.mktemp("frame-source") / "other")
+    cfg = config(long_root)
+    cfg.update(stage=stage, sampling=sampling)
+    source = cfg["sources"][0]
+    if stage == "action":
+        source["statistics"] = block_statistics()
+    source["roots"].append(str(other))
+    cfg["sources"].append(source | dict(name="outside", roots=[str(long_root)], weight=0))
+    dataset = build_dataset(cfg, tokenize)
+    first, second, outside = dataset_subsets(dataset)
+
+    def reject(index):
+        raise EmptyTemporalSampleError
+
+    def sample():
+        return dataset[0] if sampling == "sample_uniform" else next(iter(dataset))
+
+    monkeypatch.setattr(first, "make_sample", reject)
+    before = copy.deepcopy(dataset.state_dict())
+    result = sample()
+    assert result["subset"] == str(other)
+    dataset.load_state_dict(before)
+    assert sample()["candidate_index"] == result["candidate_index"]
+    monkeypatch.setattr(second, "make_sample", reject)
+    with pytest.raises(NoValidSampleError):
+        sample()
+    assert outside.state_dict()["rng"] is None
+
+
+def test_frame_source_limits_retries_to_four_distinct_roots(long_root, tmp_path_factory, monkeypatch):
+    import shutil
+
+    tmp_path = tmp_path_factory.mktemp("frame-source")
+
+    cfg = config(long_root)
+    cfg["candidates"]["anchor_stride"] = 1
+    cfg["sources"][0]["roots"].extend(str(shutil.copytree(long_root, tmp_path / str(i))) for i in range(4))
+    dataset = build_dataset(cfg, tokenize)
+    attempts = []
+
+    def reject(self, index):
+        attempts.append((self.root, index))
+        raise EmptyTemporalSampleError
+
+    monkeypatch.setattr(VideoFrameDataset, "make_sample", reject)
+    with pytest.raises(NoValidSampleError) as exc:
+        dataset[-1]
+    assert attempts[0] == (str(tmp_path / "3"), len(dataset_subsets(dataset)[-1]) - 1)
+    assert len(attempts) == len(set(attempts)) == 4 * 32
+    assert len({root for root, _ in attempts}) == 4
+    assert len(exc.value.__notes__) == 3
+
+
+@pytest.mark.parametrize("stage", ["action", "video", "egosuite"])
+def test_frame_dataset_bounds_retries_on_large_bad_root(long_root, monkeypatch, stage):
+    if stage == "egosuite":
+        cfg = egosuite_config(long_root, slice(None))
+        cfg["candidates"]["anchor_stride"] = 1
+        ds = dataset_subsets(build_dataset(cfg, tokenize))[0]
+    else:
+        ds = action_dataset(long_root) if stage == "action" else video_dataset(long_root)
+    assert len(ds) > 32
+    attempts = []
+
+    def reject(index):
+        attempts.append(index)
+        raise EmptyTemporalSampleError
+
+    monkeypatch.setattr(ds, "make_sample", reject)
+    with pytest.raises(RuntimeError, match="No valid sample after trying 32 candidates"):
+        ds[2]
+    assert attempts[0] == 2 and len(attempts) == len(set(attempts)) == 32
+
+
+def test_egosuite_video_ignores_hand_flags_in_training_and_validation(long_root):
+    cfg = egosuite_config(long_root, slice(None))
+    cfg["stage"] = "video"
+    dataset = build_dataset(cfg, tokenize)
+    subset = dataset_subsets(dataset)[0]
+    assert type(subset) is VideoFrameDataset
+    assert EgoSuiteFrameDataset.bad_frame_column not in subset.label_columns
+    assert dataset[0]["candidate_index"] == 0
+    assert len(build_validation_indices(dataset)) == len(dataset)
+
+
+def test_egosuite_only_requires_hand_annotations_for_action(long_root):
+    cfg = config(long_root)
+    cfg["sources"][0].update(dataset_type="egosuite", statistics=block_statistics())
+    assert build_dataset(cfg, tokenize)[0]["mode"] == "video"
+    cfg["stage"] = "action"
+    with pytest.raises(ValueError, match="annotation.bad_frame.pose_hand"):
+        build_dataset(cfg, tokenize)
 
 
 @pytest.mark.parametrize("max_blocks,stride", [(1, 1), (2, 5), (4, 1)])
@@ -1865,7 +2065,7 @@ def test_raw_task_bounds_window_independently_of_dense_subtasks(long_root, stage
 
 
 @pytest.mark.parametrize("stage", ["action", "video"])
-def test_invalid_anchor_getitem_tries_following_candidate(long_root, monkeypatch, stage):
+def test_invalid_anchor_getitem_random_retry_is_replayable(long_root, monkeypatch, stage):
     options = dict(episodes=[99], candidates=FrameCandidateConfig(max_blocks=1), seed=73, full_history=True)
     constructor = action_dataset if stage == "action" else video_dataset
     if stage == "video":
@@ -1881,10 +2081,16 @@ def test_invalid_anchor_getitem_tries_following_candidate(long_root, monkeypatch
         return make_sample(index, **kwargs)
 
     monkeypatch.setattr(ds, "make_sample", read)
+    before = ds.state_dict()
     sample = ds[19]
-    assert calls == list(range(19, 33))
-    assert sample["candidate_index"] == 32 and sample["video_valid_steps"].all()
-    assert ds.state_dict() == {"rng": None}
+    assert calls[0] == 19 and calls[1] != 20
+    assert sample["candidate_index"] == calls[-1] and sample["video_valid_steps"].all()
+    assert ds.state_dict() != before
+    expected = calls.copy()
+    calls.clear()
+    ds.load_state_dict(before)
+    assert ds[19]["candidate_index"] == sample["candidate_index"]
+    assert calls == expected
 
 
 @pytest.mark.parametrize("error_type", [OSError, ValueError])
@@ -2087,7 +2293,10 @@ def test_fixed_epoch_skips_bad_anchors_and_preserves_dp_steps(long_root, monkeyp
                 for sample in pack["samples"]:
                     rank_resolved.append(sample["candidate_index"])
                     assert sample["action_valid_steps"].all()
-        assert rank_resolved == [32 if 19 <= index < 32 else index for index in rank_requests]
+        for index, actual in zip(rank_requests, rank_resolved, strict=True):
+            assert not 19 <= actual < 32
+            if not 19 <= index < 32:
+                assert actual == index
         requested.extend(rank_requests)
         resolved.extend(rank_resolved)
     assert set(requested) == set(range(51)) and len(requested) == len(resolved) == 56
@@ -2180,7 +2389,7 @@ def test_frame_real_camera_error_has_context_and_training_advances(long_root, mo
 
     monkeypatch.setattr(reader, "decode_into", fail_once)
     sample = ds[64]
-    assert sample["candidate_index"] == 65 and len(calls) == 2
+    assert sample["candidate_index"] != 64 and len(calls) == 2
     assert sample["video"][:, :, :256].eq(80).all()
     assert sample["video"][:, :, 256:].eq(0).all()
 
@@ -2436,7 +2645,7 @@ def test_validation_episode_read_errors_propagate(long_root, monkeypatch):
         build_validation_indices(ds)
 
 
-@pytest.mark.parametrize("failures", [1, 1500])
+@pytest.mark.parametrize("failures", [1, 31])
 def test_frame_getitem_silently_skips_empty_candidates(long_root, monkeypatch, caplog, failures):
     import veomni.data.causal_cosmos3.datasets.frame_dataset as frame_dataset
 
@@ -2449,17 +2658,17 @@ def test_frame_getitem_silently_skips_empty_candidates(long_root, monkeypatch, c
 
     def make_sample(index):
         attempts.append(index)
-        if index < failures:
+        if len(attempts) <= failures:
             raise EmptyTemporalSampleError("No complete video block")
         return sample
 
     monkeypatch.setattr(ds, "make_sample", make_sample)
     assert ds[0] is sample
-    assert attempts == list(range(failures + 1))
+    assert attempts[0] == 0 and sorted(attempts) == list(range(failures + 1))
     assert not caplog.records
 
 
-def test_frame_getitem_logs_other_errors_and_wraps(long_root, monkeypatch, caplog):
+def test_frame_getitem_logs_other_errors_and_resamples(long_root, monkeypatch, caplog):
     import veomni.data.causal_cosmos3.datasets.frame_dataset as frame_dataset
 
     ds = action_dataset(long_root)
@@ -2477,7 +2686,7 @@ def test_frame_getitem_logs_other_errors_and_wraps(long_root, monkeypatch, caplo
 
     monkeypatch.setattr(ds, "make_sample", make_sample)
     assert ds[last] is sample
-    assert attempts == [last, 0]
+    assert len(attempts) == 2 and attempts[0] == last and 0 <= attempts[1] < last
     for value in (
         str(ds.root),
         f"episode={ds.episodes['episode_index'][row]}",
@@ -2489,10 +2698,13 @@ def test_frame_getitem_logs_other_errors_and_wraps(long_root, monkeypatch, caplo
 
 
 @pytest.mark.parametrize("error_type", [EmptyTemporalSampleError, ValueError])
-def test_frame_getitem_stops_after_all_candidates_fail(long_root, monkeypatch, caplog, error_type):
+@pytest.mark.parametrize("count", [1, 7, 32, 33, 1501])
+def test_frame_getitem_stops_after_all_candidates_fail(long_root, monkeypatch, caplog, error_type, count):
     import veomni.data.causal_cosmos3.datasets.frame_dataset as frame_dataset
 
     ds = action_dataset(long_root)
+    monkeypatch.setattr(type(ds), "__len__", lambda self: count)
+    monkeypatch.setattr(ds, "locate", lambda index: (0, index))
     monkeypatch.setattr(frame_dataset.logger, "handlers", [caplog.handler])
     attempts = []
 
@@ -2503,7 +2715,9 @@ def test_frame_getitem_stops_after_all_candidates_fail(long_root, monkeypatch, c
     monkeypatch.setattr(ds, "make_sample", make_sample)
     with pytest.raises(RuntimeError, match="No valid sample") as error:
         ds[5]
-    assert attempts == list(range(5, len(ds))) + list(range(5))
+    assert attempts[0] == 5 % count
+    assert len(attempts) == len(set(attempts)) == min(count, 32)
+    assert all(0 <= i < count for i in attempts)
     assert str(ds.root) in str(error.value)
     if error_type is EmptyTemporalSampleError:
         assert not caplog.records

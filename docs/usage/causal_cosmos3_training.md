@@ -37,9 +37,22 @@ prompts are unchanged. `ego_view` remains an explicit single-camera choice;
 
 A non-null camera must exist and have video dtype. A missing or corrupt video
 file is a read error, not an empty slot. `CameraReadError` includes data path,
-episode, window start, camera and video path. Existing sample failure handling
-is preserved: frame training advances to the next candidate, legacy training
-returns an empty sample; direct reads and frame validation propagate errors.
+episode, window start, camera and video path. Legacy training returns an empty
+sample on a camera read error.
+
+For EgoSuite action training with `frame_anchor`, set `dataset_type: egosuite`
+alongside `roots` in each [source](../../configs/data/pretraining/sources/egosuite.yaml).
+Training and validation reject the entire window if any observation, including
+the endpoint and frames between video samples, has `annotation.bad_frame.pose_hand`
+set to true. Video-only training and validation ignore this annotation.
+Use separate sources for Body and non-Body if they have separate statistics.
+
+Frame training tries up to 32 distinct anchors per root, including the original
+request. If these fail, a multi-root source tries up to three other roots
+chosen uniformly without replacement within that source. A single-root source
+has no fallback root. Exhausting the selected candidates raises
+`NoValidSampleError` even if an untried window would have worked.
+Direct reads and frame validation do not retry.
 
 Video decoding defaults to one decoder thread per DataLoader worker to limit
 decoder memory residency. Override it with `sources[].read.decode_threads` in
@@ -768,7 +781,7 @@ still raises an error; missing payload files are not covered by this filtering.
 A source containing JSON manifests must omit both `episodes` and `read.episodes`
 to avoid competing selections. Directory-only sources retain both existing
 episode-selection forms. When automatic validation is enabled, the shared
-[`resolve_source_roots`](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L134)
+[`resolve_source_roots`](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L140)
 expands the manifests before splitting. Train and validation configurations
 then contain concrete directories and their respective episode lists, so dataset
 construction does not reread the original manifest. Across training restarts,
@@ -901,10 +914,11 @@ from the assembled dataset configuration. Without `validation.split_ratio`,
 `validation_dataset` and `validation_config` are `None`.
 
 Frame candidates also use this evaluator. With `candidates.mode: frame_anchor`,
-set `sample.full_history: true`. Validation calls the frame Dataset's
-`make_sample()` with a fixed mode, retaining its anchor task/subtask text,
-block padding and final latent-frame history. It reads each sample once and
-uses no history RNG. When `sample.mode` is omitted, the evaluator uses the
+set `sample.full_history: true`. Before DP sharding, each rank screens the
+held-out anchors once with [validate_candidate](../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L321).
+The evaluator caches the valid indices and calls `make_sample()` for each
+assigned index with a fixed mode and full history. This preserves the selected
+blocks and caption without consuming training RNG. When `sample.mode` is omitted, the evaluator uses the
 constructed Dataset's default (`policy` for frame Action, `joint` for old Action).
 Frame records contain `anchor/past/future/video_stride`
 and effective lengths; they omit `history_seed`. Time/video/action noise seeds,
@@ -912,7 +926,7 @@ singleton packs and equal DP rounds use the existing protocol. Frame read errors
 propagate through the evaluator's cross-rank error synchronization. The old
 window Dataset behavior described below retains its existing records and seeds.
 
-Every candidate of each held-out episode is retained. Global and source-level
+For legacy window datasets, every candidate of each held-out episode is retained. Global and source-level
 `candidates` settings are shared with training: `frame_window` uses the same
 window size and start stride, and `segmented` uses the same subtask boundaries,
 overlap, fallback and tail padding. Each subtask keeps its own start, valid

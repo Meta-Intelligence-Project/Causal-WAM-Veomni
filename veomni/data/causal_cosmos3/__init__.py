@@ -2,6 +2,7 @@
 
 from .datasets.config import load_dataset_config
 from .datasets.dataset import ActionDataset, CandidateConfig, LeRobotDataset, VideoDataset
+from .datasets.egosuite_dataset import EgoSuiteFrameDataset
 from .datasets.frame_dataset import (
     ActionFrameDataset,
     FrameCandidateConfig,
@@ -35,6 +36,7 @@ __all__ = [
     "ActionTemplate55",
     "Camera",
     "CandidateConfig",
+    "EgoSuiteFrameDataset",
     "FrameCandidateConfig",
     "FrameLabelConfig",
     "FrameWindow",

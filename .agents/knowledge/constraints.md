@@ -324,8 +324,14 @@ Core files:
   existing per-block action encoding/statistics; reject current_frame statistics.
 - Frame read_sample/make_sample read the specified candidate without random
   resampling. Dataset[index] silently skips EmptyTemporalSampleError and logs other
-  failures before advancing. Retry iteratively for at most one full dataset pass;
-  raise RuntimeError if no candidate succeeds.
+  failures before resampling. Try at most 32 distinct candidates per root,
+  including the initial candidate. Choose alternatives uniformly without
+  replacement. Multi-root frame sources can retry up to three other distinct
+  roots within the same source. Raise NoValidSampleError (a RuntimeError)
+  when attempts run out, even if some candidates remain untried.
+  EgoSuite frame action training and validation reject a window if any
+  observation in the resolved interval, including the endpoint, has
+  `annotation.bad_frame.pose_hand` set. Video-only sources ignore this flag.
   Trainer retains its restart-data checkpoint policy. Frame model validation
   requires full_history=True. Before DP sharding, screen frame anchors once with
   validate_candidate, sharing training's probe, block sampler, timestamp/mask and

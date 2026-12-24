@@ -1,6 +1,7 @@
 # EgoSuite 单视角数据；statistics 占位路径在正式训练前替换。
 sources:
   - name: egosuite
+    dataset_type: egosuite
     roots:
       - /mnt/obs/egodata/egosuite_processed/v0/standard/*
     statistics: /path/to/egosuite_statistics.json

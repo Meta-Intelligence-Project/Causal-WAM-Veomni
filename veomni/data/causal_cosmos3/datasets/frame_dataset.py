@@ -5,6 +5,7 @@ import copy
 import json
 import logging
 from abc import ABC, abstractmethod
+from bisect import bisect_right
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -29,10 +30,40 @@ from ..readers.lerobot import (
 from ..transforms.color_jitter import ColorJitterConfig, jitter_video
 from ..transforms.layout import VIEW_ROLES, camera_layout, format_prompt, resolve_camera_roles, view_description
 from ..transforms.processing import Geometry, num_valid_video_latents, video_token_layout
-from .dataset import MODES
+from .dataset import MODES, StatefulConcatDataset
 
 
 logger = logging.getLogger(__name__)
+_MAX_ROOTS_PER_SAMPLE = 4
+_MAX_ATTEMPTS_PER_ROOT = 32  # Includes the sampler's original candidate.
+
+
+class NoValidSampleError(RuntimeError):
+    """Training exhausted the candidate attempts for one root."""
+
+
+def iter_alternatives(rng, count, excluded, limit):
+    """Sample without replacement, skipping the original index."""
+    for i in rng.choice(count - 1, size=min(count - 1, limit), replace=False):
+        yield int(i if i < excluded else i + 1)
+
+
+class FrameSource(StatefulConcatDataset):
+    """Keep training retries inside this source when a root has no usable sample."""
+
+    def __getitem__(self, index):
+        try:
+            return super().__getitem__(index)
+        except NoValidSampleError as error:
+            slot = bisect_right(self.cumulative_sizes, index % len(self))
+            rng = self.datasets[slot]._get_rng()
+            for other in iter_alternatives(rng, len(self.datasets), slot, _MAX_ROOTS_PER_SAMPLE - 1):
+                dataset = self.datasets[other]
+                try:
+                    return dataset[int(rng.integers(len(dataset)))]
+                except NoValidSampleError:
+                    error.add_note(f"Also exhausted root={dataset.root}")
+            raise
 
 
 @dataclass(frozen=True)
@@ -177,6 +208,7 @@ class LeRobotFrameDataset(Dataset, ABC):
         if subtask == "auto":
             subtask = next((name for name in ("subtask_index", "subtask_id") if name in self.info["features"]), None)
         self.subtask_column = subtask
+        self.label_columns = [self.labels.task_column] + ([subtask] if subtask else [])
         self.task_texts = self._load_texts("task")
         self.subtask_texts = self._load_texts("subtask") if subtask is not None else {}
 
@@ -275,9 +307,7 @@ class LeRobotFrameDataset(Dataset, ABC):
     def read_validation_episode(self, index):
         """Read this candidate's allowed episode range once; the worker owns and releases the arrays."""
         window = self.plan_read_window(index)
-        columns = ["timestamp", self.labels.task_column]
-        if self.subtask_column is not None:
-            columns.append(self.subtask_column)
+        columns = ["timestamp", *self.label_columns]
         if window.columns is not None:
             c = window.columns
             columns += [c.state, c.target, c.state_mask, c.target_mask]
@@ -285,17 +315,20 @@ class LeRobotFrameDataset(Dataset, ABC):
             window.data_path, window.row_start + window.window_start, window.row_start + window.window_stop, columns
         )
 
+    def _check_window_labels(self, labels, window_slice):
+        """Optional source checks on the resolved observation interval, including its endpoint."""
+
     def validate_candidate(self, index, episode_data):
         """Check one anchor against its episode arrays without constructing a sample."""
-        label_columns = [self.labels.task_column] + ([self.subtask_column] if self.subtask_column else [])
         window, values, start = validate_frame_window(
             self.plan_read_window(index),
             episode_data,
-            label_columns=label_columns,
+            label_columns=self.label_columns,
             subtask_column=None,
             tolerance_s=self.tolerance_s,
         )
         lo, hi = window.anchor - window.past - start, window.anchor + window.future + 1 - start
+        self._check_window_labels(values, slice(lo, hi))
         self._validate_label_ids(
             values[self.labels.task_column][window.anchor - start],
             values[self.subtask_column][lo:hi] if self.subtask_column is not None else None,
@@ -354,10 +387,9 @@ class LeRobotFrameDataset(Dataset, ABC):
     def read_sample(self, index, *, video=None):
         """Read labels and payloads once, then select caption from the actual video window."""
         window = self.plan_read_window(index)
-        label_columns = [self.labels.task_column] + ([self.subtask_column] if self.subtask_column else [])
         sample = read_frame_window(
             window,
-            label_columns=label_columns,
+            label_columns=self.label_columns,
             subtask_column=None,
             video=self.video if video is None else video,
             decode_threads=self.decode_threads,
@@ -367,6 +399,7 @@ class LeRobotFrameDataset(Dataset, ABC):
         window = sample["window"]
         presence = tuple(camera.key is not None for camera in window.cameras)
         frame_labels = sample.pop("frame_labels")
+        self._check_window_labels(frame_labels, slice(None))
         task_id = sample["anchor_labels"][self.labels.task_column]
         # 未使用或没有 subtask 时，明确传入 None。
         subtask_ids = frame_labels[self.subtask_column] if self.subtask_column is not None else None
@@ -435,8 +468,11 @@ class LeRobotFrameDataset(Dataset, ABC):
 
     def __getitem__(self, index):
         length = len(self)
-        for _ in range(length):
-            index %= length
+        index %= length
+        alternatives = None
+        attempts = 0
+        while index is not None:
+            attempts += 1
             row, anchor = self.locate(index)
             episode = int(self.episodes["episode_index"][row])
             try:
@@ -450,8 +486,13 @@ class LeRobotFrameDataset(Dataset, ABC):
             except Exception as error:
                 error.add_note(f"source={self.source} root={self.root} episode={episode} t={anchor} index={index}")
                 logger.warning("读取样本失败，尝试下一条", exc_info=True)
-            index += 1
-        raise RuntimeError(f"No valid sample after trying {length} candidates: source={self.source} root={self.root}")
+            # 相邻窗口高度重叠，首次失败后才随机、不放回地选取其他起点。
+            if alternatives is None:
+                alternatives = iter_alternatives(self._get_rng(), length, index, _MAX_ATTEMPTS_PER_ROOT - 1)
+            index = next(alternatives, None)
+        raise NoValidSampleError(
+            f"No valid sample after trying {attempts} candidates: source={self.source} root={self.root}"
+        )
 
     def _get_rng(self):
         if self.rng is None:

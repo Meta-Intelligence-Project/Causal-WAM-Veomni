@@ -76,23 +76,23 @@ Video 子类不读取 action/state；按 `video_stride × temporal_compression �
 | 顺序 | 代码位置 | 关注内容 |
 | --- | --- | --- |
 | 1 | [`tasks/train_causal_cosmos3.py::parse_causal_cosmos3_args`](../../../tasks/train_causal_cosmos3.py#L26) | 组装 recipe 和 source YAML；实验字段进入 `dataset_config`。 |
-| 2 | [`datasets/pipeline.py::build_dataset`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L210) | 根据 stage 和候选模式构造 Action/Video Frame Dataset。 |
-| 3 | [`frame_dataset.py::FrameCandidateConfig / FrameLabelConfig`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L36) | 窗口参数、逐帧标签列与文本表契约。 |
-| 4 | [`LeRobotFrameDataset::_candidate_ranges / locate`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L165) | 候选计数、前缀索引；Action/Video 分别在 `_candidate_ranges` 中提供可用长度。 |
-| 5 | [`LeRobotFrameDataset::plan_read_window / read_sample / _caption`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L218) | 生成读取计划、一次读取 payload、当前 anchor caption。下一步主要修改位置。 |
-| 6 | [`readers/lerobot.py::plan_frame_window / read_frame_window`](../../../veomni/data/causal_cosmos3/readers/lerobot.py#L377) | 有效终点、采样索引、一次 projected read、补齐、mask、标签返回。 |
-| 7 | [`ActionFrameDataset::make_sample`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L507) | 先按 Geometry 读到最终长度，再解码、processor、history/policy、prompt 和 token layout。 |
-| 8 | [`VideoFrameDataset::plan_read_window / make_sample`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L592) | 自动 stride、视频 block 对齐、有效 latent 数与 token layout。 |
+| 2 | [`datasets/pipeline.py::build_dataset`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L229) | 根据 stage 和候选模式构造 Action/Video Frame Dataset。 |
+| 3 | [`frame_dataset.py::FrameCandidateConfig / FrameLabelConfig`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L70) | 窗口参数、逐帧标签列与文本表契约。 |
+| 4 | [`LeRobotFrameDataset::_candidate_counts / locate`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L215) | Action/Video 分别按块长度筛选 episode，基类用候选数前缀和定位起点。 |
+| 5 | [`LeRobotFrameDataset::plan_read_window / read_sample / _caption`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L277) | 生成读取计划，复用同一次读取的数据完成选窗、标记检查与文本选择。 |
+| 6 | [`readers/lerobot.py::plan_frame_window / read_frame_window`](../../../veomni/data/causal_cosmos3/readers/lerobot.py#L474) | 选取完整块，检查末端观测，返回对齐索引、mask 和标签。 |
+| 7 | [`ActionFrameDataset::make_sample`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L620) | 先按 Geometry 读到最终长度，再解码、processor、history/policy、prompt 和 token layout。 |
+| 8 | [`VideoFrameDataset::plan_read_window / make_sample`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L705) | 自动 stride、视频 block 对齐、有效 latent 数与 token layout。 |
 | 9 | [`transforms/processing.py::Geometry / ActionProcessor`](../../../veomni/data/causal_cosmos3/transforms/processing.py#L35) | action/video 时序比例、block state、编码与归一化。 |
-| 10 | [`LeRobotFrameDataset::prepare_sample`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L353) 与 [`format_prompt`](../../../veomni/data/causal_cosmos3/transforms/layout.py#L183) | 使用最终 caption 格式化并 tokenize；文本长度进入真实 token 计数。 |
-| 11 | [`datasets/validation.py::iter_validation_batches`](../../../veomni/data/causal_cosmos3/datasets/validation.py#L76) | frame 验证直接复用 `make_sample`，强制 full history；identity 包含最终 caption。 |
-| 12 | [`datasets/pipeline.py::FrameEpochSampler / build_fixed_sample_dataloader`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L75) 与 [`trainer/causal_cosmos3.py::_build_dataset / _build_dataloader`](../../../veomni/trainer/causal_cosmos3.py#L183) | 固定 B 组包、尾部重复、划分验证集后计算 epoch 步数。caption 改造应复用此链路。 |
+| 10 | [`LeRobotFrameDataset::prepare_sample`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L451) 与 [`format_prompt`](../../../veomni/data/causal_cosmos3/transforms/layout.py#L204) | 使用最终 caption 格式化并 tokenize；文本长度进入真实 token 计数。 |
+| 11 | [`datasets/validation.py::iter_validation_batches`](../../../veomni/data/causal_cosmos3/datasets/validation.py#L159) | frame 验证直接复用 `make_sample`，强制 full history；identity 包含最终 caption。 |
+| 12 | [`datasets/pipeline.py::build_fixed_sample_dataloader`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L81) 与 [`trainer/causal_cosmos3.py::_build_dataset / _build_dataloader`](../../../veomni/trainer/causal_cosmos3.py#L248) | 固定 B 组包、尾部重复、划分验证集后计算 epoch 步数。caption 改造应复用此链路。 |
 
 配置与现有说明：
 
 - [DiT recipe](../../../configs/dit/causal_cosmos3_edge_action_frame.yaml)：`data.stage/geometry/candidates/sample/samples_per_pack` 与训练参数。
 - [source YAML](../../../configs/data/frame_datasets.yaml)：sampling、可选 validation、sources，以及来源相关的 labels/path/statistics 配置。
-- [frame dataset 当前契约](frame_dataset.md)；[整体设计](../../design/lerobot_frame_dataset.md)。这些文档当前描述 anchor 文本，实施后需同步更新。
+- [frame dataset 当前契约](frame_dataset.md)；[整体设计](../../design/lerobot_frame_dataset.md)。
 
 ## 3. SWAM：优先参考的本地代码
 
@@ -334,7 +334,7 @@ SWAM 对无法形成完整、对齐样本的起点抛出 EmptyTemporalSampleErro
 - Action/Video 子类按帧枚举所有足够长 episode 的候选，包含末帧；最小块和 target_offset 的 eligibility 与自动 split 同步。采集上限改为 candidates.max_blocks（默认 4），与 mode/anchor_stride 统一配置和校验；每块跨度由各自 Geometry 推导，不再从 future_frames 换算。旧 frame_window/segmented 配置不变。
 - FrameWindow.block_span 与 max_blocks 标识训练采集计划，past/future 只记录实际窗口跨度。read_frame_window 一次读取有界双向范围中的原始 task、完整 subtask 和 payload，调用已 review 的采集器；返回原始 t、实际 past/future、绝对视频位置及对齐数据，不建立全 episode payload 缓存。
 - read_sample 根据最终视频采样点在连续 subtask 段中的覆盖选择 caption，并列取最早；dense 边界不限制选窗。原始检查与训练统一通过 Action/Video 子类，共用 max_blocks、Geometry 和窗口文本；基类不再直接实例化，也不再提供 past_frames/future_frames 配置。
-- Dataset[index] 当前在读取失败后顺序尝试下一候选，不随机重采样；make_sample/read_sample 仍是指定起点的直接接口。candidate_index 记录实际采用的候选，不保证实际窗口唯一。
+- Dataset[index] 在读取失败后随机、不放回地尝试其他候选，每个 root 含首次读取最多尝试 32 次。用尽后只在同一 source 内换 root，含原始 root 最多尝试 4 个不同的 root。make_sample/read_sample 仍是指定起点的直接接口。candidate_index 记录实际采用的候选，不保证实际窗口唯一。
 - validation 直接调用 make_sample，固定任务模式和完整 history，保持训练 RNG 不变；不随机换起点，也不再记录单独的重采样编号。DP 轮数及末轮 weight 规则复用，读取失败按既有评估错误同步处理。
 - 较短样本仅返回真实完整块，复用可变长度 packing，不新增 SWAM batch 时间长度 padding；保留既有 mask。源数据检查脚本按实际窗口首帧和完整块验证 Parquet/NumPy action 与 PyAV 像素。
 
@@ -349,8 +349,8 @@ SWAM 对无法形成完整、对齐样本的起点抛出 EmptyTemporalSampleErro
 - 本地 4 个数据集、102 个 episode，在相同 geometry 和 subtask 连续段输入下，对照原始 SWAM 采集函数及 resolver：104,934 个有效窗口、3,147 个跨 subtask 窗口，索引和 caption 均无差异。SWAM 的标注质量过滤、可选文本拼接和 episode 粒度分支不在等价性结论内。
 - 保存 8 条经过真实 Dataset、Cosmos tokenizer 和原生 DataLoader/Collator 的样本、prompt、张量及白底预览；原始视频张量共 224 帧、324 张相机帧，经独立解码逐像素核验，最大误差为 0。产物位于仓库外 `/mnt/sfs_turbo/zheng/Veomni-Wam/artifacts/subtask-swam-review-20261126/`。未运行真实 VAE 或模型训练。
 - CPU 数据回归为 509 passed、4 xfailed、1 failed；唯一失败是旧 pipeline 的日志重复计数断言，已在未修改的 HEAD 快照复现。
-- 用户确认保留当前递归顺序跳过逻辑，连续失败达到递归上限后终止属于已接受行为。
-- **已修复验证候选筛选：** 验证器初始化时调用 build_validation_indices，用 read_sample(video=False) 排除无法成块的 anchor，仅保存原始有效索引；按有效数量重新计算轮数后再分片。后续验证复用这份列表，其他读取或标注错误仍传播并同步到各 rank；不重采样、不缓存样本张量。
+- 当时使用递归顺序跳过。当前训练采用第 10 节的有界随机补样。
+- 当时使用 `read_sample(video=False)` 预筛验证候选。现在按 episode 读取所需列，通过 `validate_candidate` 筛选并保存有效索引，详见[模型验证](frame_dataset.md#模型验证)。
 
 ## 12. 最新 caption 规则：按时序拼接 subtask
 

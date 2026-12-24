@@ -24,10 +24,16 @@ from veomni.utils.device import get_device_type
 from ..readers.lerobot import ActionColumns
 from ..transforms.processing import ActionProcessor, Geometry
 from .dataset import ActionDataset, CandidateConfig, StatefulConcatDataset, UniformSource, VideoDataset
-from .frame_dataset import ActionFrameDataset, FrameCandidateConfig, VideoFrameDataset
+from .egosuite_dataset import EgoSuiteFrameDataset
+from .frame_dataset import ActionFrameDataset, FrameCandidateConfig, FrameSource, VideoFrameDataset
 
 
 logger = logging.get_logger(__name__)
+
+ACTION_FRAME_DATASETS = {
+    "action": ActionFrameDataset,
+    "egosuite": EgoSuiteFrameDataset,
+}
 
 
 def token_length(sample):
@@ -237,7 +243,8 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
     parallel = get_parallel_state()
     if parallel.sp_size != 1:
         raise ValueError("The causal Cosmos3 pipeline currently supports DP with SP/CP=1")
-    rank, seed = parallel.dp_rank, config.get("seed", 0)
+    # Standalone dataset inspection has dp_rank=-1. Seed it as the only worker rank.
+    rank, seed = max(0, parallel.dp_rank), config.get("seed", 0)
     sample_options = dict(config.get("sample", {}))
     subtask_mode = sample_options.pop("subtask_mode", "subtask_concat")
     if stage == "action":
@@ -298,7 +305,7 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
                         subset_processors.append(processor)
                         processor = SimpleNamespace(statistics_geometry=processor.statistics_geometry)
                         if isinstance(candidates, FrameCandidateConfig):
-                            dataset_class = ActionFrameDataset
+                            dataset_class = ACTION_FRAME_DATASETS[source.get("dataset_type", "action")]
                             kwargs = dict(
                                 **common,
                                 labels=source.get("labels"),
@@ -335,12 +342,26 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
                         subset.processor = subset_processors[i]
                     subsets.append(subset)
                     progress.update(1)
-            groups.append(StatefulConcatDataset(subsets))
+            concat = (
+                FrameSource
+                if isinstance(candidates, FrameCandidateConfig) and len(subsets) > 1
+                else StatefulConcatDataset
+            )
+            groups.append(concat(subsets))
             names.append(source["name"])
             weights.append(source.get("weight", 1.0))
     mode = config.get("sampling", "sample_uniform")
     if mode == "sample_uniform":
-        dataset = StatefulConcatDataset([subset for group in groups for subset in group.datasets])
+        if len(groups) == 1:
+            return groups[0]
+        # Keep multi-root frame sources intact so retries cannot cross source boundaries.
+        subsets = []
+        for group in groups:
+            if isinstance(group, FrameSource):
+                subsets.append(group)
+            else:
+                subsets.extend(group.datasets)
+        dataset = StatefulConcatDataset(subsets)
     elif mode == "source_weighted":
         if "sampling_groups" in config:
             # Each classification is one weighted source; concatenation gives

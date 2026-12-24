@@ -153,9 +153,16 @@ max_blocks caps total blocks on both sides (default 4), while geometry owns bloc
 span. Source candidates can override the common limit. Raw inspection uses concrete
 Action/Video read_sample with the same block windows and captions as training;
 there are no past_frames/future_frames constructor parameters. Legacy frame_window/segmented
-configurations remain unchanged, including mixed sources. Dataset[index]
-currently advances to the next candidate on failure, without random resampling;
-read_sample/make_sample read only the specified candidate and propagate errors.
+configurations remain unchanged, including mixed sources.
+
+For action `frame_anchor` sources, `datasets/pipeline.py` selects a class from
+`ACTION_FRAME_DATASETS` using `dataset_type` (default `action`). The `egosuite`
+subclass checks `annotation.bad_frame.pose_hand` over the entire resolved
+observation window in training and validation. Video sources ignore this flag.
+Training `dataset[index]` tries up to 32 distinct candidates per root, including
+the original request. For multi-root frame sources, `FrameSource` can try up to
+three other roots from the same source. Both sampling modes preserve that
+boundary. Direct `read_sample` and `make_sample` calls propagate errors.
 Validation builds and caches a deterministic (dataset, original index) list before
 DP sharding. Frame candidates use validate_candidate, sharing the training probe,
 block sampler, timestamp/mask and label-ID checks without assembling tensors or

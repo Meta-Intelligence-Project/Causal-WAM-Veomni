@@ -8,6 +8,8 @@
 | --- | --- |
 | `LeRobotFrameDataset` | 抽象公共基类：元数据、相机、前缀定位、读取计划、窗口 caption、公共逐帧索引、处理后视频解码、history 和 RNG 状态。 |
 | `ActionFrameDataset` | 逐帧 action 候选、双向完整块、policy/history 和最终样本字段。 |
+| `EgoSuiteFrameDataset` | 继承 `ActionFrameDataset`，在训练和验证中按手部姿态标记过滤整个观测窗口。 |
+| `FrameSource` | 将同一 source 下多个帧数据 root 拼接成一个索引空间，负责跨 root 补样。 |
 | `VideoFrameDataset` | 逐帧 video 候选、按 FPS 抽帧、双向完整 latent block、history 和纯视频样本字段。 |
 | `read_frame_window` | 单次投影读取有界双向范围，复用原始 task 标签选块，返回对齐 payload、实际视频索引、逐帧标签及时间戳。 |
 | 现有 `ActionProcessor` / `Geometry` | 每 block 的 state 参考、动作编码、归一化、latent 索引和 token 数。 |
@@ -22,7 +24,9 @@
 2. 移除单 state[t] 动作编码，改为复用现有 block 编码和统计量。
 3. 接入 SWAM 双向完整块采集、逐帧候选；统一提供 task / subtask_concat / subtask_single 三种模式，默认按时序拼接 subtask 文本。
 
-训练 dataloader 已允许 frame_anchor 使用现有动态组包和 collate。Dataset[index] 对无法成块的候选静默跳过，其他读取错误打印后跳过；使用循环顺序尝试下一候选，最多遍历一轮，全部失败时抛出 RuntimeError。full_history=True 的模型验证先用独立 validate_candidate 过滤无法成块的 anchor，与训练共用选窗及数据校验规则；每个 episode 任务一次读取并复用必要列，不构造样本张量或 caption，任务结束释放缓存，仅保存有效索引，再按有效数量计算轮数和分片；每次验证直接调用有效候选的 make_sample，不换起点、不消耗训练 RNG。筛选时，候选校验失败会打印路径、episode、anchor 和原因后跳过；各 rank 仍各自筛选，整段读取失败或全部无效仍同步报错。真实 VAE/完整模型链路及 loss/梯度对照仍需在训练环境验收。
+训练支持动态组包和固定样本数组包。取样失败后，`dataset[index]` 在当前 root 内随机、不放回地补选起点，含首次读取最多尝试 32 次。多 root 的 `FrameSource` 最多再尝试同一 source 内的 3 个其他 root。所有尝试均失败时抛出 `NoValidSampleError`。详见[训练补样与 source 边界](../data/causal_cosmos3/frame_dataset.md#训练补样与-source-边界)。
+
+模型验证要求 `full_history=True`。各 rank 按 episode 预读必要列，用 `validate_candidate` 筛选有效起点并释放预读数据。无法成块和命中坏帧标记的窗口会直接跳过，其他候选校验错误记录后跳过。整段读取失败或整个验证集无有效候选时同步报错。验证器按有效索引分片，后续直接调用 `make_sample`，不补样、不消耗训练 RNG。
 
 ## 采样与标注
 
@@ -42,7 +46,7 @@ read_sample 检查原始 payload，make_sample 继续预处理；两者使用同
 
 ## 验证
 
-数据测试用独立数值预期验证多个 block 的参考状态，并与旧 ActionDataset / VideoDataset 核对相同实际窗口的编码、时间轴、conditioning 和 token 数，并单独验证双向候选、caption、顺序跳过无效起点、验证错误传播及 history RNG 恢复。按帧标签用零 ID、未知 ID、root 内 ID 映射、自定义列名和 JSONL 文本定义分别覆盖。
+数据测试用独立数值预期验证多个 block 的参考状态，并与旧 ActionDataset / VideoDataset 核对相同实际窗口的编码、时间轴、conditioning 和 token 数，并单独验证双向候选、caption、root 内随机重试和同一 source 内跨 root 补样、验证错误传播及 history RNG 恢复。按帧标签用零 ID、未知 ID、root 内 ID 映射、自定义列名和 JSONL 文本定义分别覆盖。
 
 真实数据脚本独立读取 Parquet、用 NumPy 编码每个 block，并用 PyAV 比较视频像素。这些 CPU 检查不替代真实 VAE/完整模型的训练验收。
 
