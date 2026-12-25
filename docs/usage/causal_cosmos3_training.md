@@ -781,7 +781,7 @@ still raises an error; missing payload files are not covered by this filtering.
 A source containing JSON manifests must omit both `episodes` and `read.episodes`
 to avoid competing selections. Directory-only sources retain both existing
 episode-selection forms. When automatic validation is enabled, the shared
-[`resolve_source_roots`](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L140)
+[`resolve_source_roots`](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L149)
 expands the manifests before splitting. Train and validation configurations
 then contain concrete directories and their respective episode lists, so dataset
 construction does not reread the original manifest. Across training restarts,
@@ -921,8 +921,8 @@ assigned index with a fixed mode and full history. This preserves the selected
 blocks and caption without consuming training RNG. When `sample.mode` is omitted, the evaluator uses the
 constructed Dataset's default (`policy` for frame Action, `joint` for old Action).
 Frame records contain `anchor/past/future/video_stride`
-and effective lengths; they omit `history_seed`. Time/video/action noise seeds,
-singleton packs and equal DP rounds use the existing protocol. Frame read errors
+and effective lengths. They omit `history_seed`. Each window retains its own
+time/video/action noise seeds across pack sizes. Frame read errors
 propagate through the evaluator's cross-rank error synchronization. The old
 window Dataset behavior described below retains its existing records and seeds.
 
@@ -956,8 +956,8 @@ pack with `weight=0`, as it does for failed reads. Sample errors are caught
 and logged on every occurrence by `__getitem__`, which validation also calls with
 fixed mode/history. `make_sample` propagates errors directly; memory exhaustion
 also propagates through `__getitem__`. There are no success/failure counters;
-dataset state stores only the RNG state and ignores legacy checkpoint counters. Successful items contain
-a singleton pack:
+dataset state stores only the RNG state and ignores legacy checkpoint counters.
+The inspection iterator yields one window at a time.
 
 ```python
 from veomni.data.causal_cosmos3.datasets.validation import iter_validation_batches
@@ -978,10 +978,9 @@ process, without building or storing a separate full validation plan. Each DP ra
 receives an equal number of rounds for each mode. Repeated legal samples pad the
 final round with `weight=0`; successful non-padding samples have `weight=1`.
 This also handles fewer windows than ranks. Metric consumers must use these
-weights to exclude padding and failed reads. The validation executor must
-synchronize pack availability across DP ranks and skip a round on every rank
-if any pack is empty, before condition processing or model forward. The data
-iterator retains these empty slots so per-rank round counts remain equal.
+weights to exclude padding and failed reads. The validation executor synchronizes
+window availability across DP ranks before packing. The data iterator retains
+these empty slots so per-rank round counts remain equal.
 Creating and consuming the iterator does not draw from default training RNG.
 
 SHA-256-derived seeds fix history and provide independent timestep, video-noise
@@ -1016,12 +1015,31 @@ Each value set to zero disables that trigger. When a step and epoch trigger
 coincide at the same global step, evaluation runs once. Without a held-out
 dataset, the trainer keeps the existing callback and training behavior.
 
-The call sequence is:
+Periodic validation and fixed-pack training share the same
+[loader builder](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L129).
+Each validation pass uses the training
+`data.dataloader` worker count, thread count, prefetch factor, persistent workers,
+pinning and background prefetch settings. Training workers can remain resident
+during validation. The validation loader always preserves order and keeps the
+tail. Each worker prepares one assigned window at a time, so different workers
+can decode windows in the same pack concurrently.
+
+Within each mode, `data.samples_per_pack` sets the per-rank pack size. The
+last pack can be smaller. Gradient accumulation only applies to training.
+With token-budget training, validation uses the same `data.max_seq_len`,
+`data.dyn_bsz_buffer_size` and greedy packing strategy. Each slot uses the
+largest token length across ranks so that all ranks select the same slots
+for each forward. Oversized windows run alone.
+
+Each evaluation follows these steps.
 
 1. `EvaluateCallback.on_step_end()` or `on_epoch_end()` calls the Cosmos3 callback.
-2. `CausalCosmos3Validator.evaluate()` iterates `trainer.base.validation_dataset`
-   through `iter_validation_batches()` with the model's DP rank, size and group.
-3. The existing condition model encodes raw samples. `fixed_validation_inputs()`
+2. [ValidationDataset](../../veomni/data/causal_cosmos3/datasets/validation.py#L160)
+   pads each mode to a multiple of the DP size so all ranks switch modes together.
+   `DistributedSampler(shuffle=False)` assigns indices to ranks. The DataLoader
+   dispatches each rank's indices to its workers and returns windows in order.
+3. The Cosmos3 validator [transfers the current pack](../../veomni/trainer/causal_cosmos3.py#L323)
+   with `non_blocking=True`. The condition model encodes raw samples. `fixed_validation_inputs()`
    generates independent seeded timestep and video-noise streams, plus an action
    stream only for Action. Video does not require an action seed or action fields.
    It then calls the existing `sample_sigmas()` and `prepare()` methods. Time
@@ -1040,16 +1058,20 @@ The per-window loss is the model's weighted `video_loss` for Video, or
 rather than being replaced with zero. FD and ID naturally contribute zero for
 their fully conditioned modality. Completely
 unsupervised windows are excluded. Valid zero-weight padding samples still run
-forward to preserve collective ordering. If any rank reads an empty pack, all
-ranks skip that round before condition/model forward; this also excludes healthy
-peer windows in that round. Condition preparation errors abort evaluation on
-all ranks. A mode with no supervised windows raises an error instead of reporting
-a zero mean.
+forward with their loss masks cleared. Multiplying the model's pack mean by
+the actual pack size recovers the loss sum. Only supervised real windows count
+toward the denominator. Changing pack size can cause small differences in BF16
+loss even with identical per-window noise.
+
+If a legacy read returns an empty sample on any rank, all ranks skip that slot
+and keep other windows in the pack. Condition preparation errors abort evaluation
+on all ranks. A mode with no supervised windows raises an error instead of
+reporting a zero mean.
 
 Metrics use `eval/video` for Video, or `eval/fd`, `eval/id` and `eval/policy`
 for the selected Action modes:
 `loss`, `count`, `unsupervised_count`, `padding_count` and `skipped_count`.
-`skipped_count` counts real windows excluded by synchronized empty-pack skips,
+`skipped_count` counts real windows excluded by synchronized empty-slot skips,
 including healthy peer windows. Rank 0 writes the logger and
 `<checkpoint.output_dir>/validation.jsonl`, with global step, epoch, duration,
 configuration and a `validation_id`. The ID describes configuration, seed version

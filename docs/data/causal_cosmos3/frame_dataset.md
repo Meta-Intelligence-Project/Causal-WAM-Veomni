@@ -47,7 +47,7 @@ cameras:
 
 ### EgoSuite 手部异常帧过滤
 
-在动作训练的 `frame_anchor` 模式下，[`build_dataset`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L229) 通过 [`ACTION_FRAME_DATASETS`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L33) [选择动作帧数据类](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L308)。省略 `dataset_type` 时使用 `action` 对应的 `ActionFrameDataset`，显式填写未注册的类型会触发 `KeyError`。
+在动作训练的 `frame_anchor` 模式下，[`build_dataset`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L238) 通过 [`ACTION_FRAME_DATASETS`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L33) [选择动作帧数据类](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L317)。省略 `dataset_type` 时使用 `action` 对应的 `ActionFrameDataset`，显式填写未注册的类型会触发 `KeyError`。
 
 在 [EgoSuite source](../../../configs/data/pretraining/sources/egosuite.yaml) 的 `roots` 同级设置
 `dataset_type: egosuite`。同一份 source 配置可以用于动作和纯视频训练。
@@ -133,8 +133,8 @@ Action/Video frame 数据类都支持 `color_jitter`，训练配置放在 `data.
 | [`read_frame_window(window, ..., block_size=None)`](../../../veomni/data/causal_cosmos3/readers/lerobot.py#L575) | 由 read_sample 调用。有 block_span 时，一次读取有界范围的标签和 payload，按原始 task 选块并返回实际数据；底层 reader 仍可检查显式 FrameWindow 的边界 mask，不做动作编码。 |
 | [`ActionFrameDataset.make_sample(index, *, mode=None, history=None)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L620) | 产生 block state/action、prompt/token IDs、conditioning、latent 索引和 token 数。由 `dataset[index]`、数据检查与模型验证调用。 |
 | [`VideoFrameDataset.make_sample(index, *, history=None)`](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L714) | 产生纯视频 block 对齐样本、history、首 latent 条件、有效 latent 数及 token 数。由 `dataset[index]`、数据检查与模型验证调用。 |
-| [`build_validation_indices(dataset)`](../../../veomni/data/causal_cosmos3/datasets/validation.py#L106) | 框架提供，在验证器初始化时调用一次；按 source/root 和原始候选顺序返回 (dataset, index) 列表。frame 候选用 validate_candidate(index, episode_data) 筛选，记录并跳过校验失败的候选，整段读取失败仍抛出异常；旧窗口候选直接保留。没有有效候选时抛 ValueError。不保存样本张量。 |
-| [`iter_frame_samples(dataset, rank, world_size, *, raw=False)`](../../../veomni/data/causal_cosmos3/datasets/validation.py#L88) | 有限枚举样本，raw=True 调用 `read_sample`，否则调用 Dataset；用于数据检查，不是模型验证循环。 |
+| [`build_validation_indices(dataset)`](../../../veomni/data/causal_cosmos3/datasets/validation.py#L107) | 框架提供，在验证器初始化时调用一次；按 source/root 和原始候选顺序返回 (dataset, index) 列表。frame 候选用 validate_candidate(index, episode_data) 筛选，记录并跳过校验失败的候选，整段读取失败仍抛出异常；旧窗口候选直接保留。没有有效候选时抛 ValueError。不保存样本张量。 |
+| [`iter_frame_samples(dataset, rank, world_size, *, raw=False)`](../../../veomni/data/causal_cosmos3/datasets/validation.py#L89) | 有限枚举样本，raw=True 调用 `read_sample`，否则调用 Dataset；用于数据检查，不是模型验证循环。 |
 
 相关实现见 [帧数据类](../../../veomni/data/causal_cosmos3/datasets/frame_dataset.py)、[block 编码](../../../veomni/data/causal_cosmos3/transforms/processing.py) 和 [数据枚举](../../../veomni/data/causal_cosmos3/datasets/validation.py)。
 
@@ -148,21 +148,23 @@ Action/Video frame 数据类都支持 `color_jitter`，训练配置放在 `data.
 
 ## 模型验证
 
-[`iter_validation_batches()`](../../../veomni/data/causal_cosmos3/datasets/validation.py#L159) 接受 ActionFrameDataset 和 VideoFrameDataset，要求 sample.full_history=True。自动划分仍以 episode 为单位，验证先筛选 held-out episode 的有效候选，再进行 DP 分片，不受训练 source 权重影响。
+[`iter_validation_batches()`](../../../veomni/data/causal_cosmos3/datasets/validation.py#L262) 接受 ActionFrameDataset 和 VideoFrameDataset，要求 sample.full_history=True。自动划分仍以 episode 为单位，验证先筛选 held-out episode 的有效候选，再进行 DP 分片，不受训练 source 权重影响。
 
 验证器初始化时各 rank 调用 build_validation_indices，按相同顺序扫描 frame 候选，以 episode 为任务分配给最多 8 个 CPU worker。worker 调用独立的 validate_candidate，复用训练的读取范围、task 边界、末端回退、target_offset、时间戳、mask 和标签 ID 检查；不调用 read_sample，不构造 state/action 张量、caption 或样本字典，也不解码视频、不消费 Dataset RNG。无法成块或命中 EgoSuite 手部异常标记的候选直接排除。其他候选校验错误打印 source、root、Parquet 路径、episode、candidate、anchor、异常类型和原因后跳过。episode 整段读取失败或全部候选被过滤时，沿用现有跨 rank 同步报错。旧窗口数据集不进行这次读取筛选。
 
 每个 episode 任务用 read_validation_episode 一次读取可用帧范围内的必要列，逐候选复用 NumPy 切片，结束后释放数组。数据不保存在 Dataset 上，长期只保存数据集引用和原始有效 index。null/ragged 列在读取 episode 时直接报错；时间戳检查整个左右探查范围，mask 检查最终选中的窗口，标签检查锚点 task 和窗口内所有 subtask（含末端观测，允许 -1）。没有分块缓存或预读重试，单个 worker 的数据内存随当前 episode 大小增长。进度条仍按完成的 episode 更新。
 
-CausalCosmos3Validator 缓存这份列表，以有效数量计算 window_count 和每个 mode 的轮数；每次验证共用该列表，不重新筛选。独立调用 iter_validation_batches 时，未提供 indices 才会先构建列表。过滤发生在分片之前，各卡正常验证自己的有效样本，尾部仍沿用重复样本且 weight=0 的补齐规则。
+CausalCosmos3Validator 缓存这份列表，按有效窗口数计算 window_count 和每个 mode 的轮数。每次验证共用该列表，不重新筛选。独立调用 iter_validation_batches 时，未提供 indices 才会先构建列表。过滤发生在分片之前，各卡正常验证自己的有效样本，尾部仍沿用重复样本且 weight=0 的补齐规则。
+
+[ValidationDataset](../../../veomni/data/causal_cosmos3/datasets/validation.py#L160) 按 mode 排列窗口，每个 mode 独立补齐到 DP 卡数的整数倍，使各卡同步切换任务。`DistributedSampler(shuffle=False)` 按卡分配索引，DataLoader 将本卡索引分发给 worker。训练和验证共用 [build_sample_dataloader](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L129) 和训练的 data.dataloader 参数。每个 worker 一次准备一个窗口，主进程按固定顺序接收并组包，始终关闭打乱和丢弃尾批。训练迭代器保持原位置，验证期间两组 worker 可能同时驻留。
 
 随后按以下顺序准备每条数据：
 
 1. 固定当前任务模式，直接调用 frame 子类的 make_sample(index, mode=mode)；video 不传 mode，joint 按 FD、ID、policy 各遍历一次。未显式配置 sample.mode 时，Validator 从实际 Dataset 获取默认 mode，frame action 默认为 policy。
 2. 复用 Dataset 的读取、窗口 caption、block 编码和完整 history。正式准备阶段只读取已分配的有效候选，保留其原始 index，不随机重采样，不初始化或推进训练 Dataset RNG。
 3. 从返回样本生成 record：identity 包含 source/root、episode、candidate_index、caption、anchor、实际 past/future、max_blocks、video_stride 和实际长度。window 保存 Reader 返回的 FrameWindow；history_blocks 直接来自样本。固定完整 history 不生成 history_seed。
-4. 按 identity 和 mode 派生独立的 time/video/action seeds，返回现有 batch/record/weight 协议。每个 pack 包含一个样本；各 DP rank 轮数相同，末轮重复样本的 weight=0。
-5. 交给现有 [CausalCosmos3Validator.evaluate()](../../../veomni/trainer/causal_cosmos3.py#L498) 完成 VAE 编码、固定噪声准备、causal forward 和 loss 汇总。筛选后的 frame 读取或处理异常仍交由现有跨 rank 错误同步，不转换成空样本。预先过滤的 anchor 不进入 loss/count；原有 skipped_count 继续表示运行时整轮跳过的真实候选。
+4. 按 identity 和 mode 派生独立的 time/video/action seeds，返回现有 batch/record/weight 协议。独立检查迭代器每次返回一个窗口。各 DP rank 获得等量窗口，末轮补齐项的 weight=0。
+5. 交给 [CausalCosmos3Validator.evaluate()](../../../veomni/trainer/causal_cosmos3.py#L514) 完成 VAE 编码、固定噪声准备、causal forward 和 loss 汇总。筛选后的 frame 读取或处理异常仍交由现有跨 rank 错误同步，不转换成空样本。预先过滤的 anchor 不进入 loss/count；skipped_count 继续统计因某个 rank 读到空样本而同步跳过的真实窗口，同一批的其他窗口仍参与验证。
 
 例如完整 128 步动作窗口按默认 geometry 产生 33 帧视频、9 个 latent，验证 history_blocks=9。较短窗口的 history 取实际完整块对应的 latent 数。模型输入与训练使用同一 make_sample 路径，旧 Dataset 的验证 identity、history_seed 和噪声 seeds 保持原有规则。
 
@@ -309,16 +311,16 @@ train:
 
 设 B 为每 pack 样本数，D 为 DP rank 数，A 为梯度累积次数。框架的 `global_batch_size=D*A` 仍以 pack 计数；实际每次更新为 `B*D*A` 条样本。`sample_uniform` 按 episode 划分验证集后，N 个训练候选对应 `ceil(N/(B*D*A))` 步。sampler 用 seed+epoch 打乱，先覆盖全部请求候选槽位，再重复当前排列的前缀补齐完整更新；Dataset 跳过无效起点后返回实际样本，不减少 sampler 的槽位数。重复样本正常参与 loss，训练末尾没有额外零权重或 dummy 数据。即使 N 小于一次更新，也会补齐一次更新。
 
-`max_seq_len` 和 `dyn_bsz_buffer_size` 不参与此路径，不会因为 token 数拆包或截断。`max_steps: null` 完整遍历；显式正数只限制每个 epoch 的步数，LR scheduler 沿用有效步数乘 epoch 数。validation 保持原有单样本 pack 及零权重补齐规则，不使用训练的 B。
+`max_seq_len` 和 `dyn_bsz_buffer_size` 不参与此路径，不会因为 token 数拆包或截断。`max_steps: null` 完整遍历；显式正数只限制每个 epoch 的步数，LR scheduler 沿用有效步数乘 epoch 数。验证也按每卡 B 个样本组包，每个 mode 单独处理最后一个不足 B 的包。只为 DP 对齐补齐窗口，补齐项的监督 mask 清零。未配置 B 时，验证复用训练的 token 预算、buffer 大小及贪心组包策略，每个位置取各 rank 最大 token 数，让所有 rank 的前向次数一致。每个窗口独立生成噪声，按有监督的真实窗口数计算平均 loss。改变组包大小时，BF16 下的 loss 可能有微小数值差异。
 
 这些接口均由框架提供，无须模型实现新的钩子：
 
 | 接口 | 调用方与作用 |
 | --- | --- |
-| [`get_samples_per_pack(config)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L48) | Trainer 的 [`_setup`](../../../veomni/trainer/causal_cosmos3.py#L189) 和 [`build_action_dataloader`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L414) 调用，校验正整数及 frame_anchor 候选模式；未配置返回 None。 |
+| [`get_samples_per_pack(config)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L48) | Trainer 的 [`_setup`](../../../veomni/trainer/causal_cosmos3.py#L125) 和 [`build_action_dataloader`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L423) 调用，校验正整数及 frame_anchor 候选模式；未配置返回 None。 |
 | [`FrameEpochSampler`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L63) | `build_fixed_sample_dataloader` 构造，只调整父 sampler 的 num_samples/total_size，使每 rank 样本数整除 B*A；shuffle、分片、set_epoch 和状态接口继承 StatefulDistributedSampler。 |
 | [`collate_frame_step(samples, ...)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L74) | 原生 loader 调用，将一次更新的 B*A 条样本切成 A 个 pack，再逐 pack 调用传入的 collator。默认返回 list[packs]；训练返回 list[dict(samples=...)]。 |
-| [`build_fixed_sample_dataloader(...)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L81) | Trainer 的 [`_build_dataloader`](../../../veomni/trainer/causal_cosmos3.py#L297) 和 `build_action_dataloader` 共用；可索引 Dataset 返回有限 epoch，IterableDataset 返回无限流；每次迭代返回一次更新所需的全部 pack。 |
+| [`build_fixed_sample_dataloader(...)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L81) | Trainer 的 [`_build_dataloader`](../../../veomni/trainer/causal_cosmos3.py#L233) 和 `build_action_dataloader` 共用；可索引 Dataset 返回有限 epoch，IterableDataset 返回无限流；每次迭代返回一次更新所需的全部 pack。 |
 
 一次更新沿用 `Dataset → collate_frame_step → collate_action_pack → Condition / geometry packing → causal forward / loss → gradient accumulation → optimizer`。`set_epoch` 由现有 DiT 训练循环调用；checkpoint 沿用 Cosmos3 的恢复进度与 RNG、重新开始数据流策略。CPU 测试覆盖多 rank 全候选遍历、短数据集补齐、epoch shuffle、action/video、多 worker、配置覆盖及真实 Trainer 的验证划分和步数。
 

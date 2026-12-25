@@ -17,6 +17,7 @@ from tasks.train_causal_cosmos3 import configure_gradient_accumulation
 from tests.models.compare import eager_ops_config, ops_config_scope
 from tests.models.diffusers.test_causal_cosmos3 import action_weight_loading, tiny_config
 from tests.models.diffusers.test_causal_cosmos3_packing import payload_sample, video_payload_sample
+from veomni.arguments.arguments_types import DataloaderConfig
 from veomni.data.causal_cosmos3 import collate_action_pack
 from veomni.models.checkpoint.weights import load_model_weights
 from veomni.models.diffusers.causal_cosmos3.cosmos3_condition.configuration_cosmos3_condition import (
@@ -1366,6 +1367,27 @@ def test_validation_inputs_repeat_across_steps_orders_and_restore_condition_rng(
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("mode", ["policy", "fd", "id", "video"])
+def test_validation_packed_targets_match_individually_seeded_windows(mode):
+    from veomni.trainer.causal_cosmos3 import fixed_validation_inputs
+
+    stage = "video" if mode == "video" else "action"
+    condition = CausalCosmos3ConditionModel(device="cpu", dtype=torch.float32, stage=stage)
+    samples = (
+        [{**video_payload_sample(frames=f), "resolution": "256"} for f in (3, 5, 7)]
+        if stage == "video"
+        else [training_sample(mode, actions=n) for n in (32, 64, 96)]
+    )
+    seeds = [dict(time=i, video=i + 10, action=i + 20) for i in range(3)]
+    expected = [fixed_validation_inputs(condition, [s], seed) for s, seed in zip(samples, seeds, strict=True)]
+    packed = fixed_validation_inputs(condition, samples[::-1], seeds[::-1])
+    for name in ("video",) if stage == "video" else ("video", "action"):
+        for key in (name, name + "_times"):
+            for actual, reference in zip(packed["targets"][key], reversed(expected), strict=True):
+                torch.testing.assert_close(actual, reference["targets"][key][0], atol=0, rtol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("fail", [False, True])
 def test_validation_state_restores_mixed_flags_and_every_rng(monkeypatch, fail):
     import veomni.trainer.causal_cosmos3 as validation
@@ -1413,7 +1435,10 @@ def test_validation_state_restores_mixed_flags_and_every_rng(monkeypatch, fail):
 
 @pytest.fixture
 def validation_loss_harness(tmp_path, monkeypatch, request):
+    from unittest.mock import Mock
+
     import veomni.trainer.causal_cosmos3 as validation
+    from veomni.data.causal_cosmos3.datasets.dataset import ActionDataset, VideoDataset
     from veomni.data.causal_cosmos3.datasets.validation import validation_seed
 
     monkeypatch.setattr(validation, "use_parallel_state", lambda state: nullcontext())
@@ -1451,19 +1476,22 @@ def validation_loss_harness(tmp_path, monkeypatch, request):
     class Runtime:
         parallel_state = SimpleNamespace(dp_rank=0, dp_size=1, dp_group=None)
         calls = 0
+        cursor = 0
 
         def __call__(self, **inputs):
             assert not torch.is_grad_enabled() and not self.model.training
-            item = items[self.calls % len(items)]
+            size = len(inputs["targets"]["spans"])
+            errors = [item["error"] for item in items[self.cursor : self.cursor + size]]
+            self.cursor = (self.cursor + size) % len(items)
             self.calls += 1
-            output, targets = constant_predictions(inputs, inputs["targets"], [item["error"]])
+            output, targets = constant_predictions(inputs, inputs["targets"], errors)
             return SimpleNamespace(loss=model.loss(output, targets))
 
     runtime = Runtime()
     runtime.model, runtime.condition_model = model, condition
-    dataset = list(range(4))
-    monkeypatch.setattr(validation, "build_validation_indices", lambda dataset: [(None, index) for index in dataset])
-    monkeypatch.setattr(validation, "iter_validation_batches", lambda dataset, rank, size, seed, indices: iter(items))
+    dataset = Mock(spec=ActionDataset if stage == "action" else VideoDataset, mode="joint", source="test", root="test")
+    monkeypatch.setattr(validation, "build_validation_indices", lambda ds: [(ds, index) for index in range(4)])
+    monkeypatch.setattr(validation.ValidationDataset, "__getitem__", lambda self, slot: items[slot])
     validation_config = {"sample": {"mode": "joint"}, "validation": {"seed": 7}}
     if stage == "video":
         validation_config = {"stage": "video", "validation": {"seed": 7}}
@@ -1473,6 +1501,11 @@ def validation_loss_harness(tmp_path, monkeypatch, request):
         model_fwd_context=nullcontext(),
         validation_config=validation_config,
         args=SimpleNamespace(
+            data=SimpleNamespace(
+                dataloader=DataloaderConfig(num_workers=0, prefetch_factor=None, pin_memory=False),
+                max_seq_len=1,
+                dyn_bsz_buffer_size=1,
+            ),
             model=SimpleNamespace(tokenizer_path=None),
             train=SimpleNamespace(
                 global_rank=0,
@@ -1486,13 +1519,15 @@ def validation_loss_harness(tmp_path, monkeypatch, request):
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 @pytest.mark.parametrize("validation_loss_harness", ["action", "video"], indirect=True)
-def test_validation_mode_means_masks_padding_and_logging(validation_loss_harness):
+@pytest.mark.parametrize("pack_size", [1, 3, 4])
+def test_validation_mode_means_masks_padding_and_logging(validation_loss_harness, pack_size):
     validator, items = validation_loss_harness
+    validator.samples_per_pack = pack_size
     runtime = validator.runtime
     parameters = {name: value.detach().clone() for name, value in runtime.model.named_parameters()}
     state = SimpleNamespace(global_step=5, epoch=0)
     actual = validator.evaluate(state)
-    assert runtime.calls == len(items)
+    assert runtime.calls == len(validator.modes) * ((4 + pack_size - 1) // pack_size)
     expected_losses = {"video": 7.5} if validator.modes == ("video",) else {"fd": 7.5, "id": 12.5, "policy": 20}
     assert {key for key in actual if key.endswith("/loss")} == {f"eval/{tag}/loss" for tag in expected_losses}
     for mode, expected in expected_losses.items():

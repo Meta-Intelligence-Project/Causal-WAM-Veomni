@@ -148,7 +148,7 @@ sources:
 
 ### 2. 每个 source 继续独立构建
 
-[build_dataset](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L229) 当前逐 source 解析 roots，为各 root 创建 Dataset，并在 action 阶段使用该 source 指定的 `ActionProcessor` 和 statistics。这个过程保留。
+[build_dataset](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L238) 当前逐 source 解析 roots，为各 root 创建 Dataset，并在 action 阶段使用该 source 指定的 `ActionProcessor` 和 statistics。这个过程保留。
 
 对于包含多个 root 的 `frame_anchor` source，[FrameSource](../../veomni/data/causal_cosmos3/datasets/frame_dataset.py#L51) 负责拼接索引和跨 root 补样。
 
@@ -160,7 +160,7 @@ source
 ```
 
 单 root 的帧数据和旧版窗口数据使用 `StatefulConcatDataset`。单 root 没有其他任务可供补样。
-在 [sample_uniform 分支](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L354)，单个 source 直接返回。多个 source 合并时保留每个 `FrameSource`，其他容器展开为各自的子 Dataset。这样既能按全局候选索引取样，也能把补样限制在原 source 内。
+在 [sample_uniform 分支](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L363)，单个 source 直接返回。多个 source 合并时保留每个 `FrameSource`，其他容器展开为各自的子 Dataset。这样既能按全局候选索引取样，也能把补样限制在原 source 内。
 
 例如 RoboCoin 的两个机型配置为两个 source 后，各自使用自己的统计量和列映射。即使它们同属 robot 分类，一个机型读取失败也不会从另一个机型补样。
 
@@ -215,7 +215,7 @@ N_g 是完成训练/验证划分后，各 source Dataset 的候选数之和，�
 - 某个 source 没有验证 episode 时，可以从验证 sources 中消失。验证构建不要求分类成员完整。
 - 自动划分当前要求 sources 间 roots 不重复，这一限制继续保留，不能通过不同分类绕开。
 
-[Trainer._build_dataset](../../veomni/trainer/causal_cosmos3.py#L248) 当前已将验证采样覆盖为 `sample_uniform`。新方案仍合并全部验证候选，不应用训练分类权重，也不因训练侧完整分类名单对验证子集报错。
+[Trainer._build_dataset](../../veomni/trainer/causal_cosmos3.py#L184) 当前已将验证采样覆盖为 `sample_uniform`。新方案仍合并全部验证候选，不应用训练分类权重，也不因训练侧完整分类名单对验证子集报错。
 
 原 source 的 roots、episode 选择、资格配置、seed 和比例不变时，单纯增加分类组织应保持 episode 划分结果。新格式的来源名称包含命名空间，可能改变 split manifest 的来源字段及 `split_id`；不承诺 manifest 字节完全一致。
 

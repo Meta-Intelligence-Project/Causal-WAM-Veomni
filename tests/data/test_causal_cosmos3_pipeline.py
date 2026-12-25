@@ -18,6 +18,7 @@ import yaml
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
 from tasks.train_causal_cosmos3 import configure_gradient_accumulation
+from veomni.arguments.arguments_types import DataloaderConfig
 from veomni.data.causal_cosmos3 import (
     ActionDataset,
     ActionProcessor,
@@ -38,6 +39,8 @@ from veomni.data.causal_cosmos3.datasets.frame_dataset import (
 from veomni.data.causal_cosmos3.datasets.pipeline import ActionBatchingStrategy, build_dataset, resolve_source_roots
 from veomni.data.causal_cosmos3.datasets.split import split_dataset_config
 from veomni.data.causal_cosmos3.datasets.validation import (
+    ValidationDataset,
+    build_validation_indices,
     dataset_subsets,
     fingerprint,
     iter_validation_batches,
@@ -2930,6 +2933,9 @@ def test_validation_fixed_windows_modes_padding_and_read_order(roots, monkeypatc
     import pickle
     import random
 
+    from veomni.data.causal_cosmos3.datasets.pipeline import build_sample_dataloader
+    from veomni.data.data_collator import UnpackDataCollator
+
     patch_rank(monkeypatch, 0)
     evaluation = config(roots[1:2], sampling, 0)
     evaluation["sources"][0]["roots"] = [str(root) for root in roots[1:]]
@@ -2962,6 +2968,25 @@ def test_validation_fixed_windows_modes_padding_and_read_order(roots, monkeypatc
     ]
     assert sorted(real) == sorted(expected)
     assert sum(item["weight"] == 0 for items in schedules for item in items) == 3
+    # Pad each nine-window mode independently before splitting it across two ranks.
+    if window_count == 9 and sampling == "sample_uniform":
+        windows = ValidationDataset(fixed_dataset, 2, seed=73, indices=build_validation_indices(fixed_dataset))
+        assert len(windows) == 3 * 10
+        sampler = windows.sampler(rank=1)
+        assert list(sampler) == list(range(1, 30, 2))
+        loader = build_sample_dataloader(
+            windows,
+            sampler=sampler,
+            batch_size=1,
+            collate_fn=UnpackDataCollator(),
+            num_workers=2,
+            persistent_workers=True,
+        )
+        expected_rank = [expected_items[i * 9 + j] for i in range(3) for j in (1, 3, 5, 7, 0)]
+        for _ in range(2):
+            actual = list(loader)
+            assert [item["record"] for item in actual] == [item["record"] for item in expected_rank]
+            assert [item["weight"] for item in actual] == [1, 1, 1, 1, 0] * 3
     for rank in range(5):
         assert len(list(iter_validation_batches(fixed_dataset, rank, 5, seed=73))) == 3 * ((window_count + 4) // 5)
     histories = {}
@@ -3297,27 +3322,34 @@ def _validation_gloo_worker(rank, evaluation, output_dir, endpoint):
             self.model.config = SimpleNamespace(to_dict=lambda: {})
             self.condition_model = Condition()
 
-        def __call__(self, sample, targets):
+        def __call__(self, samples, targets):
             # Exercise a collective in every forward to detect divergent skips.
             entered = torch.ones(1)
             dist.all_reduce(entered, group=parallel.dp_group)
             assert entered.item() == 2
             self.calls += 1
-            value = (
+            values = [
                 sample["window"].start
                 + {"forward_dynamics": 10, "inverse_dynamics": 20, "policy": 30, "video": 10}[sample["mode"]]
-            )
-            losses = {"video_loss": torch.tensor(float(value))}
+                for sample in samples
+            ]
+            mask = targets["loss_masks"]["video_loss_mask"]
+            losses = {"video_loss": (torch.tensor(values, dtype=torch.float32) * mask).mean()}
             if stage == "action":
                 losses["action_loss"] = torch.tensor(0.0)
             return SimpleNamespace(loss=losses)
 
-    validation.fixed_validation_inputs = lambda condition, samples, seeds: dict(
-        sample=samples[0], targets={"loss_masks": {"video_loss_mask": torch.tensor([True])}}
-    )
+    def prepare(condition, samples, seeds):
+        spans = [SimpleNamespace(current_video_rows=slice(i, i + 1), action_rows=None) for i in range(len(samples))]
+        return dict(
+            samples=samples,
+            targets={"spans": spans, "loss_masks": {"video_loss_mask": torch.ones(len(samples), dtype=torch.bool)}},
+        )
+
+    validation.fixed_validation_inputs = prepare
     original_read = action_data.read_window
     try:
-        for windows in (1, 3):
+        for windows, budget in ((1, 1), (3, 1), (3, 1000000)):
             config = copy.deepcopy(evaluation)
             config["candidates"]["start_stride"] = 16 if windows == 1 else 4
             config["validation"] = {"seed": 73}
@@ -3329,6 +3361,11 @@ def _validation_gloo_worker(rank, evaluation, output_dir, endpoint):
                 model_fwd_context=nullcontext(),
                 validation_config=config,
                 args=SimpleNamespace(
+                    data=SimpleNamespace(
+                        dataloader=DataloaderConfig(num_workers=0, prefetch_factor=None, pin_memory=False),
+                        max_seq_len=budget,
+                        dyn_bsz_buffer_size=2,
+                    ),
                     model=SimpleNamespace(tokenizer_path=None),
                     train=SimpleNamespace(
                         global_rank=rank,
@@ -3344,7 +3381,7 @@ def _validation_gloo_worker(rank, evaluation, output_dir, endpoint):
                 assert result[f"eval/{tag}/count"] == windows
                 assert result[f"eval/{tag}/padding_count"] == 1
                 assert result[f"eval/{tag}/skipped_count"] == 0
-            assert runtime.calls == len(expected_modes) * (1 if windows == 1 else 2)
+            assert runtime.calls == len(expected_modes) * (2 if windows == 3 and budget == 1 else 1)
             before = runtime.calls
             runtime.condition_model.fail = True
             with pytest.raises((OSError, RuntimeError), match="VAE failure|another rank"):
@@ -3373,6 +3410,14 @@ def _validation_gloo_worker(rank, evaluation, output_dir, endpoint):
                 assert runtime.calls == before + len(expected_modes)
             assert runtime.model.training and runtime.condition_model.training
             action_data.read_window = original_read
+
+        # Each rank could fit its own two windows, but the per-slot DP maxima
+        # require two forwards. Both ranks must make the same packing decision.
+        trainer.args.data.max_seq_len = 10
+        lengths = (8, 2) if rank == 0 else (2, 8)
+        items = [{"batch": {"samples": [{"token_length": length}]}, "record": {"mode": "video"}} for length in lengths]
+        packs = list(validator._packs(iter(items), "video", torch.zeros(4, dtype=torch.int64)))
+        assert [pack[0]["token_length"] for pack in packs] == [8, 8]
     finally:
         action_data.read_window = original_read
         dist.destroy_process_group()

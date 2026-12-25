@@ -16,6 +16,7 @@ import pytest
 import torch
 
 from scripts.ci.accelerator.launch_plan import LaunchSpec
+from veomni.arguments.arguments_types import DataloaderConfig
 from veomni.data.causal_cosmos3 import (
     ActionColumns,
     ActionDataset,
@@ -1478,8 +1479,10 @@ def test_frame_validation_runs_existing_model_evaluator(
         parallel_state = SimpleNamespace(dp_rank=0, dp_size=1, dp_group=None)
 
         def __call__(self, **inputs):
+            pack_sizes.append(len(inputs["targets"]["spans"]))
             return self.model(**inputs)
 
+    pack_sizes = []
     runtime = Runtime()
     runtime.model, runtime.condition_model = model, condition
     trainer = SimpleNamespace(
@@ -1488,6 +1491,11 @@ def test_frame_validation_runs_existing_model_evaluator(
         model_fwd_context=nullcontext(),
         validation_config=cfg,
         args=SimpleNamespace(
+            data=SimpleNamespace(
+                dataloader=DataloaderConfig(num_workers=0, prefetch_factor=None, pin_memory=False),
+                max_seq_len=1,
+                dyn_bsz_buffer_size=2,
+            ),
             model=SimpleNamespace(tokenizer_path=None),
             train=SimpleNamespace(
                 global_rank=0,
@@ -1526,6 +1534,26 @@ def test_frame_validation_runs_existing_model_evaluator(
     assert all(subset.state_dict() == {"rng": None} for subset in dataset_subsets(built))
     assert model.training and condition.training
     assert len((tmp_path / "validation.jsonl").read_text().splitlines()) == 2
+    if not mixed:
+        cfg["samples_per_pack"] = 3
+        trainer.args.data.dataloader = DataloaderConfig(
+            num_workers=2,
+            prefetch_factor=1,
+            worker_num_threads=1,
+            persistent_workers=True,
+            pin_memory=False,
+            in_order=False,
+            use_background_prefetcher=True,
+        )
+        packed = validation.CausalCosmos3Validator(trainer, built)
+        for _ in range(2):
+            pack_sizes.clear()
+            result = packed.evaluate(state)
+            assert pack_sizes == [min(3, expected_count - i) for i in range(0, expected_count, 3)]
+            assert result == pytest.approx(first, rel=1e-5)
+            assert packed._loader.num_workers == 2 and packed._loader.in_order
+            assert not packed._loader.drop_last
+        assert all(torch.equal(value, condition.rng_state_dict()[key]) for key, value in rng_before.items())
 
 
 @pytest.mark.parametrize("stage", ["action", "video"])

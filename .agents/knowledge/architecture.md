@@ -191,8 +191,15 @@ after the validation split; weighted modes require max_steps and remain infinite
 Fixed and token-budget weighted paths both reuse WeightedMultiSourceDataset.
 For continuous weighted pretraining, use num_train_epochs=1 and explicit max_steps.
 Tail repeats train normally; global_batch_size still counts packs and
-max_seq_len/buffer are ignored for fixed packs;
-full-history model validation reuses the existing evaluator. Frame validation calls
+max_seq_len/buffer are ignored for fixed packs.
+ValidationDataset indexes each mode with its own zero-weight tail. PyTorch
+DistributedSampler assigns indices to DP ranks without shuffling. The shared
+training loader dispatches them to workers in order and reuses the training
+prefetch settings. Validation packs by mode. Fixed packs use samples_per_pack
+with a short tail. Dynamic packs use ActionBatchingStrategy with DP-max token lengths
+per slot. Failed legacy reads skip the same slot on all ranks before packing.
+Padding has zero loss masks. Scale each pack mean by its actual size and divide
+the global sum by the number of supervised real windows. Frame validation calls
 make_sample directly for the specified candidate, records
 the returned actual window/caption/history, and
 derives fixed time/video/action seeds without consuming Dataset RNG. Frame read

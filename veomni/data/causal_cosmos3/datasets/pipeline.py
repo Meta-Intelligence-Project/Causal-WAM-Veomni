@@ -102,7 +102,6 @@ def build_fixed_sample_dataloader(
             shuffle=shuffle,
             seed=seed,
         )
-    worker_num_threads = kwargs.pop("worker_num_threads", None)
     logger.info_rank0(
         f"Fixed frame packing: samples_per_pack={samples_per_pack}, "
         f"global_packs_per_step={parallel.dp_size * grad_accum_iter}, "
@@ -113,7 +112,7 @@ def build_fixed_sample_dataloader(
             f"Finite frame epoch: candidates={len(dataset)}, steps_per_epoch={len(sampler) // batch_size}, "
             f"repeated_samples={sampler.total_size - len(dataset)}."
         )
-    return DistributedDataloader(
+    return build_sample_dataloader(
         dataset,
         batch_size=batch_size,
         sampler=sampler,
@@ -122,9 +121,19 @@ def build_fixed_sample_dataloader(
             samples_per_pack=samples_per_pack,
             collate_fn=NoopDataCollator() if collate_fn is None else collate_fn,
         ),
+        snapshot_every_n_steps=save_steps if save_steps > 0 else 1,
+        **kwargs,
+    )
+
+
+def build_sample_dataloader(dataset, *, worker_num_threads=None, **kwargs):
+    """Share worker setup across training and validation, leaving sampling to the caller."""
+    if kwargs.get("num_workers", 0) == 0:
+        kwargs.update(prefetch_factor=None, persistent_workers=False)
+    return DistributedDataloader(
+        dataset,
         worker_init_fn=_build_worker_init_fn(worker_num_threads) if worker_num_threads is not None else None,
         pin_memory_device=get_device_type(),
-        snapshot_every_n_steps=save_steps if save_steps > 0 else 1,
         **kwargs,
     )
 
