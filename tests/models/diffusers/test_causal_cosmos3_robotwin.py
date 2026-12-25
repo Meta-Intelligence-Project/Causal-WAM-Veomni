@@ -67,7 +67,7 @@ def test_server_startup_uses_yaml_fps_or_cli_override(monkeypatch, caplog, fps_o
 
     config = Path(__file__).resolve().parents[3] / "configs/server/causal_cosmos3_server.yaml"
     args = ["server", "--config", str(config), "--checkpoint", "unused", "--device", "cpu"]
-    args.extend(["--task", task])
+    args.extend(["--task", task, "--npu-graph" if task == "policy" else "--no-npu-graph"])
     expected_fps = 30 if fps_override is None else fps_override
     if fps_override is not None:
         args.extend(
@@ -94,6 +94,7 @@ def test_server_startup_uses_yaml_fps_or_cli_override(monkeypatch, caplog, fps_o
     with caplog.at_level(logging.INFO, logger=server_module.__name__):
         server_module.main()
     assert loaded[0]["fps"] == expected_fps
+    assert loaded[0]["sampling"]["npu_graph"] is (task == "policy")
     assert loaded[0]["sampling"]["max_blocks"] == (4 if fps_override is None else 2)
     assert "history" not in loaded[0]["sampling"]
     assert loaded[0]["sampling"]["context_mode"] == ("sliding" if fps_override is None else "reset")

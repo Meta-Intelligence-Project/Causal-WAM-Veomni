@@ -145,6 +145,9 @@ def parser():
     p.add_argument("--adapter-config", help="JSON with canonical unified55 masks and optional arm DOFs")
     p.add_argument("--fps", type=float, help="Training-aligned action/control FPS")
     p.add_argument("--steps", type=int)
+    p.add_argument(
+        "--npu-graph", action=argparse.BooleanOptionalAction, default=None, help="Replay Policy denoising on Ascend"
+    )
     p.add_argument("--max-blocks", type=int, help="Video context size in blocks, including the prediction")
     p.add_argument("--context-mode", choices=("reset", "sliding"))
     p.add_argument("--window-source", choices=("rgb", "latent"), help="Sliding window replay source")
@@ -171,7 +174,7 @@ def main():
             config[name] = getattr(args, name)
     if args.max_blocks is not None:
         config.pop("max_blocks", None)
-    for name in ("steps", "context_mode", "window_source", "max_blocks", "seed"):
+    for name in ("steps", "npu_graph", "context_mode", "window_source", "max_blocks", "seed"):
         value = getattr(args, name)
         if value is not None:
             if name in ("steps", "max_blocks") and value < 1:

@@ -95,7 +95,9 @@ def test_cli_forwards_sampling_extensions_and_exports_resolved_config(tmp_path, 
     _, processor, source = feedback_fixture()
     path = tmp_path / "inference.yaml"
     path.write_text(
-        yaml.safe_dump(dict(device="mock_device", source=source, sampling=dict(normalize_cfg=not normalize)))
+        yaml.safe_dump(
+            dict(device="mock_device", source=source, sampling=dict(normalize_cfg=not normalize, npu_graph=True))
+        )
     )
     saved = {}
     devices = []
@@ -149,6 +151,7 @@ def test_cli_forwards_sampling_extensions_and_exports_resolved_config(tmp_path, 
             "--guidance-interval",
             "200",
             "800",
+            "--no-npu-graph",
             "--normalize-cfg" if normalize else "--no-normalize-cfg",
             "--fixed-step-sigmas",
             "0.999",
@@ -167,6 +170,7 @@ def test_cli_forwards_sampling_extensions_and_exports_resolved_config(tmp_path, 
     assert devices == ["mock_device"]
     assert saved["sampling"]["guidance"] == 1
     assert saved["sampling"]["guidance_interval"] == [200, 800]
+    assert saved["sampling"]["npu_graph"] is False
     assert saved["sampling"]["normalize_cfg"] is normalize
     assert saved["sampling"]["fixed_step_sampler_config"] == dict(t_list=[0.999, 0.5], sample_type="sde")
 
@@ -552,6 +556,105 @@ def test_sparse_action_expert_cached_pipeline_on_npu(source):
             assert result.video_latents.shape == (2, 2, 2, 2) and torch.isfinite(result.video_latents).all()
             assert result.context_reset == (index >= 4)
         assert pipe.caches["cond"].frame_ids == (4, 5, 6, 7, 8, 9, 10)
+
+
+@pytest.mark.parametrize(
+    "options",
+    [
+        {"sampling": {"npu_graph": "false"}},
+        {"sampling": {"npu_graph": True}},
+        {"sampling": {"npu_graph": True, "max_blocks": 2}, "attention_backend": "npu_tnd", "device": "cpu"},
+        {"sampling": {"npu_graph": True, "max_blocks": 2}, "attention_backend": "npu_tnd"},
+        {"sampling": {"npu_graph": True, "max_blocks": 2}, "attention_backend": "grouped", "device": "npu:0"},
+        {
+            "sampling": {"npu_graph": True, "max_blocks": 2},
+            "attention_backend": "npu_tnd",
+            "dtype": "float32",
+            "device": "npu:0",
+        },
+    ],
+)
+def test_invalid_policy_graph_rejected_before_loading(options):
+    with pytest.raises(ValueError, match="npu_graph"):
+        CausalCosmos3Pipeline.from_pretrained("unused", options)
+
+
+@pytest.mark.parametrize("mode,source", [("reset", "rgb"), ("sliding", "rgb"), ("sliding", "latent")])
+def test_policy_graph_rebinds_window_and_episode_inputs(monkeypatch, mode, source):
+    from veomni.models.diffusers.causal_cosmos3.cosmos3_core import inference_graph
+
+    # Stand in for the device runtime only. Exercise the real layers and fixed-address buffers.
+    def capture(video, run):
+        output = run()
+
+        def replay():
+            for dst, src in zip(output, run(), strict=True):
+                dst.copy_(src)
+
+        return SimpleNamespace(replay=replay), output
+
+    captures = Mock(side_effect=capture)
+    monkeypatch.setattr(inference_graph, "_capture", captures)
+    pipe, block = block_fixture(
+        sampling=dict(steps=2, guidance=2, max_blocks=2, context_mode=mode, window_source=source)
+    )
+    assert pipe._policy_graphs is None
+    graphs = {}
+
+    def episode(pool, ids, fps):
+        pipe._policy_graphs = pool
+        pipe.tokenize = lambda prompt: ids
+        pipe.reset(prompt="move", fps=fps)
+        results = []
+        for i in range(4):
+            pixels = torch.full((3, 8 if i else 1, 32, 32), 10 + i + fps, dtype=torch.uint8)
+            results.append(pipe.predict_next_block(replace(block, pixels=pixels)))
+        return results
+
+    for ids, fps, count in [([1, 2], 30, 4), ([3, 4], 25, 4), ([5, 6, 7], 25, 6)]:
+        expected = episode(None, ids, fps)
+        actual = episode(graphs, ids, fps)
+        # Two positions for each branch. A longer prompt replaces only the conditional graphs.
+        assert len(graphs) == 4 and captures.call_count == count
+        for ref, result in zip(expected, actual, strict=True):
+            torch.testing.assert_close(result.video_latents, ref.video_latents, atol=0, rtol=0)
+            torch.testing.assert_close(result.actions, ref.actions, atol=0, rtol=0)
+
+    graphs["cond", 1].graph.replay = Mock(side_effect=RuntimeError("injected replay failure"))
+    with pytest.raises(RuntimeError, match="injected replay failure"):
+        episode(graphs, ids, fps)
+    assert pipe.needs_reset and not graphs and not pipe.caches
+    episode(graphs, ids, fps)
+    assert len(graphs) == 4 and not pipe.needs_reset
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec())
+@pytest.mark.skipif(not IS_NPU_AVAILABLE, reason="requires NPU")
+@pytest.mark.parametrize("mode", ["sliding", "reset"])
+@torch.no_grad()
+def test_policy_graph_matches_eager_on_npu(mode):
+    config = tiny_config(
+        action_dim=55, state_dim=55, hidden_size=256, intermediate_size=512, head_dim=64, mrope_section=[16, 8, 8]
+    )
+    path = Path(__file__).parents[3] / "configs/server/causal_cosmos3_server.yaml"
+    ops = yaml.safe_load(path.read_text())["ops_implementation"]
+    with ops_config_scope(OpsImplementationConfig(**ops)):
+        model = Cosmos3Model(config).to(device="npu", dtype=torch.bfloat16)
+    fixture, block = block_fixture(sampling=dict(max_blocks=2, steps=3, context_mode=mode))
+    config = dict(fixture.config, attention_backend="npu_tnd")
+    eager = CausalCosmos3Pipeline(model, RecordingVAE(), fixture.processor, fixture.tokenize, config, device="npu")
+    config["sampling"]["npu_graph"] = True
+    replay = CausalCosmos3Pipeline(model, RecordingVAE(), fixture.processor, fixture.tokenize, config, device="npu")
+    eager.reset(prompt="move", fps=30)
+    replay.reset(prompt="move", fps=30)
+    for i in range(4):
+        pixels = torch.full((3, 8 if i else 1, 32, 32), 10 + i, dtype=torch.uint8)
+        current = replace(block, pixels=pixels)
+        ref = eager.predict_next_block(current)
+        result = replay.predict_next_block(current)
+        torch.testing.assert_close(result.video_latents, ref.video_latents, atol=0, rtol=0)
+        torch.testing.assert_close(result.actions, ref.actions, atol=0, rtol=0)
+    assert len(replay._policy_graphs) == 2
 
 
 @pytest.mark.parametrize("invalid", [0, -1, True, 1.5, "4"])

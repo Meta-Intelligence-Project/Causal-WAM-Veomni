@@ -138,6 +138,14 @@ sampling:
 
 视频和动作的初始噪声、固定步采样中的重新加噪分别使用块内独立的随机数生成器。每块的记录包含参与采样的模态及各固定步 SDE 随机流的种子。每次更新后，条件和无效通道均恢复为约定值。评估固定步采样的生成质量需要匹配的蒸馏权重。用普通流匹配 checkpoint 运行这段代码，只能验证运行兼容性。
 
+## Policy 的 NPU 图回放
+
+在离线推理或 Server 命令后加 `--npu-graph`，也可设置 `sampling.npu_graph: true`。默认关闭，`--no-npu-graph` 可覆盖 YAML。需要 Ascend NPU、BF16、`attention_backend: npu_tnd` 和有限的 `sampling.max_blocks`。
+
+只捕获一次 Transformer 去噪的层循环。观测预填充、输入和输出投影、采样器及 VAE 继续按原流程执行。首次遇到新形状时，Pipeline 会预热、录图并核对首次回放结果。可在日志中搜索 `Captured Policy NPUGraph` 统计录图次数。
+
+图按 CFG 分支和窗口内的历史长度缓存。以 `max_blocks: 4`、`guidance: 1` 为例，输入形状固定时最多保留 4 张图。满窗后，`sliding` 复用最长历史的图，`reset` 从最短历史的图重新开始。每块采样前会更新图内的文本和视频 KV 以及位置表。换 episode 后，同形状可复用，指令 token 数或分辨率变化时按需替换对应的图。捕获或回放失败会清空图缓存，需重置 episode。
+
 ## 观测、采样与反馈约定
 
 在 1030 POC 配置中，状态列和目标列都使用 `action_unified`，掩码都使用 `mask_action`，并设置 `target_offset=1`。`state_unified` 是全零占位列。将预测动作反馈为下一步状态时，动作目标必须表示下一步的物理状态，动作和状态的物理通道映射及实际掩码也必须匹配。用数据集执行 rollout 时，从配置指定的列读取初始状态和掩码。Teacher forcing 则按配置指定的偏移量读取真实动作。

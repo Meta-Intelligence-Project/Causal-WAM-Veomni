@@ -25,6 +25,9 @@ class LayerKV:
 class CachedInference:
     """Maintain measured text/video KV and encode denoising inputs for one CFG branch."""
 
+    # TND must join its auxiliary stream during NPU graph capture.
+    _sync_attention = False  # 仅在录图用的缓存副本上设为 True。
+
     def __init__(
         self,
         model,
@@ -114,6 +117,7 @@ class CachedInference:
             sparse_mode=2 if causal else 0,
             actual_seq_qlen=(len(q),),
             actual_seq_kvlen=(len(k),),
+            sync=self._sync_attention,
         )[0]
 
     def _tables(self, positions):
@@ -293,7 +297,7 @@ class CachedInference:
 class CachedPolicyInference(CachedInference):
     """Denoise video and actions jointly, conditioned on the current state."""
 
-    def predict_video_action(self, video, action, timestep, *, state, state_mask, action_mask, tables):
+    def predict_video_action(self, video, action, timestep, *, state, state_mask, action_mask, tables, graph=None):
         self.check_inference()
         if not self.frame_ids:
             raise RuntimeError("Joint prediction requires measured history")
@@ -301,7 +305,10 @@ class CachedPolicyInference(CachedInference):
         video_time = self.model.time_embedder(times)
         video_tokens = self._video_tokens(video, video_time)
         action_state = self._action_state_tokens(action, action_mask, state, state_mask, times, video_time)
-        video_output, action_output = self._denoise_tokens(video_tokens, action_state, tables)
+        if graph is None:
+            video_output, action_output = self._denoise_tokens(video_tokens, action_state, tables)
+        else:
+            video_output, action_output = graph.run(self, video_tokens, action_state)
         return (
             unpatchify_video(self.model.proj_out(video_output), video.shape, self.patch_size),
             self.model.action_proj_out(action_output).masked_fill(~action_mask, 0),

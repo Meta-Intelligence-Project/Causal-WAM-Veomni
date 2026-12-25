@@ -7,6 +7,7 @@ import math
 import torch
 
 from ..cosmos3_core.fixed_step import FixedStepSampler
+from ..cosmos3_core.inference_graph import PolicyGraph
 from ..cosmos3_core.unipc import FlowUniPCMultistepScheduler
 
 
@@ -31,6 +32,7 @@ def sample_block(
     normalize_cfg,
     fixed_step_sampler_config,
     seed,
+    policy_graphs=None,
 ):
     if steps < 1 or not all(math.isfinite(x) and x > 0 for x in (shift, guidance)):
         raise ValueError("steps, shift and guidance must be finite and positive")
@@ -51,6 +53,11 @@ def sample_block(
 
     if predict == "action" and not all(cache.has_temporary_video(start_frame) for cache in caches.values()):
         raise RuntimeError("Action prediction requires current temporary video on every branch")
+
+    graphs = {}
+    if predict == "video_action" and policy_graphs is not None:
+        for name, cache in caches.items():
+            graphs[name] = PolicyGraph.bind(policy_graphs, name, cache, tables_by_branch[name])
 
     seeds = {}
 
@@ -101,6 +108,7 @@ def sample_block(
             action_mask=action_mask,
             state_mask=state_mask,
             tables=tables,
+            graph=graphs.get(name),
         )
         return torch.cat((pred_video.flatten(), pred_action[:, action_mask].flatten())).float()
 

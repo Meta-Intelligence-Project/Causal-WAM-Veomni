@@ -4,7 +4,7 @@
 `cosmos_framework/inference/causal_action/`，使用
 `cosmos-causal-action-v3` WebSocket + MessagePack/NumPy 协议、原生 joint/EEF
 字典和客户端坐标转换。v3 将抽帧移到客户端，需同步升级两端。模型端使用 VeOmni 的
-[CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L90)。
+[CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L106)。
 运行时不依赖 Cosmos Framework checkout。
 
 服务端使用通用 unified55 状态/动作协议，不加载 RoboTwin 环境或资产。
@@ -58,6 +58,8 @@ client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命�
 
    等待 `Causal inference listening`。支持 `--statistics`、`--adapter-config`、
    `--fps`、`--steps`、`--max-blocks`、`--context-mode`、`--window-source` 和 `--seed` 覆盖。
+   Ascend 上可加 `--npu-graph` 启用 [Policy 的 NPU 图回放](causal_cosmos3_inference.md#policy-的-npu-图回放)。
+   首次遇到新形状的请求会承担录图耗时。默认关闭，也可用 `--no-npu-graph` 覆盖 YAML。
    默认 32 actions/block、20 步采样、guidance=1，
    每轮执行完整 32 步。服务端始终使用流式观测和跨请求 KV 缓存。升级旧启动脚本时，请删除
    `--kv-cache`、`--no-kv-cache` 和 `--observation-mode` 及其取值。无需分布式初始化。

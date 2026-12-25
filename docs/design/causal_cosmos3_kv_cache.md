@@ -40,7 +40,7 @@
 
 ### 动作专家
 
-[缓存推理](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/inference_cache.py#L178)和训练复用[相同的 Q/K/V 投影](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/layers.py#L146)。仅去噪目标添加时间嵌入，即使目标时间步为零也要添加。实测视频、IDM 临时视频和状态均不添加时间嵌入。
+[缓存推理](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/inference_cache.py#L182)和训练复用[相同的 Q/K/V 投影](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/layers.py#L146)。仅去噪目标添加时间嵌入，即使目标时间步为零也要添加。实测视频、IDM 临时视频和状态均不添加时间嵌入。
 
 - 共享 GEN 时，视频、动作和状态按顺序拼接。
 - 独立专家使用 `action_time_embedder`、动作投影、归一化和 MLP。参与联合注意力的层分别计算视频与动作的查询，两者读取同一组 K/V，允许查询头数和隐藏宽度不同。状态只读取文本和自身。
