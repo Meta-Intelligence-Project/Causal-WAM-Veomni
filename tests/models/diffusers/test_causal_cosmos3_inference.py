@@ -652,6 +652,9 @@ def test_policy_graph_matches_eager_on_npu(mode):
         current = replace(block, pixels=pixels)
         ref = eager.predict_next_block(current)
         result = replay.predict_next_block(current)
+        durations = result.timing
+        assert durations["denoise_ms"] > 0 and durations["kv_update_ms"] > 0
+        assert durations["vae_encode_ms"] >= 0  # RecordingVAE only transfers a tiny CPU slice.
         torch.testing.assert_close(result.video_latents, ref.video_latents, atol=0, rtol=0)
         torch.testing.assert_close(result.actions, ref.actions, atol=0, rtol=0)
     assert len(replay._policy_graphs) == 2
@@ -704,6 +707,8 @@ def test_pipeline_commit_validation_and_independent_snapshots(return_video):
     assert pipe.vae.inputs == []
     pipe.reset(prompt="move", fps=30)
     first = pipe.predict_next_block(block)
+    first_timing = first.timing.copy()
+    assert set(first_timing) == {"vae_encode_ms", "kv_update_ms", "denoise_ms"}
     assert all(isinstance(cache, CachedPolicyInference) for cache in pipe.caches.values())
     assert pipe.next_latent_index == 1 and first.latent_range == (1, 3) and first.action_range == (0, 32)
     assert first.video_range == (1, 9) and first.valid_video_frames == 8
@@ -743,12 +748,14 @@ def test_pipeline_commit_validation_and_independent_snapshots(return_video):
     assert result.seeds != first.seeds
     snapshot = pipe.get_video_prediction()
     third = pipe.predict_next_block(second)
+    assert first.timing is not result.timing and result.timing is not third.timing
     assert third.actions.shape == (32, 55) and third.action_range == (64, 96)
     pipe.reset()
     assert pipe.get_video_prediction() is None and not pipe.caches and pipe.next_latent_index == 0
     assert snapshot[:, :8].eq(2).all() and snapshot[:, 8:].eq(4).all()
     pipe.reset(prompt="move", fps=30)
     pipe.predict_next_block(replace(block, task="inverse_dynamics"))
+    assert first.timing == first_timing
     assert all(isinstance(cache, CachedIDMInference) for cache in pipe.caches.values())
 
 
@@ -812,6 +819,10 @@ def test_runner_feedback_tail_and_export(monkeypatch, tmp_path, task, mode, hori
     assert result.video_timestamps.tolist() == (3 + torch.arange(1, count * 8 + 1, dtype=torch.float64) / 7.5).tolist()
     assert pipe.next_latent_index == 0 and pipe.get_video_prediction() is None
     out = save_result(result, tmp_path, config=dict(pipe.config, task=task), checkpoint="fixture", identity={})
+    records = [json.loads(line) for line in (out / "blocks.jsonl").read_text().splitlines()]
+    for record, block_record in zip(records, result.blocks, strict=True):
+        assert record["timing"] == block_record["timing"]
+        assert set(record["timing"]) == {"vae_encode_ms", "kv_update_ms", "denoise_ms"}
     metadata = json.loads((out / "run.json").read_text())
     assert metadata["config"]["task"] == task
     assert "idm_algorithm" not in metadata
@@ -981,6 +992,7 @@ def test_partial_failure_requires_reset_and_preserves_successful_rgb(monkeypatch
     with pytest.raises(RuntimeError, match="injected"):
         pipe.predict_next_block(second)
     assert pipe.needs_reset and not pipe.caches and pipe.vae.first
+    assert pipe.timing.totals is None and not pipe.timing.events
     assert pipe.next_latent_index == (1 if failure in ("update", "observed_decode") else 3)
     assert all(c._condition is None for c in branches.values())
     assert pipe.get_video_prediction().shape[1] == 8

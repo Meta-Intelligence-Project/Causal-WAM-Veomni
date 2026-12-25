@@ -140,7 +140,7 @@ sampling:
 
 ## Policy 的 NPU 图回放
 
-在离线推理或 Server 命令后加 `--npu-graph`，也可设置 `sampling.npu_graph: true`。默认关闭，`--no-npu-graph` 可覆盖 YAML。需要 Ascend NPU、BF16、`attention_backend: npu_tnd` 和有限的 `sampling.max_blocks`。
+[Server 配置](../../configs/server/causal_cosmos3_server.yaml#L35)默认开启 Policy 图回放，离线示例配置默认关闭。使用 `--npu-graph` 或 `--no-npu-graph` 可覆盖 YAML 中的 `sampling.npu_graph`。开启时需要 Ascend NPU、BF16、`attention_backend: npu_tnd` 和有限的 `sampling.max_blocks`。
 
 只捕获一次 Transformer 去噪的层循环。观测预填充、输入和输出投影、采样器及 VAE 继续按原流程执行。首次遇到新形状时，Pipeline 会预热、录图并核对首次回放结果。可在日志中搜索 `Captured Policy NPUGraph` 统计录图次数。
 
@@ -169,6 +169,8 @@ Teacher forcing 使用实测 RGB，rollout 使用已生成的 RGB。两种模式
 Python 接口的 `return_video` 默认为 false。离线示例配置启用此项，以便 rollout 将预测 RGB 作为下一块的输入。使用自定义配置时，可通过 `--return-video` 启用当前块的 RGB 返回。Teacher forcing 和在线服务即使关闭逐块返回，也能保存完整的预测视频。保存在 CPU 上的 RGB 帧会随成功块数增加而占用更多内存。
 
 两种模式都会写出 `generated.mp4`、`actions.npz`、`actions.svg`、`blocks.jsonl` 和 `run.json`。Teacher forcing 还会写出真实视频 `ground_truth.mp4`，并在 NPZ 中保存以物理单位表示的真实动作和真实视频时间戳 `ground_truth_video_timestamps`。
+
+`blocks.jsonl` 每行的 `seconds` 记录该块的总耗时（秒），`timing` 保存 [Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L383) 返回的三项耗时（毫秒）。`vae_encode_ms` 统计观测编码，`kv_update_ms` 统计视频 KV 更新与重建，`denoise_ms` 统计完整采样。每块独立累计，IDM 的两次采样合计在 `denoise_ms` 中。图像解码等操作只计入总耗时。
 
 预测视频从第一帧生成画面开始，按完整块保存。真实视频从初始观测开始，到视频采样步幅（stride）能整除的最后一个有效源步为止。两份 MP4 的帧率都等于控制帧率除以视频采样步幅，NPZ 中的源时间戳保留数据集的原始时间。以默认分块配置为例，请求 35 个动作时，得到 35 个动作、16 帧预测视频和 9 帧真实视频。请求 3 个动作时，得到 3 个动作、8 帧预测视频和 1 帧真实视频。
 

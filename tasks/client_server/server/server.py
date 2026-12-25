@@ -68,7 +68,7 @@ class InferenceServer:
                     request = unpackb(message)
                     stage = "request processing"
                     result = self.session.infer(request)
-                    result["server_timing"] = dict(infer_ms=(time.perf_counter() - started) * 1000)
+                    result.setdefault("server_timing", {})["infer_ms"] = (time.perf_counter() - started) * 1000
                     stage = "response serialization/send"
                     connection.send(packb(result))
             except ConnectionClosed:

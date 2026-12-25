@@ -5,9 +5,10 @@ import copy
 import math
 import pathlib
 from collections import deque
-from contextlib import ExitStack
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict
 from functools import partial
+from time import perf_counter
 
 import torch
 
@@ -17,6 +18,7 @@ from veomni.data.causal_cosmos3.transforms.processing import ActionProcessor, Ge
 from veomni.data.causal_cosmos3.transforms.tokenization import build_prompt_tokenizer, tokenize_prompt
 from veomni.models import build_foundation_model
 from veomni.models.checkpoint.weights import load_model_weights
+from veomni.utils.device import create_event
 
 from ..cosmos3_core.inference_cache import CachedIDMInference, CachedPolicyInference
 from ..cosmos3_core.vae import Cosmos3VideoVAE
@@ -110,6 +112,7 @@ class CausalCosmos3Pipeline:
         self.model = model.eval().requires_grad_(False)
         self.vae, self.processor, self.tokenize = vae, processor, tokenize
         self.config, self.device = copy.deepcopy(config), torch.device(device)
+        self.timing = _PredictionTiming(self.device)
         self.source = self.config["source"]
         self.geometry = Geometry(**config.get("geometry", {}))
         if any(type(value) is not int for value in asdict(self.geometry).values()):
@@ -205,6 +208,7 @@ class CausalCosmos3Pipeline:
             raise ValueError(f"Expected finite positive fps, got {fps!r}")
         # Once clearing starts, an unsuccessful device reset invalidates the old prefix.
         self.needs_reset = True
+        self.timing.reset()
         self.caches = {}
         self._feedback = deque()
         self.vae.reset_stream()
@@ -305,7 +309,8 @@ class CausalCosmos3Pipeline:
 
     def _encode_observation(self, pixels):
         """Advance both VAE streams once for a single observation chunk."""
-        observed = self.vae.encode_stream(pixels).to(self.device)
+        with self.timing.measure("vae_encode_ms"):
+            observed = self.vae.encode_stream(pixels).to(self.device)
         decoded = self.vae.decode_stream(observed)
         if decoded.shape != pixels.shape or decoded.dtype != torch.uint8 or decoded.device.type != "cpu":
             raise ValueError(
@@ -346,8 +351,9 @@ class CausalCosmos3Pipeline:
         # all latents into one prefill would expose later frames to earlier blocks.
         for index, chunk in enumerate(chunks):
             observed = chunk if reuse_latents else self._encode_observation(chunk)
-            for cache in self.caches.values():
-                cache.update(observed, start_frame=start, reanchor=reanchor and index == 0)
+            with self.timing.measure("kv_update_ms"):
+                for cache in self.caches.values():
+                    cache.update(observed, start_frame=start, reanchor=reanchor and index == 0)
             start += observed.shape[1]
         self.next_latent_index = start
         return reanchor
@@ -360,25 +366,27 @@ class CausalCosmos3Pipeline:
             for key, value in self.sampling_options.items()
             if key not in ("negative_text_ids", "attention_backend", "position_options")
         }
-        return sampling.sample_block(
-            self.caches,
-            tables_by_branch,
-            predict=stage,
-            policy_graphs=self._policy_graphs,
-            start_frame=start_frame,
-            state=state,
-            state_mask=state_mask,
-            action_mask=action_mask,
-            **options,
-        )
+        with self.timing.measure("denoise_ms"):
+            return sampling.sample_block(
+                self.caches,
+                tables_by_branch,
+                predict=stage,
+                policy_graphs=self._policy_graphs,
+                start_frame=start_frame,
+                state=state,
+                state_mask=state_mask,
+                action_mask=action_mask,
+                **options,
+            )
 
     @torch.no_grad()
     def predict_next_block(self, block_input: BlockInput) -> BlockPrediction:
-        """Commit one observed prefix update and generate one complete target block."""
+        """Commit one observed prefix update and return one prediction with per-block timings."""
         block = block_input
         anchor = self._validate_input(block)
         state, _ = self.processor.normalize(anchor[None].float(), block.state_mask, "state")
         try:
+            self.timing.begin()
             context_reset = self.update_video_cache(block.pixels, task=block.task)
             n = self.next_latent_index
             tables_by_branch = {name: cache.prediction_tables(n) for name, cache in self.caches.items()}
@@ -396,8 +404,9 @@ class CausalCosmos3Pipeline:
             else:
                 video, _, video_seeds = self._sample_stage(stage="video", **args)
                 with ExitStack() as stack:
-                    for name, cache in self.caches.items():
-                        stack.enter_context(cache.temporary_video(video, tables_by_branch[name], n))
+                    with self.timing.measure("kv_update_ms"):
+                        for name, cache in self.caches.items():
+                            stack.enter_context(cache.temporary_video(video, tables_by_branch[name], n))
                     _, actions, action_seeds = self._sample_stage(
                         stage="action", state=state, state_mask=state_mask, **args
                     )
@@ -434,15 +443,60 @@ class CausalCosmos3Pipeline:
                 structured_prompt=self.structured_prompt,
                 geometry=asdict(self.geometry),
                 context_reset=context_reset,
+                timing=self.timing.finish(),
             )
             self._masks = block.state_mask.clone(), block.action_mask.clone()
             self.video_prediction.append(pixels)
             return result
         except Exception:
             self.needs_reset = True
+            self.timing.reset()
             self.caches.clear()
             if self._policy_graphs is not None:
                 self._policy_graphs.clear()
             self._feedback.clear()
             self.vae.reset_stream()
             raise
+
+
+class _PredictionTiming:
+    """Collect stage intervals only while a single prediction is in progress."""
+
+    def __init__(self, device):
+        self.cpu = device.type == "cpu"
+        self.events = []
+        self.totals = None
+
+    def reset(self):
+        self.events.clear()
+        self.totals = None
+
+    def begin(self):
+        self.events.clear()
+        self.totals = dict(vae_encode_ms=0.0, kv_update_ms=0.0, denoise_ms=0.0)
+
+    @contextmanager
+    def measure(self, name):
+        if self.totals is None:
+            # Standalone cache updates do not belong to a prediction.
+            yield
+        elif self.cpu:
+            started = perf_counter()
+            yield
+            self.totals[name] += (perf_counter() - started) * 1000
+        else:
+            start, end = create_event(enable_timing=True), create_event(enable_timing=True)
+            start.record()
+            yield
+            end.record()
+            self.events.append((name, start, end))
+
+    def finish(self):
+        # All markers are on the prediction stream. Wait once after CPU transfers.
+        if self.events:
+            self.events[-1][2].synchronize()
+            for name, start, end in self.events:
+                self.totals[name] += start.elapsed_time(end)
+        snapshot = self.totals
+        self.reset()
+        return snapshot

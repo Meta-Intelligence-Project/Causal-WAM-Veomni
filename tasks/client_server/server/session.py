@@ -218,6 +218,7 @@ class CausalCosmos3ServerSession:
             raise
         self.stage = "action conversion"
         response = dict(
+            server_timing=result.timing.copy(),
             action=self.adapter.split_actions(result.actions.numpy()),
             available_control_modes=self.adapter.available_control_modes,
             execute_steps=self.size,

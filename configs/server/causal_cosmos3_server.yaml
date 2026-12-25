@@ -32,7 +32,7 @@ adapter:
   right_arm_dof: 6
 return_video: false
 sampling:
-  npu_graph: false  # Policy denoising only. Requires BF16, npu_tnd and finite max_blocks.
+  npu_graph: true  # Policy denoising only. Disable with --no-npu-graph.
   max_blocks: 4  # Includes the prediction. null allows unbounded context.
   context_mode: sliding  # sliding advances one block, reset restarts from the latest frame.
   window_source: rgb  # Sliding only. rgb rebuilds both VAE streams, latent reuses streaming latents.

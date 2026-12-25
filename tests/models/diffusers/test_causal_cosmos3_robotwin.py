@@ -59,15 +59,25 @@ def test_server_rejects_missing_or_invalid_fps_before_loading_weights(tmp_path, 
 
 
 @pytest.mark.parametrize("fps_override", [None, 60])
-@pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
-def test_server_startup_uses_yaml_fps_or_cli_override(monkeypatch, caplog, fps_override, task):
+@pytest.mark.parametrize(
+    "task,graph_flag,expected_graph",
+    [
+        ("policy", None, True),
+        ("policy", "--npu-graph", True),
+        ("policy", "--no-npu-graph", False),
+        ("inverse_dynamics", "--no-npu-graph", False),
+    ],
+)
+def test_server_startup_uses_yaml_or_cli_override(monkeypatch, caplog, fps_override, task, graph_flag, expected_graph):
     import logging
 
     from tasks.client_server.server import server as server_module
 
     config = Path(__file__).resolve().parents[3] / "configs/server/causal_cosmos3_server.yaml"
     args = ["server", "--config", str(config), "--checkpoint", "unused", "--device", "cpu"]
-    args.extend(["--task", task, "--npu-graph" if task == "policy" else "--no-npu-graph"])
+    args.extend(["--task", task])
+    if graph_flag:
+        args.append(graph_flag)
     expected_fps = 30 if fps_override is None else fps_override
     if fps_override is not None:
         args.extend(
@@ -94,7 +104,7 @@ def test_server_startup_uses_yaml_fps_or_cli_override(monkeypatch, caplog, fps_o
     with caplog.at_level(logging.INFO, logger=server_module.__name__):
         server_module.main()
     assert loaded[0]["fps"] == expected_fps
-    assert loaded[0]["sampling"]["npu_graph"] is (task == "policy")
+    assert loaded[0]["sampling"]["npu_graph"] is expected_graph
     assert loaded[0]["sampling"]["max_blocks"] == (4 if fps_override is None else 2)
     assert "history" not in loaded[0]["sampling"]
     assert loaded[0]["sampling"]["context_mode"] == ("sliding" if fps_override is None else "reset")
@@ -227,7 +237,12 @@ def test_cached_server_reuses_text_and_measured_history_across_requests_and_rese
 @pytest.mark.parametrize("task", ["policy", "inverse_dynamics"])
 @pytest.mark.parametrize("context_mode,window_source", [("reset", "rgb"), ("sliding", "rgb"), ("sliding", "latent")])
 @pytest.mark.parametrize("max_blocks", [4, 1])
-def test_video_context_restart_keeps_episode_time_and_text(task, context_mode, window_source, max_blocks):
+def test_video_context_restart_keeps_episode_time_and_text(monkeypatch, task, context_mode, window_source, max_blocks):
+    from veomni.models.diffusers.causal_cosmos3.inference import pipeline
+
+    # One millisecond per timed interval, independent of model speed.
+    ticks = iter(range(1000))
+    monkeypatch.setattr(pipeline, "perf_counter", lambda: next(ticks) / 1000)
     session = policy_fixture(
         context_mode=context_mode, window_source=window_source, max_blocks=max_blocks, task=task, guidance=2
     )
@@ -247,6 +262,11 @@ def test_video_context_restart_keeps_episode_time_and_text(task, context_mode, w
             assert pipe.vae.resets == resets
         before = len(pipe.vae.inputs)
         result = session.infer(observation(step))
+        chunks = max_blocks if restart and sliding else 1
+        idm = task == "inverse_dynamics"
+        assert result["server_timing"] == pytest.approx(
+            dict(vae_encode_ms=chunks if window_source == "rgb" else 1, kv_update_ms=chunks + idm, denoise_ms=1 + idm)
+        )
         assert result["context_reset"] is restart
         assert result["observation_step"] == step and session.observation_step == step + 32
         assert pipe.next_latent_index == 1 + 2 * index
@@ -368,8 +388,12 @@ def test_real_websocket_metadata_single_client_errors_and_reconnect(task, expert
                 assert "idm_algorithm" not in client.metadata
                 with pytest.raises(Exception, match="1013"):
                     InferenceClient(uri)
-                client.reset(prompt="Move.")
+                assert set(client.reset(prompt="Move.")["server_timing"]) == {"infer_ms"}
                 result = client.infer(observation())
+                timing = result["server_timing"]
+                assert set(timing) == {"infer_ms", "denoise_ms", "kv_update_ms", "vae_encode_ms"}
+                assert all(np.isfinite(ms) and ms > 0 for ms in timing.values())
+                assert timing["infer_ms"] >= sum(ms for key, ms in timing.items() if key != "infer_ms")
                 assert "revision" not in result
                 assert client.actions(result).shape == (32, 14)
                 with pytest.raises(RuntimeError, match="observation_step=32"):
@@ -807,6 +831,16 @@ def test_client_saves_complete_last_prediction_even_if_execution_ends_early(tmp_
                 assert client.metadata["video_decode_mode"] == "whole_sequence"
                 assert client.metadata["video_includes_initial_observation"] is False
                 metrics = run_episode(Device(), client, prompt="move", output=tmp_path)
+                requests = json.loads((tmp_path / "requests.json").read_text())
+                assert len(requests) == 2
+                for record in requests:
+                    assert {
+                        "infer_ms",
+                        "denoise_ms",
+                        "kv_update_ms",
+                        "vae_encode_ms",
+                        "client_round_trip_ms",
+                    } <= record.keys()
                 assert metrics["return_video"] is return_video and metrics["executed_steps"] == 35
                 assert metrics["prediction_video_frames"] == 16
                 assert len(list(tmp_path.glob("step*_prediction.mp4"))) == (2 if return_video else 0)

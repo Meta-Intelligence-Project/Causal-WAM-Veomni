@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: OpenMDW-1.1
 """Canonical block boundaries shared by online and offline inference."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import torch
 
@@ -31,3 +31,4 @@ class BlockPrediction:
     structured_prompt: str
     geometry: dict
     context_reset: bool = False
+    timing: dict[str, float] = field(default_factory=dict)

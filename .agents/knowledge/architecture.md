@@ -215,6 +215,9 @@ The inference Pipeline manages max_blocks including the prediction block. Its re
 restarts from the latest endpoint. Sliding mode rebuilds video KV one causal block at
 a time from retained RGB or streamed latents. Each cache uses frame_ids[0] as the
 mRoPE origin while preserving the absolute prediction cursor.
+The Pipeline owns the stage timer and returns an independent `BlockPrediction.timing`
+per block. OfflineRunner writes it to `blocks.jsonl`. The online session copies it
+into `server_timing` and the WebSocket handler adds the request duration `infer_ms`.
 Offline inference uses the training source-FPS override from
 `meta/episodes.jsonl` for prompts and mRoPE. Its `ops_implementation` mapping
 must match training as well: switching BF16 RoPE/RMSNorm between eager and

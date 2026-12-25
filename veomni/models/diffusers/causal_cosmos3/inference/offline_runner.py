@@ -65,6 +65,7 @@ class CausalCosmos3OfflineRunner:
                 geometry=dict(result.geometry, padded_action_steps=len(result.actions) - valid_actions),
                 structured_prompt=result.structured_prompt,
                 seconds=time.monotonic() - begin,
+                timing=result.timing,
                 feedback=feedback,
             )
         )

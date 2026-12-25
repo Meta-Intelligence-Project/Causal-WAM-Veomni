@@ -26,7 +26,7 @@
 1. 使用固定的 `prompt` reset 服务端会话；连接和设备环境的创建、关闭由调用者负责。
 2. 若设备尚未结束，读取初始图像和状态，发送 `observation_step=0`。
 3. 接收动作块，经 [validate_action_chunk()](../../tasks/client_server/client/runtime.py#L279)
-   检查执行步数、动作形状和有限值，记录 `infer_ms` 与 `client_round_trip_ms`。
+   检查执行步数、动作形状和有限值，将响应中的 `server_timing` 展开到每条请求记录，并保存 `client_round_trip_ms`。
 4. 保存协议坐标下的完整预测动作块。可选执行
    [detect_eef_low_motion()](../../tasks/client_server/client/runtime.py#L299)：
    每臂分别计算相对预测块首帧的最大位置、旋转和夹爪偏差；仅当两臂均低于
@@ -39,10 +39,11 @@
 
 `client_round_trip_ms` 覆盖 `client.infer(request)` 的完整时间，包括封包、发送、
 服务端处理、响应接收和解包；观测读取、动作执行和本地文件保存不在这段计时内。
+动作预测记录包括服务端总耗时 `infer_ms` 及分阶段耗时 `vae_encode_ms`、`kv_update_ms` 和 `denoise_ms`，单位均为毫秒。
 reset 和最终预测视频请求不作为动作预测记录写入 `requests.json`。
 
 `InferenceClient.reset()` 发送 `reset=True`；服务端的
-[`CausalInferenceSession.reset()`](../../tasks/client_server/server/session.py#L101)
+[`CausalInferenceSession.reset()`](../../tasks/client_server/server/session.py#L102)
 调用 Pipeline reset，清理 VAE 编解码特征、各 CFG 分支 KV、latent 游标和累计 RGB。
 新连接获准后先自动 reset 再发送 metadata。出错连接终止，重连时使用新的真实观测。
 `return_video` 控制逐次预览；`finish_video` 读取所有成功块的 RGB 并返回 MP4。

@@ -4,7 +4,7 @@
 `cosmos_framework/inference/causal_action/`，使用
 `cosmos-causal-action-v3` WebSocket + MessagePack/NumPy 协议、原生 joint/EEF
 字典和客户端坐标转换。v3 将抽帧移到客户端，需同步升级两端。模型端使用 VeOmni 的
-[CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L106)。
+[CausalCosmos3Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L108)。
 运行时不依赖 Cosmos Framework checkout。
 
 服务端使用通用 unified55 状态/动作协议，不加载 RoboTwin 环境或资产。
@@ -58,8 +58,8 @@ client 的 RoboTwin 环境还需 NumPy、OpenCV 和带 `libx264` 的 FFmpeg 命�
 
    等待 `Causal inference listening`。支持 `--statistics`、`--adapter-config`、
    `--fps`、`--steps`、`--max-blocks`、`--context-mode`、`--window-source` 和 `--seed` 覆盖。
-   Ascend 上可加 `--npu-graph` 启用 [Policy 的 NPU 图回放](causal_cosmos3_inference.md#policy-的-npu-图回放)。
-   首次遇到新形状的请求会承担录图耗时。默认关闭，也可用 `--no-npu-graph` 覆盖 YAML。
+   Server 配置默认启用 [Policy 的 NPU 图回放](causal_cosmos3_inference.md#policy-的-npu-图回放)。
+   首次遇到新形状的请求会承担录图耗时。可用 `--no-npu-graph` 关闭，切换到 CPU 时也需关闭。
    默认 32 actions/block、20 步采样、guidance=1，
    每轮执行完整 32 步。服务端始终使用流式观测和跨请求 KV 缓存。升级旧启动脚本时，请删除
    `--kv-cache`、`--no-kv-cache` 和 `--observation-mode` 及其取值。无需分布式初始化。
@@ -168,8 +168,19 @@ Server 同时接收一个客户端。新连接获得占用后绑定执行设备�
 客户端还会将每次动作预测请求的 `client_round_trip_ms` 写入 `requests.json`，单位为毫秒。
 计时从调用 `client.infer(request)` 前开始，到包含 actions 的响应接收并解包后结束，
 包含请求封包、发送、服务端处理、响应传输和解包；不包含观测采集、动作执行和文件保存。
-同一条记录保留服务端的 `infer_ms`，用于分别查看服务端处理耗时和客户端完整请求耗时。
+每条记录还包含服务端响应 `server_timing` 中的四个字段，单位均为毫秒。
 reset 和 episode 结束时的 `finish_video` 请求不计入这些动作预测记录。
+
+| 字段 | 每次动作预测的计时范围 |
+| --- | --- |
+| `infer_ms` | 服务端收到完整消息后，从解包到准备好响应的总耗时，截止于响应封包前。 |
+| `vae_encode_ms` | 观测 RGB 的 VAE 编码。RGB 滑窗重建时累计窗口内各段编码，latent 滑窗只编码新观测。 |
+| `kv_update_ms` | 各 CFG 分支的观测视频 KV 更新，包含滑窗重建和 IDM 临时视频 KV 预填充。首次文本预填充单独执行，不计入此项。 |
+| `denoise_ms` | 完整采样阶段，含调度器和首次 NPU 录图。Policy 联合采样一次，IDM 累计视频和动作两阶段。 |
+
+[Pipeline 分阶段计时](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L462)在加速器上使用设备流事件，在 CPU 上使用单调时钟。
+每个 Block 都有独立的 `BlockPrediction.timing`。Server 将三项耗时复制到 `server_timing` 并补充 `infer_ms`。
+三项之和不覆盖全部 `infer_ms`，例如图像拼接、VAE 解码和动作后处理只计入总耗时。
 
 [Server 配置](../../configs/server/causal_cosmos3_server.yaml)默认使用 4 块的 RGB 滑窗。
 
