@@ -4069,6 +4069,8 @@ def test_standalone_block_stats(tmp_path):
     rng = np.random.default_rng(1)
     x, y = (rng.normal(size=(40, 55)).astype("float32") for _ in range(2))
     mask = np.tile(np.arange(55) < 51, (40, 1))
+    action_mask = mask.copy()
+    action_mask[:, 50] = False
     x[2, 17:21] = 0
     x[:, 52] = np.nan
     pq.write_table(
@@ -4079,7 +4081,7 @@ def test_standalone_block_stats(tmp_path):
                 state_unified=x.tolist(),
                 action_unified=y.tolist(),
                 mask_state=mask.tolist(),
-                mask_action=mask.tolist(),
+                mask_action=action_mask.tolist(),
             )
         ),
         root / "data/chunk-000/file-000.parquet",
@@ -4100,12 +4102,15 @@ def test_standalone_block_stats(tmp_path):
     assert stats["provenance"]["available_blocks"] == 4
     assert stats["provenance"]["skipped_invalid_blocks"] == 1
     assert stats["provenance"]["blocks"] == 3
+    assert stats["provenance"]["sources"] == [
+        dict(source=str(root), blocks=3, state_mask=mask[0].tolist(), action_mask=action_mask[0].tolist())
+    ]
     ids = np.arange(3, 6)[:, None] + np.arange(32)
     raw = dict(
         state=torch.from_numpy(np.vstack([x[ids].reshape(-1, 55), x[37]])),
         action=torch.from_numpy(y[ids].reshape(-1, 55)),
         state_mask=torch.from_numpy(mask[0]),
-        action_mask=torch.from_numpy(mask[0]),
+        action_mask=torch.from_numpy(action_mask[0]),
         real_action_steps=96,
     )
     encoded = ActionProcessor(None)(
@@ -4114,7 +4119,7 @@ def test_standalone_block_stats(tmp_path):
     ActionProcessor(output)
     for name, values in (("state", encoded["states"]), ("action", encoded["action"])):
         result = stats[name]
-        assert result["valid"] == mask[0].tolist()
+        assert result["valid"] == raw[f"{name}_mask"].tolist()
         assert result["valid_counts"][0] == len(values)
         assert result["low"][17:21] == [-1] * 4
         assert result["high"][24:28] == [1] * 4
@@ -4198,6 +4203,12 @@ def test_parallel_action_stats_launchers(tmp_path):
     }
     stats = json.loads(results[0][0])
     assert stats["provenance"]["skipped_invalid_blocks"] == 64
+    expected_sources = [
+        dict(source=str(root), blocks=count, state_mask=mask[i].tolist(), action_mask=mask[i].tolist())
+        for i, count in [(0, 2), (33, 3)]
+    ]
+    for payload in results[0]:
+        assert json.loads(payload)["provenance"]["sources"] == expected_sources
     assert stats["state"]["valid_counts"][:2] == [5, 3]
     assert stats["action"]["valid_counts"][:2] == [160, 96]
     assert stats["state"]["mean"][0] == np.mean([0, 33, 34, 35, 68])
@@ -4270,6 +4281,12 @@ def test_merge_root_action_stats(tmp_path):
     assert result["provenance"]["method"] == "root_quantile_envelope"
     assert result["provenance"]["blocks"] == 4
     assert result["provenance"]["discovered_roots"] == 3
+    sources = result["provenance"]["sources"]
+    assert [(s["source"], s["blocks"]) for s in sources] == [
+        (records[i]["lerobot_path"], n) for i, n in enumerate([1, 3])
+    ]
+    assert [s["state_mask"][1] for s in sources] == [False, True]
+    assert json.loads(originals[2])["provenance"]["sources"] == []
     assert merge([str(tmp_path / "*" / "clean")]) == result
     for field, steps in [("state", 1), ("action", 32)]:
         stats = result[field]
@@ -4296,6 +4313,19 @@ def test_merge_root_action_stats(tmp_path):
         merge([merged])
     with pytest.raises(ValueError, match="No valid blocks"):
         merge([paths[2]])
+    legacy = json.loads(originals[0])
+    del legacy["provenance"]["sources"]
+    paths[0].write_text(json.dumps(legacy))
+    with pytest.raises(ValueError, match="sources"):
+        merge(paths)
+    corrupt = json.loads(originals[1])
+    corrupt["provenance"]["sources"][0]["action_mask"][1] = False
+    paths[1].write_text(json.dumps(corrupt))
+    with pytest.raises(ValueError, match="sources"):
+        merge([paths[1]])
+    resumed = subprocess.run([*compute, *options, "--resume"], check=True, text=True, capture_output=True)
+    assert resumed.stdout.count("reused ") == 1
+    assert [p.read_bytes() for p in paths] == originals
     incompatible = json.loads(paths[1].read_text())
     incompatible["provenance"]["geometry"]["actions_per_block"] = 16
     paths[1].write_text(json.dumps(incompatible))

@@ -12,6 +12,7 @@ import hashlib
 import json
 import os
 import time
+from collections import Counter
 from concurrent.futures import ProcessPoolExecutor, ThreadPoolExecutor
 from pathlib import Path
 
@@ -118,6 +119,7 @@ def collect(root, paths, block, index, selection):
     import pyarrow.parquet as pq
 
     samples = {name: [bytearray() for _ in range(55)] for name in ("state", "action")}
+    mask_counts = Counter()
     info = json.loads((root / "meta/info.json").read_text())
     windows = {}
     if index:
@@ -178,6 +180,9 @@ def collect(root, paths, block, index, selection):
                 bad = any_in_window(bx, block + 1) | any_in_window(by, block)
                 invalid += int(bad[chosen].sum())
                 chosen = chosen[~bad[chosen]]
+                if not len(chosen):
+                    continue
+                mask_counts[tuple(s.tolist()), tuple(a.tolist())] += len(chosen)
                 used += len(chosen)
                 for offset in range(0, len(chosen), 2048):
                     ids = chosen[offset : offset + 2048]
@@ -188,7 +193,11 @@ def collect(root, paths, block, index, selection):
         raise ValueError(f"Incomplete root {root}: {frames} frames, {len(seen)} episodes")
     if selection is not None and selection - seen:
         raise ValueError(f"Unknown episodes in {root}: {sorted(selection - seen)}")
-    return samples, dict(
+    sources = [
+        dict(source=str(root), blocks=count, state_mask=list(s), action_mask=list(a))
+        for (s, a), count in sorted(mask_counts.items())
+    ]
+    row = dict(
         root=str(root),
         episodes=len(seen if selection is None else selection),
         frames=selected_frames,
@@ -196,6 +205,7 @@ def collect(root, paths, block, index, selection):
         skipped_invalid_blocks=invalid,
         blocks=used,
     )
+    return samples, sources, row
 
 
 def summarize(column, i):
@@ -241,6 +251,44 @@ def input_signature(root, paths, selection, block, index):
     return digest.hexdigest()
 
 
+def validate_sources(data):
+    """Require complete block coverage and agreement with per-channel sample counts."""
+    meta = data["provenance"]
+    root = meta["roots"][0]
+    sources = meta.get("sources")
+    if not isinstance(sources, list):
+        raise ValueError("Missing provenance.sources. Rerun compute_action_stats.py --resume")
+
+    blocks = 0
+    counts = {"state": [0] * 55, "action": [0] * 55}
+    for source in sources:
+        if not isinstance(source, dict) or source.get("source") != root["root"]:
+            raise ValueError("Unexpected root in provenance.sources")
+        n = source.get("blocks")
+        if type(n) is not int or n <= 0:
+            raise ValueError("Invalid block count in provenance.sources")
+        blocks += n
+        for name, totals in counts.items():
+            mask = source.get(f"{name}_mask")
+            if (
+                not isinstance(mask, list)
+                or len(mask) != 55
+                or not all(type(x) is bool for x in mask)
+                or not any(mask)
+            ):
+                raise ValueError(f"Invalid {name}_mask in provenance.sources")
+            for i, active in enumerate(mask):
+                if active:
+                    totals[i] += n
+
+    if blocks != root["blocks"] or blocks != meta["blocks"]:
+        raise ValueError("Block counts disagree with provenance.sources")
+    for name, totals in counts.items():
+        steps = meta["geometry"]["actions_per_block"] if name == "action" else 1
+        if [n * steps for n in totals] != data[name]["valid_counts"]:
+            raise ValueError(f"{name} valid_counts disagree with provenance.sources")
+
+
 def process(job):
     root, selection, manifest, args = job
     output = root / ROOT_STATS
@@ -250,9 +298,11 @@ def process(job):
     signature = input_signature(root, paths, selection, args.block, index)
     if args.resume and output.is_file():
         try:
-            previous = json.loads(output.read_text())["provenance"]
-        except (json.JSONDecodeError, UnicodeDecodeError, KeyError, TypeError):
-            # A previous run may have been interrupted while writing the JSON.
+            data = json.loads(output.read_text())
+            validate_sources(data)
+            previous = data["provenance"]
+        except (ValueError, KeyError, IndexError, TypeError):
+            # Recompute interrupted or legacy files without complete mask records.
             previous = {}
         if (
             previous.get("input_signature") == signature
@@ -261,7 +311,7 @@ def process(job):
         ):
             return previous["blocks"], f"reused {output}"
 
-    samples, row = collect(root, paths, args.block, index, selection)
+    samples, sources, row = collect(root, paths, args.block, index, selection)
     result = {
         "provenance": dict(
             kind="fitted",
@@ -277,6 +327,7 @@ def process(job):
             discovered_roots=1,
             manifests=manifests,
             roots=[row],
+            sources=sources,
             **{k: v for k, v in row.items() if k != "root"},
         )
     }
