@@ -24,10 +24,20 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-4}"
 export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:True}"
 export WANDB_MODE=offline
 
-TRAIN_CONFIG="${TRAIN_CONFIG:-configs/dit/posttraining/causal_cosmos3_edge_action_frame_distill_4step.yaml}"
-MODEL_PATH="${MODEL_PATH:-$REPO_ROOT/outputs/posttrain/1230poc_posttrain_action_prefix_1222/hf_ckpt_step_2018}"
+TRAIN_CONFIG="${TRAIN_CONFIG:-configs/dit/posttraining/causal_cosmos3_edge_action_frame_distill.yaml}"
+POSTTRAIN_DIR="${POSTTRAIN_DIR:-$REPO_ROOT/outputs/posttrain/posttrain_1230poc_1225_action_prefix}"
+if [[ -z "${MODEL_PATH:-}" ]]; then
+    MODEL_PATH="$(ls -d "$POSTTRAIN_DIR"/checkpoints/global_step_*/hf_ckpt 2>/dev/null | sort -V | tail -n 1 || true)"
+    if [[ -z "$MODEL_PATH" ]]; then
+        MODEL_PATH="$(ls -d "$POSTTRAIN_DIR"/hf_ckpt_step_* 2>/dev/null | sort -V | tail -n 1 || true)"
+    fi
+    if [[ -z "$MODEL_PATH" ]]; then
+        echo "Error: No checkpoints/global_step_*/hf_ckpt or hf_ckpt_step_* found under $POSTTRAIN_DIR. Run post-training and export HF checkpoint first, or pass MODEL_PATH=/path/to/hf_ckpt." >&2
+        exit 1
+    fi
+fi
 DATA_CONFIG="${DATA_CONFIG:-configs/data/action_datasets.yaml}"
-OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/outputs/distill/1230poc_posttrain_action_prefix_1222_distill_from_step2018}"
+OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/outputs/distill/distill_1230poc_1225_action_prefix}"
 
 # 当 MODEL_PATH 为独立 hf_ckpt 目录（不含 text_tokenizer/ 和 vae/）时，可通过以下变量指定基础资源路径。
 EXTRA_ARGS=()

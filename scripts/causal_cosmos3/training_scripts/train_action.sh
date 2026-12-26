@@ -18,7 +18,7 @@ export WANDB_MODE=offline
 
 MODEL_PATH="${MODEL_PATH:-/mnt/sfs_turbo/public/ckpts/BaseModel/1215/posttraining_init_120k_step}"
 DATA_CONFIG="${DATA_CONFIG:-configs/data/action_datasets.yaml}"
-OUTPUT_DIR="${OUTPUT_DIR:-outputs/posttrain/pick_up_cable_posttrain}"
+OUTPUT_DIR="${OUTPUT_DIR:-outputs/posttrain/posttrain_1230poc_1225_action_prefix}"
 export WANDB_DIR="${WANDB_DIR:-$OUTPUT_DIR}"
 export LOG_FILE="$OUTPUT_DIR/log.txt"
 mkdir -p "$OUTPUT_DIR" "$WANDB_DIR"

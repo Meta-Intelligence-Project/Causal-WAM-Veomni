@@ -8,12 +8,12 @@ validation:
   max_episodes_per_source: 5  # cap each source after pooling all its roots
   seed: 73
 sources:
-  - name: 1230poc
+  - name: 1230poc_1225
     weight: 1
     train_episode_fraction: 1.0  # per-source training episode fraction in (0, 1]
     roots:
-      - /mnt/sfs_turbo/public/datasets/posttrain/1230poc/*_lerobot_v3_55d
-    statistics: /mnt/sfs_turbo/public/datasets/posttrain/1230poc/stats.json
+      - /mnt/sfs_turbo/public/datasets/posttrain/1230poc_1225/*_lerobot_v3_55d
+    statistics: /mnt/sfs_turbo/public/datasets/posttrain/1230poc_1225/stats.json
     columns:
       state: state_unified
       target: action_unified

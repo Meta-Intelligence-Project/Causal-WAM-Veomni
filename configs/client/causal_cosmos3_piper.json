@@ -1,5 +1,5 @@
 {
-  "prompt": "use the right arm to pick up the tape pack from the box in the bottom center",
+  "prompt": "use the left arm to pick up the tape pack from the box in the bottom center",
   "client": {
     "control_mode": "movejs",
     "max_chunks": 128,
