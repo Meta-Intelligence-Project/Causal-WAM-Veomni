@@ -137,6 +137,7 @@ def read_inputs(inputs):
 def merge(inputs):
     state, action = ChannelStats(), ChannelStats()
     roots = {}
+    sources = []
     manifests = set()
     for path, data in read_inputs(inputs):
         try:
@@ -162,6 +163,8 @@ def merge(inputs):
                 raise ValueError("Invalid block size or root counters")
             state.update(data["state"], row["blocks"])
             action.update(data["action"], row["blocks"] * block)
+            compute.validate_sources(data)
+            sources.extend(meta["sources"])
             roots[root] = row
             manifests.update(meta.get("manifests", []))
         except (KeyError, TypeError, ValueError) as exc:
@@ -180,6 +183,7 @@ def merge(inputs):
             discovered_roots=len(roots),
             manifests=sorted(manifests),
             roots=list(roots.values()),
+            sources=sources,
             **{k: sum(r[k] for r in roots.values()) for k in COUNTERS},
         ),
     )

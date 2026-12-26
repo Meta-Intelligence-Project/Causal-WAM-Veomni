@@ -645,12 +645,13 @@ def test_nullable_views_match_training_teacher_initial_npz_and_rollout(
     multiview_root, tmp_path, monkeypatch, left, right
 ):
     import veomni.data.causal_cosmos3.readers.lerobot as reader
+    from tests.models.diffusers.test_causal_cosmos3_inference import block_fixture
     from veomni.data.causal_cosmos3.readers.observation import (
         read_initial_observation,
         read_npz_observation,
         read_teacher_window,
     )
-    from veomni.models.diffusers.causal_cosmos3.inference import rollout_sample
+    from veomni.models.diffusers.causal_cosmos3.inference import offline_runner
 
     colors = dict(head=13, hand_left=31, hand_right=79)
     monkeypatch.setattr(
@@ -690,7 +691,6 @@ def test_nullable_views_match_training_teacher_initial_npz_and_rollout(
         geometry=ds.geometry,
         tokenize=tokenize,
         task="policy",
-        history=1,
     )
     initial = read_initial_observation(
         multiview_root,
@@ -723,20 +723,11 @@ def test_nullable_views_match_training_teacher_initial_npz_and_rollout(
     for obs in (initial, npz):
         assert obs.camera_presence == (True, left, right)
         torch.testing.assert_close(obs.image, training["video"][:, :1], atol=0, rtol=0)
-        sample, _ = rollout_sample(
-            obs,
-            obs.state,
-            obs.image,
-            source=source,
-            processor=ds.processor,
-            geometry=ds.geometry,
-            tokenize=tokenize,
-            history_blocks=1,
-            valid=32,
-        )
-        assert sample["prompt"] == training["prompt"]
-        assert sample["camera_presence"] == training["camera_presence"]
-        torch.testing.assert_close(sample["text_token_ids"], training["text_token_ids"], atol=0, rtol=0)
+        pipe, _ = block_fixture(return_video=True)
+        pipe.source, pipe.processor = source, ds.processor
+        monkeypatch.setattr(offline_runner, "read_initial_observation", lambda *args, obs=obs, **kwargs: obs)
+        result = offline_runner.CausalCosmos3OfflineRunner(pipe).rollout(dataset=multiview_root, horizon=32)
+        assert result.blocks[0]["structured_prompt"] == training["prompt"]
 
 
 def test_resolve_camera_roles_validates_explicit_mapping():
@@ -3496,6 +3487,32 @@ def test_inference_initial_reader_requests_only_one_observation(roots, monkeypat
 
 
 @pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+@pytest.mark.parametrize("stride", [2, 4])
+def test_inference_reader_samples_endpoints_relative_to_start(roots, monkeypatch, stride):
+    import veomni.data.causal_cosmos3.readers.lerobot as reader
+    from veomni.data.causal_cosmos3.readers.observation import read_teacher_window
+    from veomni.data.causal_cosmos3.transforms.processing import Geometry
+
+    def decode(path, timestamps, output, **kwargs):
+        output[:] = np.rint(timestamps * 30).astype(np.uint8)[None, :, None, None]
+
+    monkeypatch.setattr(reader, "decode_into", decode)
+    sample = read_teacher_window(
+        roots[0],
+        17,
+        3,
+        64,
+        source=dict(cameras=dict(head="cam"), viewpoint="ego_view"),
+        processor=ActionProcessor(statistics()),
+        geometry=Geometry(video_stride=stride),
+        tokenize=tokenize,
+        task="policy",
+    )
+    assert sample["video"][0, :, 0, 0].tolist() == list(range(3, 68, stride))
+    assert sample["conditioning_fps"] == 25 / stride
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
 def test_inference_fps_prompt_and_payload_match_training_dataset(roots, monkeypatch):
     import veomni.data.causal_cosmos3.readers.lerobot as reader
     from veomni.data.causal_cosmos3.readers.observation import read_teacher_window
@@ -3514,7 +3531,6 @@ def test_inference_fps_prompt_and_payload_match_training_dataset(roots, monkeypa
         geometry=training.geometry,
         tokenize=tokenize,
         task="policy",
-        history=3,
     )
     assert actual["conditioning_fps_action"] == expected["conditioning_fps_action"] == 25
     assert actual["conditioning_fps"] == expected["conditioning_fps"] == 6.25
@@ -3579,7 +3595,6 @@ def test_inference_exports_measured_gt_before_normalization_clipping(roots, monk
         geometry=Geometry(),
         tokenize=tokenize,
         task="policy",
-        history=1,
     )
     assert sample["action"][:, 0].eq(1.5).all()
     torch.testing.assert_close(sample["ground_truth_actions"][:, 0], torch.arange(1, 33, dtype=torch.float32))
@@ -4099,6 +4114,8 @@ def test_standalone_block_stats(tmp_path):
     rng = np.random.default_rng(1)
     x, y = (rng.normal(size=(40, 55)).astype("float32") for _ in range(2))
     mask = np.tile(np.arange(55) < 51, (40, 1))
+    action_mask = mask.copy()
+    action_mask[:, 50] = False
     x[2, 17:21] = 0
     x[:, 52] = np.nan
     pq.write_table(
@@ -4109,7 +4126,7 @@ def test_standalone_block_stats(tmp_path):
                 state_unified=x.tolist(),
                 action_unified=y.tolist(),
                 mask_state=mask.tolist(),
-                mask_action=mask.tolist(),
+                mask_action=action_mask.tolist(),
             )
         ),
         root / "data/chunk-000/file-000.parquet",
@@ -4130,12 +4147,15 @@ def test_standalone_block_stats(tmp_path):
     assert stats["provenance"]["available_blocks"] == 4
     assert stats["provenance"]["skipped_invalid_blocks"] == 1
     assert stats["provenance"]["blocks"] == 3
+    assert stats["provenance"]["sources"] == [
+        dict(source=str(root), blocks=3, state_mask=mask[0].tolist(), action_mask=action_mask[0].tolist())
+    ]
     ids = np.arange(3, 6)[:, None] + np.arange(32)
     raw = dict(
         state=torch.from_numpy(np.vstack([x[ids].reshape(-1, 55), x[37]])),
         action=torch.from_numpy(y[ids].reshape(-1, 55)),
         state_mask=torch.from_numpy(mask[0]),
-        action_mask=torch.from_numpy(mask[0]),
+        action_mask=torch.from_numpy(action_mask[0]),
         real_action_steps=96,
     )
     encoded = ActionProcessor(None)(
@@ -4144,7 +4164,7 @@ def test_standalone_block_stats(tmp_path):
     ActionProcessor(output)
     for name, values in (("state", encoded["states"]), ("action", encoded["action"])):
         result = stats[name]
-        assert result["valid"] == mask[0].tolist()
+        assert result["valid"] == raw[f"{name}_mask"].tolist()
         assert result["valid_counts"][0] == len(values)
         assert result["low"][17:21] == [-1] * 4
         assert result["high"][24:28] == [1] * 4
@@ -4228,6 +4248,12 @@ def test_parallel_action_stats_launchers(tmp_path):
     }
     stats = json.loads(results[0][0])
     assert stats["provenance"]["skipped_invalid_blocks"] == 64
+    expected_sources = [
+        dict(source=str(root), blocks=count, state_mask=mask[i].tolist(), action_mask=mask[i].tolist())
+        for i, count in [(0, 2), (33, 3)]
+    ]
+    for payload in results[0]:
+        assert json.loads(payload)["provenance"]["sources"] == expected_sources
     assert stats["state"]["valid_counts"][:2] == [5, 3]
     assert stats["action"]["valid_counts"][:2] == [160, 96]
     assert stats["state"]["mean"][0] == np.mean([0, 33, 34, 35, 68])
@@ -4300,6 +4326,12 @@ def test_merge_root_action_stats(tmp_path):
     assert result["provenance"]["method"] == "root_quantile_envelope"
     assert result["provenance"]["blocks"] == 4
     assert result["provenance"]["discovered_roots"] == 3
+    sources = result["provenance"]["sources"]
+    assert [(s["source"], s["blocks"]) for s in sources] == [
+        (records[i]["lerobot_path"], n) for i, n in enumerate([1, 3])
+    ]
+    assert [s["state_mask"][1] for s in sources] == [False, True]
+    assert json.loads(originals[2])["provenance"]["sources"] == []
     assert merge([str(tmp_path / "*" / "clean")]) == result
     for field, steps in [("state", 1), ("action", 32)]:
         stats = result[field]
@@ -4326,6 +4358,19 @@ def test_merge_root_action_stats(tmp_path):
         merge([merged])
     with pytest.raises(ValueError, match="No valid blocks"):
         merge([paths[2]])
+    legacy = json.loads(originals[0])
+    del legacy["provenance"]["sources"]
+    paths[0].write_text(json.dumps(legacy))
+    with pytest.raises(ValueError, match="sources"):
+        merge(paths)
+    corrupt = json.loads(originals[1])
+    corrupt["provenance"]["sources"][0]["action_mask"][1] = False
+    paths[1].write_text(json.dumps(corrupt))
+    with pytest.raises(ValueError, match="sources"):
+        merge([paths[1]])
+    resumed = subprocess.run([*compute, *options, "--resume"], check=True, text=True, capture_output=True)
+    assert resumed.stdout.count("reused ") == 1
+    assert [p.read_bytes() for p in paths] == originals
     incompatible = json.loads(paths[1].read_text())
     incompatible["provenance"]["geometry"]["actions_per_block"] = 16
     paths[1].write_text(json.dumps(incompatible))

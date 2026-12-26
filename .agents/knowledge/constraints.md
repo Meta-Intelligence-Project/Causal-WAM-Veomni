@@ -265,13 +265,19 @@ Core files:
 
 ## Causal Cosmos3 numerical compatibility
 
-- Online Policy serving retains streaming VAE features and measured latents
-  only within a `max_blocks` segment. On rollover, validate feedback first,
-  reset VAE features/shape and latent history, then encode only the latest
-  image with its same-time measured state. Keep global observation steps and
-  sampling revisions monotonic while resetting model-local block positions.
-  Never append predicted pixels/actions to the real observation history.
-  Explicit reset/disconnect/inference failure also release VAE session state.
+- Online Policy and IDM use v3 client-side stride sampling. Append only measured
+  observations to persistent video KV. Validate the entire feedback before rollover.
+  In reset mode restart both VAE streams from the latest image. In sliding mode
+  replay the anchor followed by max_blocks - 1 complete feedback blocks in order.
+  RGB replay resets both VAE streams. Latent replay preserves them and encodes only
+  new feedback. Rebuild video KV with window-local mRoPE, retain text KV and keep
+  the global observation and prediction cursors monotonic.
+  Store complete predicted RGB blocks on CPU. Export is repeatable. Clear the episode
+  on explicit reset, next connection initialization or shutdown. Failed computation
+  invalidates KV and VAE state while keeping prior successful RGB until reset.
+- Cached denoising follows the checkpoint's expert modes. Only target rows receive
+  time embeddings. Action and State bypass SKIP_ACTION layers and contribute no KV
+  there. JOINT_ACTION supports unequal query head counts with shared KV geometry.
 - `data.samples_per_pack` is a Cosmos3 recipe-local opt-in for all-frame_anchor,
   overriding max_seq_len/buffer. micro_batch_size=1 and global_batch_size still
   count packs. Only sample_uniform uses finite epochs: pad sampler indices to
@@ -362,10 +368,6 @@ Core files:
   outputs, timestep gradients and parameter gradients with an independent FP32
   MLP oracle. A raw source `TimestepEmbedder` call without the VFM caller's
   precision context is not a valid native BF16 reference.
-  Prediction recording owns separate CPU latent segments: automatic rollover must
-  preserve them; explicit reset/disconnect/inference failure clears them. Decode
-  segments independently and drop subsequent initial frames when exporting MP4.
-  Successful export clears recording only, never the live streaming encoder.
 
 ## FlexAttention
 

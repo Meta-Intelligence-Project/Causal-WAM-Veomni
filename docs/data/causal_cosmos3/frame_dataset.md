@@ -449,6 +449,15 @@ root 数量限制。内层 `--quantile-workers`（`QUANTILE_WORKERS`）控制每
 `statistics: "{root}/meta/causal_action_stats.json"`。中断后可用 `--resume` 重跑，复用入选 ID、
 块长、路径、源文件大小和修改时间均匹配的结果。若修改数据时保留了大小和时间戳，请强制重算。
 
+`provenance.roots` 保留每个 root 的计数。`provenance.sources` 按 root 内实际参与统计的
+`(state_mask, action_mask)` 组合分别记录 `source`（root 路径）、`blocks`（有效块数）和两组
+55 维布尔掩码。同一组合跨 episode 累计，过滤掉的块不参与计数。没有有效块时写入空列表。
+在线 Server 只在所有记录的掩码组合唯一时自动推断。多种组合需要显式配置
+[`adapter.state_mask` 和 `adapter.action_mask`](../../usage/causal_cosmos3_robotwin.md#状态动作与掩码)。
+
+旧版单 root 统计缺少 `sources` 时，使用原来的输入、块长和窗口参数执行计算脚本，
+`--resume` 会自动重算这些文件。随后重新合并，更新 Server 使用的统计文件。
+
 ### 按 source 合并
 
 [merge_action_stats.py](../../../scripts/causal_cosmos3/stats_scripts/merge_action_stats.py) 只依赖 NumPy。
@@ -456,6 +465,8 @@ root 数量限制。内层 `--quantile-workers`（`QUANTILE_WORKERS`）控制每
 使用训练清单时还会通过文件元数据和 episode ID 校验统计结果是否匹配，目录模式直接合并已有结果。
 缺失文件、重复的单 root JSON、不同块长、不同窗口索引设置或已合并的统计量会报错。
 没有有效块的 root 保留零计数，所有输入都没有有效块时会报错。
+合并结果保留各 root 的 `sources`。如果来源记录缺失、有效块总数或按维度统计的样本数与掩码不符，
+脚本会报告对应输入文件并停止合并。
 默认将 `merged_action_stats.json` 写到多个 root 的共同父目录，单 root 时写到其 `meta/` 下。
 也可用 `--output` 显式指定合并文件名。
 

@@ -1,158 +1,131 @@
-# Causal Cosmos3 independent inference
+# Causal Cosmos3 离线推理使用说明
 
-The [CLI](../../tasks/infer/infer_causal_cosmos3.py) runs a complete trained model
-on one NPU, reusing the native network, action transforms, tokenizer, packing
-and Wan VAE. It creates no Trainer, optimizer, training FSDP wrapper or validation
-callback. Existing training and validation loss are unchanged.
+[推理命令行工具](../../tasks/infer/infer_causal_cosmos3.py)在单个设备上运行训练好的完整模型。Policy 和逆动力学（IDM）任务共用同一套分块推理流程和流式 Wan VAE。
 
-## Two conditioning modes
+## 选择反馈模式和推理任务
 
-- `teacher_forcing`: every block uses measured clean video history and its
-  measured state. `forward_dynamics` conditions on measured actions;
-  `inverse_dynamics` conditions on measured video; `policy` predicts both.
-  `--task all` runs all three separately. Predictions are saved, while the next
-  block again uses ground truth. This is a preview under measured conditions.
-- `rollout`: Policy starts with exactly one image/state observation. Generated
-  RGB uint8 pixels are decoded and re-encoded through the VAE for history.
-  The last valid absolute action becomes the next block's state. The reader
-  requests one state row and one timestamp per camera, without future targets
-  or future subtask text. This is model-only open-loop feedback, assuming the
-  predicted targets are executed; it does not measure environment success.
+| 模式 | 下一块使用的观测 |
+| --- | --- |
+| `teacher_forcing` | 数据集中的 RGB 帧，以及块边界处实测的机器人物理状态 |
+| `rollout` | 上一块解码得到的 uint8 RGB 预测帧，以及该块最后一个有效的绝对动作，后者作为下一块的起始状态 |
 
-## Load trained weights
+`--task policy` 联合生成视频和动作。`--task inverse_dynamics` 分两个阶段执行。每块先根据文本和历史视频生成当前块的视频，每个 CFG 分支分别预填充一次生成视频的 KV。随后，每个动作去噪步都使用这段视频的 KV 和当前机器人状态。两个阶段分别执行配置中的完整采样序列。使用数据集时，读取器提供首帧。采用 `teacher_forcing` 时，读取器还提供每个已完成区间的实测反馈。
 
-[`CausalCosmos3Pipeline`](../../veomni/models/diffusers/causal_cosmos3/inference.py)
-exposes `teacher_forcing(dataset, episode, start, horizon, task=...)` and
-`rollout(dataset=... | input_npz=..., horizon=..., ...)`. It requires the final
-trained config, including the shared 55D action/state interfaces. Missing trained
-parameters fail. Base-model initialization skip rules are disabled.
-The pipeline, block sampling, generation loops and result export share the
-single `inference.py` entrypoint, following MiniMax H3's organization. The UniPC
-scheduler lives in `cosmos3_core/unipc.py`.
+### 时间维度抽帧
 
-VeOmni training DCP checkpoints load directly, without an HF export. Pass a
-specific `--checkpoint RUN/checkpoints/global_step_N`. The loader reads
-`global_step_N/model/ckpt` and `RUN/model_assets/config.json` using the fixed
-training directory layout. It reads only model weights, validates all parameter
-names and shapes, and restores them in one process at the requested dtype/device.
-No optimizer state or training process group is needed. This reuses
-`dcp_to_torch_state_dict` to read the full weights into CPU memory, then applies
-`load_state_dict(strict=True)` to the inference model. Allow host memory for
-the full state dict and temporary copies, and device memory for the full model.
+离线 CLI 和在线客户端都保留首帧，然后每执行 `geometry.video_stride` 个动作取一帧。默认每块 32 个动作、步幅 4，首块预测只使用初始观测，下一块使用第 4、8、…、32 步后的 8 帧。
 
-Local HF safetensors checkpoint directories are also supported, including
-single-file and sharded weights. The loader identifies DCP by
-`model/ckpt/.metadata`, and HF by `model.safetensors` or
-`model.safetensors.index.json` in the supplied directory. Missing or ambiguous
-format markers raise an error. HF uses the existing weight loader and defaults
-to `config.json` inside the supplied directory. A failed DCP load does not fall
-back to HF. Both paths require complete trained weights, including action/state
-parameters, with matching names and shapes.
+- `teacher_forcing` 的[数据读取器](../../veomni/data/causal_cosmos3/readers/lerobot.py#L405)按相对于 `--start` 的步数查询视频。若 `--start 3`，首帧为 3，下一块的观测为 7、11、…、35。Runner 按块切分已采样的序列，GT 视频只保留真实区间内的采样点。
+- `rollout` 从数据集或 NPZ 读取首帧。模型解码的视频已经按 `fps / video_stride` 生成，Runner 直接回馈完整预测块，不再抽帧。
 
-For either format, `--model-config` (or `model_config` in the inference YAML)
-overrides the model config path. HF weights can therefore reuse the trained
-run's config without copying it into the HF directory:
+## 加载训练权重
 
-```bash
-bash scripts/causal_cosmos3/inference_scripts/serve_action.sh \
-  --checkpoint /path/to/hf_weights \
-  --model-config /path/to/RUN/model_assets/config.json \
-  --config /path/to/matched_server.yaml
+使用 `CausalCosmos3Pipeline.from_pretrained(checkpoint, config)` 创建 Pipeline。每个实例一次处理一个 episode。`reset()`、`predict_next_block()` 和 `get_video_prediction()` 需要串行调用，上一次调用返回后再发起下一次。离线推理时，将 Pipeline 传给 Runner，由 Runner 读取数据集或保存初始观测的 NPZ 文件，并逐块运行整个 episode。
+
+```python
+from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeline
+from veomni.models.diffusers.causal_cosmos3.inference.offline_runner import CausalCosmos3OfflineRunner
+
+pipe = CausalCosmos3Pipeline.from_pretrained(checkpoint, config)
+runner = CausalCosmos3OfflineRunner(pipe)
+result = runner.teacher_forcing(dataset, episode=5, start=0, horizon=35, task="inverse_dynamics")
 ```
 
-The config must match the exported weights. There is no search across alternative
-config locations and no automatic lookup of the training run from an HF path.
+将 `--checkpoint` 指向包含完整 safetensors 或 `.bin` 权重和匹配的 `config.json` 的目录。加载器支持单文件和 HF 分片权重。推理 YAML 中应省略 `model_config`，非空值会触发报错。
 
-Set `vae` to the matching Diffusers VAE directory containing `config.json` and
-its model weights, using the existing `AutoencoderKLWan.from_pretrained` loader.
-Encoding, normalization, camera layout and RGB resize follow the native training
-conventions.
+在线服务和离线 Runner 都使用训练时导出的模型配置。请确认其中 `action_interface="shared"`、`action_dim=55`、`state_dim=55`。这里的 `shared` 指所有机器人共用动作投影。Transformer 内部是否使用独立动作专家由 `use_action_expert` 决定。
 
-For offline LeRobot/NPZ inference, `concat_view` accepts nullable wrist slots
-using the [training camera configuration](causal_cosmos3_training.md).
-The head remains required; null wrists occupy black rectangles in the fixed
-three-slot canvas. Initial observations retain `camera_presence`, so teacher
-forcing and rollout prompts describe the same layout as training. NPZ files
-need image arrays only for non-null camera keys. A failed real-camera read
-raises an error instead of silently becoming a black slot. The online server's
-three-camera request protocol is unchanged.
+- 省略 `use_action_expert` 或将它设为 `false` 时，视频、动作和状态共用 GEN。
+- 设为 `true` 时，加载器读取动作专家的隐藏宽度、MLP 宽度、查询头数和可选的 `action_layer_indices`。Policy 和 IDM 均使用训练好的专家权重。缺失权重会报错，推理时不会复制或插值初始化。
 
-## Run inference
+请使用训练输出的 `model_assets/config.json`。例如 [15 层动作专家训练配置](../../configs/dit/posttraining/causal_cosmos3_edge_action_15l_1024.yaml#L8)会覆盖基础 JSON 中的动作接口和维度。
 
-For policy rollout, the [shell launcher](../../scripts/causal_cosmos3/inference_scripts/infer_action.sh)
-defaults to 128 action steps (four 32-step blocks in the current frame-wise
-recipe). Run it in an activated `torch_npu`/CANN environment:
+如果只有 VeOmni DCP，先按 [HF 导出流程](checkpoint_conversion.md)转换。将训练步目录传给转换工具，再把对应训练的模型配置复制到导出目录。
 
 ```bash
-bash scripts/causal_cosmos3/inference_scripts/infer_action.sh \
-  --config /path/to/matched_inference.yaml \
-  --checkpoint outputs/1130-causal-wam-c2r-500h-from-scratch/checkpoints/global_step_17184 \
-  --dataset /path/to/lerobot_v3 --episode 2 --start 0 \
-  --prompt "Task instruction" --output outputs/rollout_episode2
+RUN=outputs/robotwin_adjust_bottle_policy_8npu
+STEP_DIR="$RUN/checkpoints/global_step_2300"
+python scripts/merge_dcp_to_hf.py --load-dir "$STEP_DIR"
+cp "$RUN/model_assets/config.json" "$STEP_DIR/hf_ckpt/config.json"
 ```
 
-Match the inference configuration's geometry, cameras, statistics and model
-assets to the checkpoint's training run. The default 128-step horizon is not
-an architecture limit; pass `--max-actions` to change it. Dataset inputs are
-limited to the episode's remaining valid steps. For observation-only NPZ input,
-replace `--dataset`, `--episode` and `--start` with `--input-npz` and `--fps`.
-The launcher forwards CLI arguments after its defaults, so explicit flags take
-precedence. It also accepts `PYTHON_BIN`, `INFERENCE_CONFIG`, `MAX_ACTIONS` and
-`OUTPUT_DIR` environment variables. Relative paths resolve from the caller's
-working directory.
+推理时使用导出的 `hf_ckpt` 目录。
 
-Edit [the configuration](../../configs/infer/causal_cosmos3.yaml) for the
-tokenizer, VAE, measured statistics, cameras and device. Its resource paths
-refer to the authorized 1030 POC example. Use the trained run's DCP step directory
-and matching `model_assets/config.json`.
+```bash
+python tasks/infer/infer_causal_cosmos3.py \
+  --config /path/to/matching_robotwin_inference.yaml \
+  --checkpoint outputs/robotwin_adjust_bottle_policy_8npu/checkpoints/global_step_2300/hf_ckpt \
+  --mode teacher_forcing --task policy \
+  --dataset /path/to/lerobot_v3 --episode 5 --start 0 --max-actions 160 \
+  --output outputs/teacher_step2300_episode5
+```
+
+旧版 Cosmos-framework DCP 需要先用独立的[转换工具](../../scripts/causal_cosmos3/convert_inference_checkpoint.py)处理，再启动推理。
+
+```bash
+python scripts/causal_cosmos3/convert_inference_checkpoint.py \
+  --checkpoint /path/to/cosmos/checkpoints/iter_000001000 \
+  --model-config configs/model_configs/causal_cosmos3/causal_cosmos3_edge.json \
+  --output outputs/poc_iter_1000_hf
+```
+
+转换工具使用基础 YAML 加载器读取训练任务的 `config.yaml`，也可以通过 `--training-config` 指定其路径。工具将模型架构与训练时的动作、状态维度合并，逐一校验参数名和形状，再按大小分片导出 safetensors 模型权重。转换过程只读取模型数据，保留源文件，输出必须写入新目录。`conversion_report.json` 记录来源标识、参数映射、形状、数据类型和类型转换误差。旧版元数据兼容和参数映射由转换工具处理，推理包直接加载转换后的完整原生/HF checkpoint，无需导入或运行转换工具。
+
+将 `vae` 设为与训练匹配的 Diffusers VAE 目录，其中应包含 `config.json` 和 VAE 权重。加载器使用 `AutoencoderKLWan.from_pretrained` 加载 VAE。视频编码、归一化、相机布局和 RGB 图像缩放均沿用原生训练流程的约定。
+
+## 运行推理
+
+[Policy 启动脚本](../../scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh)沿用训练启动脚本的方式，可在已激活的 torch_npu/CANN 环境中从任意工作目录调用。脚本默认选择物理 NPU 0，直接启动单进程推理，无需 `torchrun`。对应的[推理配置](../../configs/infer/causal_cosmos3_edge_action_policy.yaml)与 RoboTwin 的 adjust_bottle 训练任务一致，使用实测状态和动作列、训练时的 VAE 和统计量、256 分辨率及多相机拼接布局。
+
+```bash
+bash scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh
+
+ASCEND_RT_VISIBLE_DEVICES=0 EPISODE=8 OUTPUT_DIR=outputs/policy_step2300_ep8 \
+  bash scripts/causal_cosmos3/infer_scripts/infer_action_policy.sh --seed 123
+```
+
+脚本默认以 `teacher_forcing` 模式执行 `policy` 任务，加载 `outputs/robotwin_adjust_bottle_policy_8npu` 下第 2300 步的 `hf_ckpt` 权重目录，从编号为 5 的 episode 的第 0 步开始，最多预测 160 个动作，输出到 `outputs/causal_cosmos3_action_policy_infer`。可通过环境变量 `PYTHON_BIN`、`INFER_CONFIG`、`CHECKPOINT_PATH`、`DATASET_ROOT`、`OUTPUT_DIR`、`EPISODE`、`START`、`MAX_ACTIONS`、`NUM_STEPS`、`CONTEXT_MODE`、`WINDOW_SOURCE`、`MAX_BLOCKS`、`GUIDANCE` 和 `SEED` 覆盖默认设置，脚本末尾追加的命令行参数优先级最高。切换训练任务时，应将该任务的 `config.json` 放入所选 checkpoint 目录，并同步调整数据资源。再次运行时请使用新的输出目录。
+
+在线和离线推理始终使用流式观测和 Transformer KV 缓存。升级时请从启动命令中删除 `--observation-mode` 及其取值、`--kv-cache` 和 `--no-kv-cache`，从 YAML 的 `sampling` 中删除 `observation_mode` 和 `kv_cache`。旧 YAML 中的 `streaming` 和布尔值 `true` 仍可兼容，这两个字段不会写入生效配置。其他取值会在加载权重前报错。推理任务仅支持 `policy` 和 `inverse_dynamics`。
+
+在[推理配置](../../configs/infer/causal_cosmos3.yaml)中指定分词器、VAE、基于实测数据的统计量、相机和设备。示例路径指向已获授权的 1030 POC 资源。导出模型的 `config.json` 应与权重放在同一目录。
 
 ```bash
 python tasks/infer/infer_causal_cosmos3.py \
   --config configs/infer/causal_cosmos3.yaml \
-  --checkpoint outputs/my_run/checkpoints/global_step_1000 \
-  --mode teacher_forcing --task all \
+  --checkpoint outputs/poc_iter_1000_hf \
+  --mode teacher_forcing --task inverse_dynamics \
   --dataset /path/to/lerobot_v3 --episode 2 --start 0 --max-actions 64 \
   --output outputs/teacher_episode2
 
 python tasks/infer/infer_causal_cosmos3.py \
   --config configs/infer/causal_cosmos3.yaml \
-  --checkpoint outputs/my_run/checkpoints/global_step_1000 \
+  --checkpoint outputs/poc_iter_1000_hf \
   --mode rollout --task policy \
   --dataset /path/to/lerobot_v3 --episode 2 --start 0 --max-actions 366 \
   --output outputs/rollout_episode2
 
 python tasks/infer/infer_causal_cosmos3.py \
   --config configs/infer/causal_cosmos3.yaml \
-  --checkpoint outputs/my_run/checkpoints/global_step_1000 \
+  --checkpoint outputs/poc_iter_1000_hf \
   --mode rollout --task policy \
   --input-npz /path/to/initial_observation.npz --fps 30 --max-actions 64 \
   --output outputs/rollout_npz
 ```
 
-`--steps`, `--history`, `--seed`, `--guidance`, `--prompt`, `--device`, `--dtype`,
-`--attention-backend`, `--guidance-interval LO HI`, `--normalize-cfg` /
-`--no-normalize-cfg` and `--fixed-step-sigmas SIGMA ...` override configuration.
-The CLI always initializes NPU
-and selects the configured `device`, such as `npu:0`. Defaults are BF16, 20 UniPC
-steps, guidance 1 and 32 history blocks. Training evaluation cadence is separate.
+可通过 `--steps`、`--context-mode`、`--window-source`、`--max-blocks`、`--seed`、`--guidance`、`--prompt`、`--device`、`--dtype`、`--attention-backend`、`--guidance-interval LO HI`、`--normalize-cfg` / `--no-normalize-cfg` 和 `--fixed-step-sigmas SIGMA ...` 覆盖配置。命令行工具按 `device` 选择设备，例如指定 `npu:0` 时加载 NPU 运行时并选择该设备。默认配置使用 BF16、20 步 UniPC 采样、引导系数 1，使用 4 块的 RGB 滑窗。训练期间的评估频率单独配置。
 
-`ops_implementation` must match the training recipe. The NPU example uses
-`torch_npu` RoPE and RMSNorm, as in `configs/dit/causal_cosmos3_edge_action.yaml`.
-Switching these operations to eager changes BF16 rounding and model predictions.
-The low-level `load_trained_model` API accepts the same mapping; without it,
-that API retains eager operations for standalone CPU checks.
+`ops_implementation` 必须与训练配置一致。NPU 示例与 `configs/dit/causal_cosmos3_edge_action.yaml` 一样，使用 `torch_npu` 实现的 RoPE 和 RMSNorm。切换为 eager 实现会改变 BF16 的舍入结果，进而影响模型预测。底层 `load_trained_model` 接口接受同一套算子配置。如果省略该配置，该接口使用 eager 实现，便于在 CPU 上独立检查。
 
-Sampling extensions use the same block sampler for all three teacher-forcing
-tasks and policy rollout:
+Policy 和 IDM 的各个阶段共用同一块采样器，可通过下列选项配置。
 
-| `sampling` option | Behavior |
+| `sampling` 选项 | 行为 |
 | --- | --- |
-| `guidance_interval: [200, 800]` | Apply CFG only when `200 < timestep < 800`, using model time (`1000 * sigma`). Bounds are strict. Outside this interval use the conditional prediction and skip the unconditional forward. `null` applies CFG at every step when guidance differs from 1. |
-| `normalize_cfg: true` | Scale the guided velocity by `min(1, norm(conditional) / (norm(guided) + 1e-8))`. Compute one norm across the active video/action vector; this only reduces magnitude. Default: `false`. |
-| `fixed_step_sampler_config` | An explicit `t_list` and `sample_type: sde` select fixed-step distilled sampling. A null/missing value inherits this field from the checkpoint config; otherwise use UniPC. |
+| `guidance_interval: [200, 800]` | 按模型时间（`1000 * sigma`）判断，仅在 `200 < timestep < 800` 时使用 CFG。位于边界或区间外时，只计算条件分支的预测，跳过无条件分支。设为 `null` 时，只要引导系数不等于 1，每一步都使用 CFG。 |
+| `normalize_cfg: true` | 将引导后的速度乘以 `min(1, norm(conditional) / (norm(guided) + 1e-8))`。对当前阶段参与采样的视频和动作分量整体计算范数，缩放只会保持或减小幅值。默认值为 `false`。 |
+| `fixed_step_sampler_config` | 显式设置 `t_list` 和 `sample_type: sde` 可启用固定步蒸馏采样。此项缺失或为 `null` 时，先读取 checkpoint 配置中的同名字段。两处均未指定时使用 UniPC。 |
 
-For a matching DMD2-distilled checkpoint, the schedule can be stored in its
-`config.json` or supplied explicitly:
+对于匹配的 DMD2 蒸馏 checkpoint，可将采样序列保存在其 `config.json` 中，也可在推理配置中显式指定。
 
 ```yaml
 sampling:
@@ -161,248 +134,44 @@ sampling:
     sample_type: sde
 ```
 
-The [fixed-step sampler](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/fixed_step.py)
-appends a final zero, predicts `x0 = x_sigma - sigma * velocity`, then draws fresh
-noise to construct the next sigma state. `steps` and `shift` do not change this
-schedule. The pipeline follows the source distilled entry by resolving guidance
-to 1 and exporting that effective setting in `run.json`. The standalone legacy
-checkpoint converter preserves the distilled schedule metadata.
+[固定步采样器](../../veomni/models/diffusers/causal_cosmos3/cosmos3_core/fixed_step.py)在序列末尾追加 0，每步先预测 `x0 = x_sigma - sigma * velocity`，再采样新的噪声，构造下一个 sigma 对应的状态。`steps` 和 `shift` 不影响该序列。Pipeline 沿用原蒸馏推理入口的设置，将引导系数设为 1，并在 `run.json` 中记录实际生效的值。独立的旧版 checkpoint 转换工具会保留蒸馏采样序列的元数据。
 
-Initial video/action noise and fixed-step re-noising use separate block-local
-Generators. Fixed-step block records include a `sampler` seed as well as the
-existing `video` and `action` seeds. Conditions and invalid channels are restored
-after every update. Fixed-step quality requires matching distilled weights;
-running its code with an ordinary flow-matching checkpoint only checks runtime
-compatibility.
+视频和动作的初始噪声、固定步采样中的重新加噪分别使用块内独立的随机数生成器。每块的记录包含参与采样的模态及各固定步 SDE 随机流的种子。每次更新后，条件和无效通道均恢复为约定值。评估固定步采样的生成质量需要匹配的蒸馏权重。用普通流匹配 checkpoint 运行这段代码，只能验证运行兼容性。
 
-## Observation, sampling and feedback contract
+## Policy 的 NPU 图回放
 
-For the POC, state/target both use `action_unified`, masks use `mask_action`, and
-`target_offset=1`. `state_unified` is a zero placeholder. These are POC data
-settings, not requirements for rollout feedback. Rollout reads the initial
-observation, then feeds generated actions back as state; feedback validation
-does not depend on dataset column names or target offsets. It checks channel
-mappings, masks and statistics geometry. The decoded action must be meaningful
-as the next block's state. Use measured training statistics.
-POC XYZ is in millimeters, joints in radians, grippers in
-meters and quaternions in xyzw order; display conversion must not change inputs.
-Unit labels are optional metadata. Inference does not validate a unit whitelist
-or convert physical units; input values and normalization statistics must use
-the same conventions as training. Agibot grippers can retain their native scale.
+[Server 配置](../../configs/server/causal_cosmos3_server.yaml#L35)默认开启 Policy 图回放，离线示例配置默认关闭。使用 `--npu-graph` 或 `--no-npu-graph` 可覆盖 YAML 中的 `sampling.npu_graph`。开启时需要 Ascend NPU、BF16、`attention_backend: npu_tnd` 和有限的 `sampling.max_blocks`。
 
-Episode `source_fps` overrides in `meta/episodes.jsonl` are read just as during
-training. They control prompt FPS and mRoPE spacing; storage FPS still determines
-which video frames are decoded. Initial NPZ inputs use the explicit FPS instead.
+只捕获一次 Transformer 去噪的层循环。观测预填充、输入和输出投影、采样器及 VAE 继续按原流程执行。首次遇到新形状时，Pipeline 会预热、录图并核对首次回放结果。可在日志中搜索 `Captured Policy NPUGraph` 统计录图次数。
 
-An initial NPZ contains physical floating-point `state[55]`, RGB/HWC uint8 camera
-arrays and a nonempty `prompt` (or `--prompt`). `npz_cameras` maps camera names.
-Supply `state_mask[55]` and `action_mask[55]` for a custom robot; the documented
-Piper schema also supports its fixed valid channel layout. `metadata_json` may
-describe RGB/HWC layout and robot. NPZ requires explicit FPS and horizon.
+图按 CFG 分支和窗口内的历史长度缓存。以 `max_blocks: 4`、`guidance: 1` 为例，输入形状固定时最多保留 4 张图。满窗后，`sliding` 复用最长历史的图，`reset` 从最短历史的图重新开始。每块采样前会更新图内的文本和视频 KV 以及位置表。换 episode 后，同形状可复用，指令 token 数或分辨率变化时按需替换对应的图。捕获或回放失败会清空图缓存，需重置 episode。
 
-Only current-block unknown regions are sampled. Observed video, conditioned
-actions and invalid channels remain fixed. Video/action use the same block-time
-mapping; condition times are zero. UniPC updates FP32 state with a deterministic
-steps/shift schedule. CFG changes text while retaining physical conditions.
-The current native training recipe has no explicit caption dropout, so guidance
-above 1 requires checking that the checkpoint learned unconditional text inputs.
-Video/action seeds are independent per block. `sample_block(initial_noise=...)`
-accepts actual noise tensors for algorithm comparisons across implementations.
+## 观测、采样与反馈约定
 
-History is cropped at complete block boundaries, retaining an independent first
-frame. Partial final blocks use full geometry and export only valid outputs.
-Feedback selects the final valid action before padding. Video is sampled every
-`video_stride` actions: 366 actions with stride 4 produce 92 frames, ending at
-observation 364, and retain all 366 action outputs. Autonomous generation does
-not read future ground truth.
+在 1030 POC 配置中，状态列和目标列都使用 `action_unified`，掩码都使用 `mask_action`，并设置 `target_offset=1`。`state_unified` 是全零占位列。将预测动作反馈为下一步状态时，动作目标必须表示下一步的物理状态，动作和状态的物理通道映射及实际掩码也必须匹配。用数据集执行 rollout 时，从配置指定的列读取初始状态和掩码。Teacher forcing 则按配置指定的偏移量读取真实动作。
 
-## Online server with real feedback
+归一化应使用训练时基于实测数据得到的统计量。POC 中 XYZ 坐标的单位为毫米，关节角为弧度，夹爪为米，四元数顺序为 xyzw。为显示结果而做的单位转换应仅作用于显示值。单位标签属于可选元数据，推理时不校验单位白名单，也不转换物理单位。输入值和归一化统计量应沿用训练时的单位约定，Agibot 夹爪可以保留原始量纲。
 
-The [server](../../tasks/client_server/server/server.py) uses the same DCP loader,
-action processor and non-KV `sample_block()` as offline inference. It supports
-Policy generation with a session-owned streaming VAE. Each block shows a
-terminal denoising progress bar with the global block number, completed/total
-scheduler steps and estimated remaining time. The same bar is shown in offline
-inference; fixed-step sampling uses the checkpoint's actual sigma schedule.
-Install the additional
-transport dependencies in the inference environment, then launch one process:
+推理和训练一样，会读取 `meta/episodes.jsonl` 中按 episode 指定的 `source_fps` 覆盖值。该值决定提示词中的帧率和 mRoPE 的位置间隔，实际解码哪些视频帧仍由存储帧率决定。使用初始观测 NPZ 时，帧率取自配置，也可显式覆盖。
 
-```bash
-uv pip install -r tasks/client_server/requirements.txt
-bash scripts/causal_cosmos3/inference_scripts/serve_action.sh \
-  --config configs/server/causal_cosmos3_server.yaml \
-  --checkpoint /path/to/run/checkpoints/global_step_17184 \
-  --host 0.0.0.0 --port 8000
-```
+初始观测 NPZ 包含以物理单位表示的浮点状态 `state[55]`、按 HWC 排列的 uint8 RGB 相机图像，以及非空的 `prompt`（也可通过 `--prompt` 指定）。`npz_cameras` 定义相机名称映射。自定义机器人需提供 `state_mask[55]` 和 `action_mask[55]`，Piper 也支持其预定义的有效通道布局。可在 `metadata_json` 中注明 RGB/HWC 布局和机器人信息。使用 NPZ 推理时，帧率和预测动作步数（horizon）都必须为正。
 
-The [example configuration](../../configs/server/causal_cosmos3_server.yaml)
-must use the checkpoint's tokenizer, VAE, training statistics, geometry and
-action/control FPS. DCP resolves `config.json` from `RUN/model_assets`; HF defaults
-to its own directory. Pass `--model-config` for an explicit override in either
-case. `max_blocks` (or `--max-blocks`) must
-match the training recipe's `candidates.max_blocks`. The default is four blocks
-of 32 actions. This is a serving segment policy, not an inferred model limit.
-The server derives full within-segment attention history from `max_blocks`;
-offline `sampling.history` does not control this server. Only streaming VAE,
-non-KV Transformer inference and Policy generation are currently supported.
+## 分块推理接口与输出
 
-### Feedback and the 128-step boundary
+每个 episode 开始时调用一次 `pipe.reset(prompt=caption, fps=control_fps)`。离线 Runner 还会传入实际的 `camera_presence`，使缺失腕部相机时的黑色占位和提示词与训练保持一致。每次预测时，将新增观测封装为 `BlockInput`，传给 `pipe.predict_next_block`。输入包括 CPU 上形状为 `[3,T,H,W]` 的 uint8 RGB 帧、块起点处采用 unified55 布局和物理单位的机器人状态、统一通道布局的布尔掩码和任务类型。调用方按时间顺序提交各批观测。Pipeline 通过 `next_latent_index` 维护整个 episode 的绝对 latent 时间。
 
-The [session](../../tasks/client_server/server/session.py) accepts one initial
-RGB frame per camera at step 0. Each subsequent request supplies 32 RGB frames
-per camera, captured **after** each executed action, and the latest measured
-state. It selects endpoints 4, 8, ..., 32 for the VAE. Predicted video and
-predicted actions never substitute for real feedback.
+首次观测只有一帧 RGB，起点为 0。在默认分块配置下，后续每次输入 8 帧 RGB，对应的 latent 起点依次为 1、3、5 等。返回结果包含绝对位置范围、形状为 `[actions_per_block, 55]` 的整块物理动作、整块视频 latent，以及可选的当前块 RGB。离线 Runner 按剩余预测步数裁剪动作，并记录每块的有效步数。要读取所有成功块的视频，在重置前调用 `pipe.get_video_prediction()`。返回的视频快照在重置后仍然可用。
 
-Within a segment, the VAE retains its convolution features across requests and
-the session retains only measured latents. The Transformer recomputes the whole
-segment with native packing and local positions. After predicting four blocks
-at steps 0, 32, 64 and 96, the next request at step 128 starts a new segment:
+在线和离线示例配置都使用 `sampling.max_blocks: 4`、`context_mode: sliding` 和 `window_source: rgb`。升级时移除 `sampling.history` 和 `--history`。窗口包括当前预测块。第 5 次预测起，每次移动一块，重新编码窗口 RGB 并逐块重建视频 KV。`--window-source latent` 复用流式 VAE 的观测 latent，仍重建视频 KV。`--context-mode reset` 保留原有分段行为，每预测 4 块就从反馈末帧重新开始。省略 `max_blocks` 或设为 `null` 时，视频 KV 随 episode 持续增长。
 
-1. Validate the complete 32-step feedback before changing session state.
-2. Select the latest image, `O128`, and the corresponding measured `S128`.
-3. Clear streaming VAE features/shape and all measured latents; reset the local
-   block index to zero. No Transformer KV exists in this implementation.
-4. Encode only `O128` as a fresh initial frame and predict actions 129–160.
+Teacher forcing 使用实测 RGB，rollout 使用已生成的 RGB。两种模式都保留整段录像和文本 KV。mRoPE 从窗口首帧的 0 开始，输出范围、时间戳和采样种子仍按全局位置计算。`context_reset` 表示本轮重建了视频 KV，`input_pixel_frames` 和 `observation_start_frame` 描述调用方提交的完整反馈区间。
 
-The old segment's final eight sampled frames are not encoded into the old
-history. Prompt, camera geometry, global request revision and environment step
-survive the automatic restart. Noise uses the global revision, so segment
-restarts do not repeat the same per-block seeds. Step 256 repeats this process.
-Explicit reset, disconnect and inference failure also clear VAE and latent
-history. An inference failure requires an explicit reset before continuing;
-input validation errors leave a healthy session available for corrected input.
+Python 接口的 `return_video` 默认为 false。离线示例配置启用此项，以便 rollout 将预测 RGB 作为下一块的输入。使用自定义配置时，可通过 `--return-video` 启用当前块的 RGB 返回。Teacher forcing 和在线服务即使关闭逐块返回，也能保存完整的预测视频。保存在 CPU 上的 RGB 帧会随成功块数增加而占用更多内存。
 
-### Wire protocol
+两种模式都会写出 `generated.mp4`、`actions.npz`、`actions.svg`、`blocks.jsonl` 和 `run.json`。Teacher forcing 还会写出真实视频 `ground_truth.mp4`，并在 NPZ 中保存以物理单位表示的真实动作和真实视频时间戳 `ground_truth_video_timestamps`。
 
-The server uses binary WebSocket messages with the NumPy-aware MessagePack
-[codec](../../tasks/client_server/wire.py). It sends metadata immediately on
-connection, including `execute_steps`, `camera_keys`, `segment_steps`, supported
-control modes and `kv_cache: false`. One active client owns the model session;
-a second connection is closed with code 1013. Reconnection starts a fresh session.
+`blocks.jsonl` 每行的 `seconds` 记录该块的总耗时（秒），`timing` 保存 [Pipeline](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L383) 返回的三项耗时（毫秒）。`vae_encode_ms` 统计观测编码，`kv_update_ms` 统计视频 KV 更新与重建，`denoise_ms` 统计完整采样。每块独立累计，IDM 的两次采样合计在 `denoise_ms` 中。图像解码等操作只计入总耗时。
 
-An inference request contains:
+预测视频从第一帧生成画面开始，按完整块保存。真实视频从初始观测开始，到视频采样步幅（stride）能整除的最后一个有效源步为止。两份 MP4 的帧率都等于控制帧率除以视频采样步幅，NPZ 中的源时间戳保留数据集的原始时间。以默认分块配置为例，请求 35 个动作时，得到 35 个动作、16 帧预测视频和 9 帧真实视频。请求 3 个动作时，得到 3 个动作、8 帧预测视频和 1 帧真实视频。
 
-| Field | Meaning |
-|---|---|
-| `prompt` | Nonempty task instruction, required initially; remains fixed until explicit reset. |
-| `observation_step` | Integer environment step: 0, 32, 64, ..., including across segment boundaries. |
-| `executed_steps` | Exactly 32 after the first response; use the advertised `execute_steps` for other geometry. |
-| `obs` | Dictionary of `cam_high`, `cam_left_wrist`, `cam_right_wrist`; each is RGB uint8 `[T,H,W,3]`, with T=1 initially and T=32 subsequently. Initial `[H,W,3]` is also accepted. |
-| `state` | Current physical state in the named dictionaries below. |
-| `control_mode` | Optional `joint` or `eef`, selected from metadata and fixed until explicit reset. |
-| `reset` | Optional true to clear the entire session, including recorded predictions. With no `obs`, acknowledges reset; the next observation must be step 0. |
-| `record_video` | Set true together with `reset` to record predicted video until export or explicit reset. Defaults to false. |
-| `finish_video` | Send true as a standalone request to export recorded predictions; no observation/state is required. |
-
-Joint state uses `state.joint_action.left_arm`, `right_arm`, `left_gripper` and
-`right_gripper`. EEF state uses `state.endpose.left_endpose` and `right_endpose`
-as dataset-frame `[x,y,z,qx,qy,qz,qw]`, with grippers in either dictionary.
-Supply all channels required by the configured **state** mask, even when only
-one execution mode is used. The [adapter](../../tasks/client_server/server/adapter.py)
-resolves exact source masks from statistics provenance. If sources have
-different masks, supply both `adapter.state_mask` and `adapter.action_mask`
-(canonical 55-element masks) in YAML or via `--adapter-config JSON_FILE`.
-Default arm DOFs are 6/6; configure them for the robot. Coordinate transforms
-between dataset/world/robot frames remain the client's responsibility.
-
-Responses contain physical absolute actions in `action.joint` and/or
-`action.eef`; unsupported modes are `null`. Each row is left arm/pose, left
-gripper, right arm/pose, right gripper. With 6-DOF arms, joint actions have shape
-`[32,14]`; EEF actions have shape `[32,16]`. Execute the chosen mode only.
-`observation_step` echoes the input, `revision` counts successful predictions,
-`block_index` is zero-based within the segment, and `segment_start_step` is
-0, 128, 256, ... under defaults. `context_reset` is true on an automatic
-segment restart, not on the first request. Errors return `error` and
-`reset_required`. Successful responses also contain `server_timing.infer_ms`;
-the first inference response includes `structured_prompt`.
-
-### Prediction video export
-
-The server implements PR #21's recording protocol. Connection metadata includes
-`video_decode_mode: whole_sequence` and `prediction_video_fps` (action FPS divided
-by `video_stride`). Send `{"reset": true, "prompt": "...", "record_video": true}`
-before inference, or include those fields with the initial observation. After
-the last prediction, send `{"finish_video": true}`. The response contains:
-
-| Field | Meaning |
-|---|---|
-| `video_mp4` | Binary H.264 MP4 payload, ready for the caller to write to a file. |
-| `video_frames` | Number of frames in that MP4. |
-| `video_fps` | Playback FPS, default 30 / 4 = 7.5. |
-| `server_timing.infer_ms` | Time spent decoding and exporting this request. |
-
-Recording copies each predicted block's future latents to CPU. It retains one
-measured initial latent per segment, separately from live inference history.
-Automatic 128-action restarts clear the streaming encoder and measured history
-but preserve recorded segments. Export decodes each segment independently, then
-drops the initial frame of every segment after the first before concatenation.
-The first segment's endpoint is therefore retained once; the next measured
-anchor conditions decoding without adding a duplicate timestamp. Under default
-geometry, N predicted blocks produce `1 + 8 * N` video frames. These are complete
-predictions, including an unexecuted tail if the robot stops partway through its
-last block; they are not an execution recording.
-
-Successful export clears recorded latents and disables recording, while leaving
-live inference history, encoder state and revision intact. Decode/MP4 failures
-retain the recording for retry. Explicit reset, disconnect and inference failure
-clear both inference state and recording. Export with no recorded predictions
-returns an error. Recording is off by default; CPU storage grows with the number
-of recorded blocks, and export temporarily materializes the episode's decoded
-pixels. No MP4 remains on the server after its bytes are returned. Normal inference
-responses retain actions, prompt and timing; client-side file writing and task
-success metrics are outside this server.
-
-A minimal exchange, using real observations supplied by the robot client:
-
-```python
-from websockets.sync.client import connect
-from tasks.client_server.wire import packb, unpackb
-
-with connect("ws://127.0.0.1:8000", compression=None, max_size=128 * 1024 * 1024, proxy=None) as socket:
-    metadata = unpackb(socket.recv())
-    socket.send(packb({
-        "prompt": "Pick up the bottle.",
-        "control_mode": "joint",
-        "observation_step": 0,
-        "obs": initial_cameras,  # Actual RGB images from the three cameras.
-        "state": initial_state,
-    }))
-    response = unpackb(socket.recv())
-    # Execute response["action"]["joint"], recording RGB after every action.
-    # Send those frames and the measured endpoint state at observation_step=32.
-```
-
-## Artifacts and verification
-
-Each new output directory contains `run.json`, `blocks.jsonl`, `generated.mp4`,
-`actions.npz` and `actions.svg`. Arrays contain absolute physical actions, valid
-channel masks and action/video timestamps. SVG blue curves are predictions;
-orange curves are measured targets when available. Teacher forcing also saves
-ground-truth and VAE reconstruction videos and target action arrays. Run metadata
-records effective configuration, checkpoint and input semantics. Block records
-include anchors, feedback state, seeds, history, valid lengths, actual latent
-shapes and temporal padding.
-
-Native VeOmni buckets, resize and padding are preserved. Different reference
-preprocessing can change latent shape, noise and final pixels despite equal
-seeds. Compare algorithms using common prepared tensors/noise, and record each
-native pipeline's geometry for end-to-end comparisons. The POC checkpoint used
-no held-out split, so these examples are training-data replay.
-
-Regression coverage is in
-[`test_causal_cosmos3_inference.py`](../../tests/models/diffusers/test_causal_cosmos3_inference.py)
-and the inference cases in
-[`test_causal_cosmos3_pipeline.py`](../../tests/data/test_causal_cosmos3_pipeline.py).
-CPU and tiny-model checks establish contracts. NPU regression coverage also
-compares training and inference BF16 predictions with their configured operations.
-Full-checkpoint hardware acceptance records are kept in
-`dev-docs/causal_cosmos3_train_infer_audit_20261028/` in the surrounding workspace.
-Server lifecycle, boundary handling and native tiny-model sampling are covered
-by [server tests](../../tests/models/diffusers/test_causal_cosmos3_server.py).
-The real WebSocket case requires `tasks/client_server/requirements.txt`;
-session tests run independently of those optional transport packages.
-Streaming VAE tests cover cache ownership/reset; they do not establish
-full-checkpoint numerical equivalence with training's VAE chunk schedule.
-KV caching, graph compilation, EMA, multi-device inference and robot/environment
-control are outside this implementation.
+每块的随机种子按 `cosmos3-latent-start-v2` 规则，由基础种子、目标块的 latent 起点和随机流共同决定。IDM 分别记录两个阶段的种子。比较多次运行结果时，可核对输出文件中的输入来源、实际生效的选项和各块的位置范围。[KV 缓存与 VAE 流状态的管理](../design/causal_cosmos3_kv_cache.md)

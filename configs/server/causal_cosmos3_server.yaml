@@ -1,8 +1,7 @@
-# Pass --checkpoint RUN/checkpoints/global_step_N; config.json is resolved from RUN/model_assets.
-# For HF, pass --checkpoint /path/to/hf_weights; --model-config can reuse RUN/model_assets/config.json.
+# Pass a directory with complete safetensors or .bin weights and the matching config.json via --checkpoint.
+# The trained config.json selects use_action_expert and action_layer_indices for both tasks.
 device: npu:0
-task: policy
-max_blocks: 4  # Match training candidates.max_blocks; 4 x 32 = 128 executed steps per segment.
+task: policy  # inverse_dynamics: video prediction followed by action inference
 dtype: bfloat16
 attention_backend: npu_tnd
 ops_implementation:
@@ -31,10 +30,12 @@ source:
 adapter:
   left_arm_dof: 6
   right_arm_dof: 6
+return_video: false
 sampling:
-  observation_mode: streaming
-  kv_cache: false
-  # All measured history within the current segment is visible; no sliding history budget.
+  npu_graph: true  # Policy denoising only. Disable with --no-npu-graph.
+  max_blocks: 4  # Includes the prediction. null allows unbounded context.
+  context_mode: sliding  # sliding advances one block, reset restarts from the latest frame.
+  window_source: rgb  # Sliding only. rgb rebuilds both VAE streams, latent reuses streaming latents.
   steps: 20
   shift: 1.0
   guidance: 1.0

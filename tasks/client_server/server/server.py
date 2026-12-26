@@ -1,5 +1,4 @@
-# SPDX-License-Identifier: OpenMDW-1.1
-"""Serve segmented Policy inference to one unified55 client."""
+"""Serve Policy/IDM inference to one unified55 client."""
 
 import argparse
 import logging
@@ -11,6 +10,8 @@ from pathlib import Path
 
 import yaml
 
+from tasks.client_server.wire import packb, unpackb
+
 
 logger = logging.getLogger(__name__)
 
@@ -19,6 +20,7 @@ class InferenceServer:
     """Own the listening socket, connected clients and the model session lifetime."""
 
     def __init__(self, policy, *, host, port):
+        # Keep the legacy keyword for callers; the object is a task-neutral session.
         from websockets.sync.server import serve
 
         self.session = policy
@@ -32,9 +34,9 @@ class InferenceServer:
             port,
             compression=None,
             max_size=128 * 1024 * 1024,
-            ping_interval=20,
-            ping_timeout=20,
-            close_timeout=5,
+            ping_interval=120,
+            ping_timeout=240,
+            close_timeout=30,
         )
 
     @property
@@ -43,8 +45,6 @@ class InferenceServer:
 
     def _handler(self, connection):
         from websockets.exceptions import ConnectionClosed
-
-        from tasks.client_server.wire import packb, unpackb
 
         with self._lifecycle:
             stopping = self._stopping
@@ -58,29 +58,41 @@ class InferenceServer:
                 connection.close(code=1013, reason="An inference client is already connected")
                 return
             try:
-                # Device selection is thread-local on accelerators.
-                if self.session.pipe.device.type != "cpu":
-                    import torch
-
-                    torch.get_device_module(self.session.pipe.device).set_device(self.session.pipe.device)
+                stage = "connection initialization"
+                self.session.pipe.bind_execution_device()
                 self.session.reset()
                 connection.send(packb(self.session.metadata))
                 for message in connection:
                     started = time.perf_counter()
-                    try:
-                        result = self.session.infer(unpackb(message))
-                        result["server_timing"] = dict(infer_ms=(time.perf_counter() - started) * 1000)
-                    except Exception as error:
-                        logger.exception("Inference request failed")
-                        result = dict(error=str(error), reset_required=self.session.needs_reset)
+                    stage = "request unpacking"
+                    request = unpackb(message)
+                    stage = "request processing"
+                    result = self.session.infer(request)
+                    result.setdefault("server_timing", {})["infer_ms"] = (time.perf_counter() - started) * 1000
+                    stage = "response serialization/send"
                     connection.send(packb(result))
             except ConnectionClosed:
                 pass
-            finally:
+            except Exception as error:
+                if stage == "request processing":
+                    stage = self.session.stage
+                invalid = stage == "request unpacking" or (
+                    stage == "validation" and isinstance(error, (ValueError, KeyError, TypeError))
+                )
+                logger.exception("Inference connection failed during %s (%s)", stage, type(error).__name__)
+                code = "INVALID_OBSERVATION" if invalid else "INTERNAL_ERROR"
                 try:
-                    self.session.reset()
-                finally:
-                    self._reservation.release()
+                    connection.send(
+                        packb(dict(error=str(error), error_code=code, reset_required=True, connection_closing=True))
+                    )
+                except Exception:
+                    logger.exception("Sending terminal error response failed")
+                try:
+                    connection.close(code=1008 if invalid else 1011, reason=code)
+                except Exception:
+                    logger.exception("Closing failed inference connection")
+            finally:
+                self._reservation.release()
         finally:
             with self._lifecycle:
                 self._connections.discard(connection)
@@ -90,8 +102,8 @@ class InferenceServer:
         self._server.serve_forever()
 
     def shutdown(self):
-        # websockets.sync.Server.shutdown() only closes its listener. Explicitly
-        # close live clients, then wait until any in-flight model call finishes.
+        # Older websockets releases only stop the listener. Drain our handlers
+        # before clearing the episode, regardless of the transport version.
         with self._lifecycle:
             first_shutdown = not self._stopping
             self._stopping = True
@@ -99,9 +111,15 @@ class InferenceServer:
         if first_shutdown:
             self._server.shutdown()
         for connection in connections:
-            connection.close(code=1001, reason="Server shutting down")
+            try:
+                connection.close(code=1001, reason="Server shutting down")
+            except Exception:
+                logger.exception("Closing client during shutdown failed")
         with self._lifecycle:
             self._lifecycle.wait_for(lambda: not self._connections)
+        if first_shutdown:
+            self.session.pipe.bind_execution_device()
+            self.session.reset()
 
     def __enter__(self):
         return self
@@ -117,19 +135,25 @@ def create_server(policy, *, host="0.0.0.0", port=8000):
 def parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--config", default="configs/server/causal_cosmos3_server.yaml")
-    p.add_argument("--checkpoint", required=True, help="VeOmni DCP step directory or local HF weights directory")
+    p.add_argument(
+        "--checkpoint", required=True, help="Directory with config.json and complete safetensors or .bin weights"
+    )
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8000)
-    p.add_argument("--model-config", help="Explicit trained config.json override")
     p.add_argument("--device")
-    p.add_argument("--dtype", choices=("float32", "bfloat16", "float16"))
-    p.add_argument("--attention-backend", choices=("dense", "grouped", "npu_tnd"))
     p.add_argument("--statistics")
     p.add_argument("--adapter-config", help="JSON with canonical unified55 masks and optional arm DOFs")
     p.add_argument("--fps", type=float, help="Training-aligned action/control FPS")
     p.add_argument("--steps", type=int)
-    p.add_argument("--max-blocks", type=int, help="Blocks per segment; match training candidates.max_blocks")
+    p.add_argument(
+        "--npu-graph", action=argparse.BooleanOptionalAction, default=None, help="Replay Policy denoising on Ascend"
+    )
+    p.add_argument("--max-blocks", type=int, help="Video context size in blocks, including the prediction")
+    p.add_argument("--context-mode", choices=("reset", "sliding"))
+    p.add_argument("--window-source", choices=("rgb", "latent"), help="Sliding window replay source")
     p.add_argument("--seed", type=int)
+    p.add_argument("--return-video", action=argparse.BooleanOptionalAction, default=None)
+    p.add_argument("--task", choices=("policy", "inverse_dynamics"), help="Override YAML task (default: policy)")
     return p
 
 
@@ -141,21 +165,19 @@ def main():
     config_path = Path(args.config).expanduser().resolve()
     logger.info("Inference configuration: %s", config_path)
     config = yaml.safe_load(config_path.read_text())
-    if config.get("task", "policy") != "policy":
-        raise ValueError("This server supports Policy inference")
-    sampling = config.setdefault("sampling", {})
-    if sampling.get("kv_cache", False) or sampling.get("observation_mode", "streaming") != "streaming":
-        raise ValueError("This server uses streaming VAE with non-KV Transformer inference")
-    max_blocks = args.max_blocks if args.max_blocks is not None else config.get("max_blocks", 4)
-    if type(max_blocks) is not int or max_blocks < 1:
-        raise ValueError("max_blocks must be a positive integer matching the training window")
-    for name in ("device", "dtype", "attention_backend", "statistics", "fps", "model_config"):
+    task = args.task if args.task is not None else config.get("task", "policy")
+    if task not in ("policy", "inverse_dynamics"):
+        raise ValueError("Server task must be policy or inverse_dynamics")
+    config["task"] = task
+    for name in ("device", "statistics", "fps", "return_video"):
         if getattr(args, name) is not None:
             config[name] = getattr(args, name)
-    for name in ("steps", "seed"):
+    if args.max_blocks is not None:
+        config.pop("max_blocks", None)
+    for name in ("steps", "npu_graph", "context_mode", "window_source", "max_blocks", "seed"):
         value = getattr(args, name)
         if value is not None:
-            if name == "steps" and value < 1:
+            if name in ("steps", "max_blocks") and value < 1:
                 raise ValueError(f"{name} must be positive")
             config.setdefault("sampling", {})[name] = value
     if args.adapter_config:
@@ -166,9 +188,10 @@ def main():
     if type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0:
         raise ValueError(
             f"{config_path}: fps must be a finite positive action/control rate. "
-            "Set fps in this YAML or pass --fps matching the training-aligned action/control rate."
+            "Set fps in this YAML or pass --fps matching the training-aligned action/control rate. "
+            "The launcher reads INFER_CONFIG, which may select an offline inference YAML without fps."
         )
-    logger.info("Inference fps=%s, max_blocks=%s, streaming VAE, non-KV Transformer", fps, max_blocks)
+    logger.info("Inference fps=%s, task=%s", fps, task)
     import torch
 
     if str(config["device"]).split(":")[0] == "npu":
@@ -177,11 +200,19 @@ def main():
     device = torch.device(config["device"])
     if device.type != "cpu":
         torch.get_device_module(device).set_device(device)
-    from tasks.client_server.server.session import CausalInferenceSession
+    from tasks.client_server.server.session import CausalCosmos3ServerSession
     from veomni.models.diffusers.causal_cosmos3.inference import CausalCosmos3Pipeline
 
     pipe = CausalCosmos3Pipeline.from_pretrained(args.checkpoint, config)
-    session = CausalInferenceSession(pipe, fps=fps, max_blocks=max_blocks)
+    logger.info(
+        "Video context_mode=%s, window_source=%s, max_blocks=%s, use_action_expert=%s, action_layer_indices=%s",
+        pipe.context_mode,
+        pipe.window_source,
+        pipe.max_blocks,
+        pipe.model.config.use_action_expert,
+        pipe.model.config.action_layer_indices,
+    )
+    session = CausalCosmos3ServerSession(pipe, fps=fps, task=task)
     with create_server(session, host=args.host, port=args.port) as server:
         logger.info("Causal inference listening on ws://%s:%s", args.host, server.socket.getsockname()[1])
         server.serve_forever()
@@ -189,3 +220,7 @@ def main():
 
 if __name__ == "__main__":
     main()
+
+
+# Backward-compatible class name; new code uses InferenceServer.
+PolicyServer = InferenceServer

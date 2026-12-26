@@ -27,7 +27,7 @@ class InitialObservation:
     camera_presence: tuple[bool, ...] | None = None
 
 
-def episode_window(root, episode, start, horizon, source, geometry):
+def episode_window(root, episode, start, horizon, source, geometry, *, initial_only=False):
     """Plan only from metadata, including an optional unpadded observation length."""
     viewpoint = source.get("viewpoint", "concat_view")
     info = read_info(root)
@@ -62,7 +62,7 @@ def episode_window(root, episode, start, horizon, source, geometry):
         episode,
         start,
         horizon,
-        columns=columns,
+        columns=None if initial_only else columns,
         cameras=cameras,
         info=info,
         ep=ep,
@@ -97,10 +97,10 @@ def task_caption(root, task_index):
     return ""
 
 
-def make_sample(raw, *, source, processor, geometry, tokenize, caption, fps, task, history, camera_presence=None):
+def make_sample(raw, *, source, processor, geometry, tokenize, caption, fps, task, camera_presence=None):
     """Use the training transform/prompt/token geometry with explicit inference tasks."""
-    if task not in ("policy", "forward_dynamics", "inverse_dynamics") or history < 1:
-        raise ValueError("An explicit task and positive history are required")
+    if task not in ("policy", "inverse_dynamics"):
+        raise ValueError("An explicit inference task is required")
     if not caption.strip():
         raise ValueError("A nonempty fixed task caption is required")
     sample = dict(raw, **processor(raw, geometry))
@@ -118,7 +118,6 @@ def make_sample(raw, *, source, processor, geometry, tokenize, caption, fps, tas
             )
     sample.update(
         mode=task,
-        history_blocks=history,
         block_size=geometry.actions_per_block // geometry.actions_per_latent,
         caption=caption,
         source=source.get("name", "inference"),
@@ -136,15 +135,12 @@ def make_sample(raw, *, source, processor, geometry, tokenize, caption, fps, tas
     sample["token_length"] = sum(
         geometry.token_layout(len(sample["action"]), *sample["image_size"], len(sample["text_token_ids"])).values()
     )
-    latents = 1 + len(sample["action"]) // geometry.actions_per_latent
-    sample["condition_frame_indexes_vision"] = list(range(latents)) if task == "inverse_dynamics" else [0]
-    sample["condition_frame_indexes_action"] = list(range(len(sample["action"]))) if task == "forward_dynamics" else []
+    sample["condition_frame_indexes_vision"] = [0]
+    sample["condition_frame_indexes_action"] = []
     return sample
 
 
-def read_teacher_window(
-    root, episode, start, horizon, *, source, processor, geometry, tokenize, task, history, prompt=None
-):
+def read_teacher_window(root, episode, start, horizon, *, source, processor, geometry, tokenize, task, prompt=None):
     window, fps, preprocessing = episode_window(root, episode, start, horizon, source, geometry)
     raw = read_window(window)
     caption = prompt if prompt is not None else task_caption(root, raw["task_index"])
@@ -157,7 +153,6 @@ def read_teacher_window(
         caption=caption,
         fps=fps,
         task=task,
-        history=history,
     )
     sample["identity"] = dict(
         dataset=str(Path(root).resolve()), episode=episode, start=start, preprocessing=preprocessing
@@ -188,8 +183,8 @@ def validate_feedback(source, processor, geometry, state_mask, action_mask):
 
 def read_initial_observation(root, episode, start, horizon, *, source, processor, geometry, prompt=None):
     """Request exactly one state row and one timestamp per camera; no future GT."""
-    window, fps, preprocessing = episode_window(root, episode, start, horizon, source, geometry)
-    c = window.columns
+    window, fps, preprocessing = episode_window(root, episode, start, horizon, source, geometry, initial_only=True)
+    c = ActionColumns(**source.get("columns", {}))
     values = read_rows(
         window.data_path,
         window.row_start,
@@ -201,11 +196,8 @@ def read_initial_observation(root, episode, start, horizon, *, source, processor
         torch.from_numpy(values[c.state_mask][0].copy()).bool(),
         processor.state_mapping,
     )
-    _, am = processor._map(
-        torch.from_numpy(values[c.state].copy()),
-        torch.from_numpy(values[c.target_mask][0].copy()).bool(),
-        processor.action_mapping,
-    )
+    target_mask = torch.from_numpy(values[c.target_mask][0].copy()).bool()
+    _, am = processor._map(target_mask[None], target_mask, processor.action_mapping)
     sm, am = processor.template.validate_valid_mask(sm), processor.template.validate_valid_mask(am)
     validate_feedback(source, processor, geometry, sm, am)
     image = np.zeros((3, 1, window.height, window.width), dtype=np.uint8)
@@ -243,7 +235,7 @@ def read_npz_observation(path, *, source, processor, geometry, fps, horizon, pro
     import av
     from av.video.reformatter import Interpolation
 
-    if not math.isfinite(fps) or fps <= 0 or horizon < 1:
+    if type(fps) not in (int, float) or not math.isfinite(fps) or fps <= 0 or horizon < 1:
         raise ValueError("NPZ requires explicit positive fps and horizon")
     with np.load(path, allow_pickle=False) as data:
         metadata = json.loads(str(data["metadata_json"].item())) if "metadata_json" in data else {}

@@ -452,11 +452,12 @@ The independent branch shares the backbone head dimension and KV head count. Its
 divisible by `num_key_value_heads`. The Action stage still uses `action_interface: shared`
 for its input/output projections. With `train_generation_only: true` both GEN branches train.
 
-| Edge architecture | Pretraining recipe | Post-training recipe |
+| Architecture | Pretraining recipe | Post-training recipe |
 | --- | --- | --- |
 | [28 layers, width 2048](../../configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_28l_2048.json) | [Copy from Video GEN](../../configs/dit/pretraining/causal_cosmos3_edge_action_28l_2048.yaml) | [Load all weights](../../configs/dit/posttraining/causal_cosmos3_edge_action_28l_2048.yaml) |
 | [28 layers, width 1024](../../configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_28l_1024.json) | [Random initialization](../../configs/dit/pretraining/causal_cosmos3_edge_action_28l_1024.yaml) | [Load all weights](../../configs/dit/posttraining/causal_cosmos3_edge_action_28l_1024.yaml) |
 | [15 layers, width 1024](../../configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_15l_1024.json) | [Random initialization](../../configs/dit/pretraining/causal_cosmos3_edge_action_15l_1024.yaml) | [Load all weights](../../configs/dit/posttraining/causal_cosmos3_edge_action_15l_1024.yaml) |
+| [Nano, 36 layers, width 1024, 32 Q heads](../../configs/model_configs/causal_cosmos3/causal_cosmos3_nano_action_36l_1024.json) | [Interpolate from Nano Video GEN](../../configs/dit/pretraining/causal_cosmos3_nano_action_36l_1024.yaml) | [Load all weights](../../configs/dit/posttraining/causal_cosmos3_nano_action_36l_1024.yaml) |
 
 Omit `action_layer_indices` to connect every layer. An explicit list must be nonempty,
 strictly increasing and within the zero-based backbone layer range. For example, these
@@ -484,6 +485,17 @@ precedence over copies. A nonempty `initialize_missing_patterns` restricts the
 remaining random initialization. An empty list requires a complete checkpoint
 even when copying is configured. Post-training recipes use this strict setting.
 The initialization policy is omitted from exported model configs.
+
+For Nano, `interpolate_video_gen` initializes the 1024-wide Action branch from
+the 4096-wide Video GEN at the same layer. Both branches use 32 query heads,
+8 KV heads and head dimension 128. The loader copies equal shapes directly.
+For differing shapes it applies FastWAM's sequential FP32 linear interpolation
+along each resized axis with aligned endpoints. For matrices whose last axis
+changes, it scales the resized weight by the square root of the source-to-target
+input width ratio. Thus Q/K/V receive a factor of 2, while O receives a factor
+of 1. This policy requires equal query head counts. The pretraining recipe
+initializes the action/state input and output interfaces and modality embeddings
+separately. The post-training recipe loads a complete three-expert checkpoint.
 
 Pass the recipe to `train.sh` after the training script. Set the data paths in the
 source YAML or pass `--data.train_path` to select another dataset configuration.

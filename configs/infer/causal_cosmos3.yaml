@@ -1,4 +1,5 @@
-# Independent NPU inference; pass a COMPLETE trained native/HF checkpoint on the CLI.
+# Pass a directory with complete safetensors or .bin weights and the matching config.json via --checkpoint.
+# The trained config.json selects use_action_expert and action_layer_indices for both tasks.
 device: npu:0
 dtype: bfloat16
 attention_backend: npu_tnd
@@ -37,8 +38,12 @@ source:
     state_mask: mask_action
     target_mask: mask_action
     target_offset: 1
+return_video: true
 sampling:
-  history: 32
+  npu_graph: false  # Policy denoising only. Requires BF16, npu_tnd and finite max_blocks.
+  max_blocks: 4  # Includes the prediction. null allows unbounded context.
+  context_mode: sliding  # sliding advances one block, reset restarts from the latest frame.
+  window_source: rgb  # Sliding only. rgb rebuilds both VAE streams, latent reuses streaming latents.
   steps: 20
   shift: 1.0
   guidance: 1.0
