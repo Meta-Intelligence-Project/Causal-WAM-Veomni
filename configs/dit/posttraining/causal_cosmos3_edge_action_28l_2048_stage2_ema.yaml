@@ -101,7 +101,7 @@ train:
     output_dir: outputs/posttraining/causal_cosmos3_edge_action_28l_2048_stage2_ema
     save_steps: 0
     save_epochs: 1
-    hf_save_epochs: 1  # Export both hf_ckpt/ and hf_ema_ckpt/ each epoch.
-    save_hf_weights: true
+    hf_save_epochs: 1  # Only applies when HF export is enabled.
+    save_hf_weights: false
   wandb:
     enable: true

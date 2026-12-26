@@ -92,6 +92,6 @@ train:
     output_dir: outputs/pretraining/causal_cosmos3_nano_action_36l_1024
     save_steps: 0
     save_epochs: 1
-    save_hf_weights: true
+    save_hf_weights: false
   wandb:
     enable: true

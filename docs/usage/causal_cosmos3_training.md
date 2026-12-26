@@ -305,9 +305,17 @@ torchrun --standalone --nproc_per_node=8 tasks/train_causal_cosmos3.py \
   --model.model_path /path/to/Cosmos3-Edge
 ```
 
-The pretraining recipe exports HF weights under
-`outputs/pretraining/causal_cosmos3_edge_action_frame/checkpoints/global_step_N/hf_ckpt/`.
-For post-training, assemble a pretrained root with that export as `transformer/`
+The pretraining recipe saves DCP checkpoints by default. To prepare the
+original weights for post-training, replace `N` with the saved step number:
+
+```bash
+RUN=outputs/pretraining/causal_cosmos3_edge_action_frame
+STEP_DIR="$RUN/checkpoints/global_step_N"
+python scripts/merge_dcp_to_hf.py --load-dir "$STEP_DIR"
+cp "$RUN/model_assets/config.json" "$STEP_DIR/hf_ckpt/config.json"
+```
+
+Assemble a pretrained root with `$STEP_DIR/hf_ckpt/` as `transformer/`
 and the matching base checkpoint's `vae/` and `text_tokenizer/` directories.
 Copying or linking these directories is sufficient. Point the C2R recipe's
 `model.model_path` at this assembled root and leave
@@ -650,6 +658,8 @@ train:
     decay: 0.999
     eval_with_ema: false
     save_hf_weights: true
+  checkpoint:
+    save_hf_weights: false
 ```
 
 EMA updates once after each optimizer step, across all accumulated packs.
@@ -677,10 +687,12 @@ count when enabled. An older checkpoint without EMA starts averaging from the
 restored model with zero updates. Incomplete EMA state fails to load. Disabling
 EMA loads only the normal model and optimizer and drops EMA on subsequent saves.
 
-With both `train.checkpoint.save_hf_weights` and `train.ema.save_hf_weights`
-enabled, each HF export writes the complete `hf_ema_ckpt/` alongside `hf_ckpt/`.
-HF export follows `hf_save_steps`, `hf_save_epochs` and train end. Setting
-`save_epochs: 1` alone schedules DCP saves. For an intermediate DCP, run
+Causal Cosmos3 recipes disable automatic HF export by default. DCP saves
+still include EMA when enabled. To export both `hf_ckpt/` and `hf_ema_ckpt/`
+during training, pass `--train.checkpoint.save_hf_weights true` and keep
+`train.ema.save_hf_weights: true`. HF export then follows `hf_save_steps`,
+`hf_save_epochs` and train end. Setting `save_epochs: 1` alone schedules DCP
+saves. To export EMA from a saved step on demand, run
 
 ```bash
 python scripts/merge_dcp_to_hf.py --load-dir "$STEP_DIR" --ema --model-assets-dir "$RUN/model_assets"

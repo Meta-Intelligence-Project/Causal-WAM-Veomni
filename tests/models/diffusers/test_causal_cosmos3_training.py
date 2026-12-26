@@ -1937,6 +1937,9 @@ def test_ema_recipe_and_cli_override(monkeypatch):
         args, _ = parse_causal_cosmos3_args(argv)
         assert args.train.ema.enable and args.train.ema.type == "constant", recipe
         assert args.train.ema.decay == 0.999 and args.train.ema.save_hf_weights, recipe
+        assert args.train.checkpoint.save_hf_weights is False, recipe
+        export, _ = parse_causal_cosmos3_args([*argv, "--train.checkpoint.save_hf_weights", "true"])
+        assert export.train.checkpoint.save_hf_weights and export.train.ema.save_hf_weights, recipe
         disable = ["--train.ema.enable", "false"]
         if args.train.ema.eval_with_ema:
             disable.extend(["--train.ema.eval_with_ema", "false"])

@@ -98,6 +98,6 @@ train:
     output_dir: outputs/posttraining/causal_cosmos3_edge_robotwin_c2r
     save_steps: 0
     save_epochs: 1
-    save_hf_weights: true
+    save_hf_weights: false
   wandb:
     enable: true

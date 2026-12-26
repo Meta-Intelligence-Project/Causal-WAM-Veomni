@@ -95,6 +95,6 @@ train:
     output_dir: outputs/causal_cosmos3_edge_frame
     save_steps: 0
     save_epochs: 1
-    save_hf_weights: true # false
+    save_hf_weights: false
   wandb:
     enable: true
