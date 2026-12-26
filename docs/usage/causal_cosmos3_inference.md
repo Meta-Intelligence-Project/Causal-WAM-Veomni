@@ -49,7 +49,11 @@ python scripts/merge_dcp_to_hf.py --load-dir "$STEP_DIR"
 cp "$RUN/model_assets/config.json" "$STEP_DIR/hf_ckpt/config.json"
 ```
 
-推理时使用导出的 `hf_ckpt` 目录。
+推理时使用导出的 `hf_ckpt` 目录。如果训练开启了 [EMA](causal_cosmos3_training.md#exponential-moving-average-ema)，可将 `--checkpoint` 指向同一步的 `hf_ema_ckpt`。若只有 DCP，可单独导出包含冻结权重和训练配置的 EMA 模型。
+
+```bash
+python scripts/merge_dcp_to_hf.py --load-dir "$STEP_DIR" --ema --model-assets-dir "$RUN/model_assets"
+```
 
 ```bash
 python tasks/infer/infer_causal_cosmos3.py \

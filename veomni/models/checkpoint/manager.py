@@ -29,6 +29,7 @@ Two blobs, two owners:
   :class:`~veomni.trainer.callbacks.global_state_callback.GlobalStateCallback`.
 """
 
+import os
 from typing import TYPE_CHECKING, Any, Dict, Optional
 
 import torch.distributed as dist
@@ -83,6 +84,7 @@ class ModelCheckpointManager:
 
     def __init__(self, runtime: "VeOmniModelRuntime"):
         self.runtime = runtime
+        self.ema = None
         self.config: "CheckpointConfig" = runtime.train_args.checkpoint
         self._last_saved_step: int = -1
         self.checkpointer: CheckpointerBase = build_checkpointer(
@@ -207,6 +209,8 @@ class ModelCheckpointManager:
             "optimizer": self.runtime.optimizer,
             "extra_state": {},
         }
+        if self.ema is not None:
+            state["ema"] = self.ema
         self.checkpointer.load(
             load_dir,
             state,
@@ -224,13 +228,12 @@ class ModelCheckpointManager:
         """
         extra_state = self._extra_state(state)
         helper.empty_cache()
+        payload = {"model": self.runtime.model, "optimizer": self.runtime.optimizer, "extra_state": extra_state}
+        if self.ema is not None:
+            payload["ema"] = self.ema
         self.checkpointer.save(
             self.config.save_path,
-            {
-                "model": self.runtime.model,
-                "optimizer": self.runtime.optimizer,
-                "extra_state": extra_state,
-            },
+            payload,
             global_steps=state.global_step,
             save_async=self.config.save_async,
             save_to_lowest_rank=self.config.dcp_save_to_lowest_rank,
@@ -282,6 +285,23 @@ class ModelCheckpointManager:
             is_rank_0=self.parallel_state.global_rank == 0,
             parallel_state=self.parallel_state,
         )
+        if self.ema is not None and self.ema.config.save_hf_weights:
+            from ...checkpoint.hf_export import export_dcp_to_hf
+            from ...utils.dist_utils import raise_if_any_rank_failed
+
+            error = None
+            if self.parallel_state.global_rank == 0:
+                try:
+                    export_dcp_to_hf(
+                        os.path.join(self.step_dir(state), layout.EMA_EXPORT_DIRNAME),
+                        weights_path,
+                        model_assets=self.runtime.model_assets,
+                        use_ema=True,
+                    )
+                except BaseException as exc:
+                    # DCP CheckpointException inherits directly from BaseException.
+                    error = exc
+            raise_if_any_rank_failed(error, "EMA HF export")
         helper.empty_cache()
         dist.barrier()
 

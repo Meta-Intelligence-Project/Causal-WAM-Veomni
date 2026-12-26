@@ -73,13 +73,20 @@ class _ModelStrictLoadPlanner(DefaultLoadPlanner):
     def __init__(self, strict_model: bool):
         super().__init__(allow_partial_load=True)
         self.strict_model = strict_model
+        self.has_ema = False
 
     def create_local_plan(self):
         plan = super().create_local_plan()
+        assert self.metadata is not None
+        expected_ema = {key for key, path in self.mappings.items() if path and path[0] == "ema"}
+        if expected_ema:
+            saved_ema = {key for key in self.metadata.state_dict_metadata if key.startswith("ema.")}
+            self.has_ema = bool(saved_ema)
+            if saved_ema and expected_ema != saved_ema:
+                raise RuntimeError(f"EMA checkpoint keys differ: {sorted(expected_ema ^ saved_ema)[:10]}")
         if not self.strict_model:
             return plan
 
-        assert self.metadata is not None
         missing_model_keys = sorted(
             key
             for key, path in self.mappings.items()
@@ -890,10 +897,13 @@ class DistributedCheckpointer(CheckpointerBase):
         cls._save_extra_state(checkpoint_dir=write_root, state=state)
 
         try:
+            weights = {
+                "model": ModelState(state["model"], trainable_only=trainable_only, parallel_state=parallel_state)
+            }
+            if "ema" in state:
+                weights["ema"] = state["ema"]
             cls.execute_save(
-                save_state={
-                    "model": ModelState(state["model"], trainable_only=trainable_only, parallel_state=parallel_state)
-                },
+                save_state=weights,
                 storage_writer=cls._create_storage_writer(os.path.join(write_root, WEIGHTS_DIRNAME)),
                 save_async=save_async,
                 save_to_lowest_rank=save_to_lowest_rank,
@@ -1018,27 +1028,28 @@ class DistributedCheckpointer(CheckpointerBase):
         wants_optimizer = state.get("optimizer") is not None
 
         fused_dir = cls._legacy_fused_dir(path, module)
+        model_root = model_dir(path, module)
+        load_state: Dict[str, Any] = {"model": _model_state()}
+        if "ema" in state:
+            load_state["ema"] = state["ema"]
+        if fused_dir is not None and wants_optimizer:
+            load_state["optimizer"] = _optimizer_state()
+        planner = _ModelStrictLoadPlanner(strict_model=not trainable_only)
+        dcp.load(
+            state_dict=load_state,
+            storage_reader=cls._create_storage_reader(fused_dir or weights_dir(path, module)),
+            process_group=process_group,
+            planner=planner,
+        )
+        if "ema" in state and not planner.has_ema:
+            # Resume can skip loading the initial HF weights. Only now is the model populated.
+            logger.info_rank0("No EMA in checkpoint. Starting EMA from the restored model.")
+            state["ema"].reset()
         if fused_dir is not None:
-            load_state: Dict[str, Any] = {"model": _model_state()}
-            if wants_optimizer:
-                load_state["optimizer"] = _optimizer_state()
-            dcp.load(
-                state_dict=load_state,
-                storage_reader=cls._create_storage_reader(fused_dir),
-                process_group=process_group,
-                planner=_ModelStrictLoadPlanner(strict_model=not trainable_only),
-            )
             cls._load_extra_state(checkpoint_dir=fused_dir, state=state)
             logger.info_rank0(f"Loaded pre-split checkpoint from {fused_dir}")
             return state
 
-        model_root = model_dir(path, module)
-        dcp.load(
-            state_dict={"model": _model_state()},
-            storage_reader=cls._create_storage_reader(weights_dir(path, module)),
-            process_group=process_group,
-            planner=_ModelStrictLoadPlanner(strict_model=not trainable_only),
-        )
         if wants_optimizer:
             dcp.load(
                 state_dict={"optimizer": _optimizer_state()},
@@ -1309,6 +1320,7 @@ def _get_sharding_plan(
     shard_size: int = None,
     save_dtype: Optional[Union[str, torch.dtype]] = None,
     drop_hf_keys: Optional[Set[str]] = None,
+    use_ema: bool = False,
 ):
     """
     Create sharding plan from checkpoint metadata without loading weights.
@@ -1324,6 +1336,21 @@ def _get_sharding_plan(
     if not isinstance(metadata, Metadata):
         raise ValueError(f"Invalid metadata format in {checkpoint_path}")
 
+    ema_keys = {}
+    if use_ema:
+        entries = metadata.state_dict_metadata
+        if "ema.names" not in entries or "ema.num_updates" not in entries:
+            raise ValueError(f"No complete EMA state in {checkpoint_path}")
+        manifest = {"ema.names": []}
+        load(manifest, storage_reader=reader, no_dist=True)
+        ema_keys = {f"model.{name}": f"ema.weights.{name}" for name in manifest["ema.names"]}
+        saved = {key for key in entries if key.startswith("ema.weights.")}
+        if not ema_keys or saved != set(ema_keys.values()):
+            raise ValueError("Incomplete EMA weights in DCP")
+        for original, shadow in ema_keys.items():
+            if original not in entries or entries[original].size != entries[shadow].size:
+                raise ValueError(f"EMA weight has no matching model tensor: {shadow}")
+
     # Collect model tensors and calculate sizes
     tensor_infos = []
     all_dcp_keys = []
@@ -1335,6 +1362,10 @@ def _get_sharding_plan(
             if drop_hf_keys and hf_key in drop_hf_keys:
                 dropped += 1
                 continue
+
+            if key in ema_keys:
+                key = ema_keys[key]
+                tensor_meta = metadata.state_dict_metadata[key]
 
             # Determine dtype for size calculation
             if not hasattr(tensor_meta.properties, "dtype"):

@@ -1,25 +1,17 @@
 import argparse
 import gc
-import json
 import os
 import shutil
-from collections import OrderedDict
-from typing import TYPE_CHECKING, Optional, Sequence, Union
+from typing import Optional, Sequence, Union
 
 import torch
 from safetensors.torch import save_file
 from transformers import AutoConfig, AutoProcessor
-from transformers.utils import SAFE_WEIGHTS_INDEX_NAME, SAFE_WEIGHTS_NAME, WEIGHTS_INDEX_NAME, WEIGHTS_NAME
 
 from veomni.checkpoint.dcp_checkpointer import _get_sharding_plan, _process_shard
-from veomni.checkpoint.layout import weights_dir
+from veomni.checkpoint.hf_export import export_dcp_to_hf as save_model_weights
+from veomni.checkpoint.layout import ASSETS_DIRNAME, EMA_EXPORT_DIRNAME, HF_EXPORT_DIRNAME, weights_dir
 from veomni.utils import helper
-
-
-if TYPE_CHECKING:
-    from transformers import GenerationConfig, PretrainedConfig, PreTrainedTokenizer, ProcessorMixin
-
-    ModelAssets = Union[GenerationConfig, PretrainedConfig, PreTrainedTokenizer, ProcessorMixin]
 
 
 logger = helper.create_logger(__name__)
@@ -93,94 +85,16 @@ def save_lora_adapter_weights(
     logger.info("LoRA adapter conversion complete.")
 
 
-@torch.no_grad()
-def save_model_weights(
-    output_dir: Union[str, os.PathLike],
-    checkpoint_path: Union[str, os.PathLike],
-    save_dtype: Optional[Union[str, torch.dtype]] = "bfloat16",
-    shard_size: int = 2_000_000_000,
-    safe_serialization: bool = True,
-    model_assets: Optional[Sequence["ModelAssets"]] = None,
-) -> None:
-    """Convert DCP checkpoint to HuggingFace format with shard-by-shard processing (memory-efficient)."""
-    os.makedirs(output_dir, exist_ok=True)
-    logger.info(f"Saving model weights to {output_dir}")
-    logger.info(
-        f"Format: {'safetensors' if safe_serialization else 'pytorch'}, dtype={save_dtype}, shard_size={shard_size}"
-    )
-
-    # Plan shards from metadata
-    logger.info("Analyzing DCP metadata and planning shards...")
-    shards, total_size, all_dcp_keys = _get_sharding_plan(checkpoint_path, shard_size, save_dtype)
-
-    logger.info(f"Found {len(all_dcp_keys)} model tensors, total size: ~{total_size / 1e9:.2f}GB")
-    logger.info(f"Split into {len(shards)} shards")
-
-    if len(shards) == 0:
-        logger.warning("No model weights found! Check if checkpoint path is correct and contains 'model.' keys.")
-        return
-
-    # Process each shard
-    weight_map = OrderedDict()
-    num_shards = len(shards)
-
-    for shard_idx, shard_keys in enumerate(shards):
-        weights_name = SAFE_WEIGHTS_NAME if safe_serialization else WEIGHTS_NAME
-        if num_shards == 1:
-            filename = weights_name
-        else:
-            prefix, extension = weights_name.rsplit(".", maxsplit=1)
-            filename = f"{prefix}-{shard_idx + 1:05d}-of-{num_shards:05d}.{extension}"
-
-        save_path = os.path.join(output_dir, filename)
-        logger.info(f"Processing shard {shard_idx + 1}/{num_shards}: {filename} ({len(shard_keys)} tensors)")
-
-        processed_dict = _process_shard(shard_keys, checkpoint_path, save_dtype)
-
-        # Save shard
-        if safe_serialization:
-            save_file(processed_dict, save_path, metadata={"format": "pt"})
-        else:
-            torch.save(processed_dict, save_path)
-
-        del processed_dict
-        gc.collect()
-        if torch.cuda.is_available():
-            torch.cuda.empty_cache()
-
-        for hf_key in shard_keys.keys():
-            weight_map[hf_key] = filename
-
-    # Save index file for multi-shard checkpoints
-    if num_shards > 1:
-        index = {
-            "metadata": {"total_size": total_size},
-            "weight_map": weight_map,
-        }
-        index_file = SAFE_WEIGHTS_INDEX_NAME if safe_serialization else WEIGHTS_INDEX_NAME
-        with open(os.path.join(output_dir, index_file), "w", encoding="utf-8") as f:
-            content = json.dumps(index, indent=2, sort_keys=True) + "\n"
-            f.write(content)
-        logger.info(f"Saved index file to {index_file}")
-
-    logger.info("Weight conversion complete.")
-
-    # Save model assets (config, tokenizer, processor)
-    if model_assets is not None:
-        for model_asset in model_assets:
-            if hasattr(model_asset, "save_pretrained"):
-                model_asset.save_pretrained(output_dir)
-                logger.info(f"Saved model asset: {type(model_asset).__name__}")
-            else:
-                logger.warning(f"Model asset {model_asset} does not implement `save_pretrained`")
-
-
 def merge_to_hf_pt(
-    load_dir: str, save_path: str, model_assets_dir: Optional[str] = None, shard_size: int = 2_000_000_000
+    load_dir: str,
+    save_path: str,
+    model_assets_dir: Optional[str] = None,
+    shard_size: int = 2_000_000_000,
+    use_ema: bool = False,
 ) -> None:
     """Main conversion function: load DCP from load_dir and save HF format to save_path."""
     model_assets = None
-    if model_assets_dir is not None:
+    if model_assets_dir is not None and not use_ema:
         logger.info(f"Loading model assets from {model_assets_dir}")
         model_assets = []
         try:
@@ -198,7 +112,9 @@ def merge_to_hf_pt(
         if not model_assets:
             model_assets = None
 
-    save_model_weights(save_path, load_dir, shard_size=shard_size, model_assets=model_assets)
+    save_model_weights(save_path, load_dir, shard_size=shard_size, model_assets=model_assets, use_ema=use_ema)
+    if use_ema and model_assets_dir:
+        shutil.copyfile(os.path.join(model_assets_dir, "config.json"), os.path.join(save_path, "config.json"))
 
 
 def main():
@@ -255,6 +171,7 @@ def main():
             "copied next to adapter_model.safetensors so the adapter is loadable as-is."
         ),
     )
+    parser.add_argument("--ema", action="store_true", help="Export EMA with frozen model weights to hf_ema_ckpt.")
     args = parser.parse_args()
 
     # A step directory is not itself a DCP directory: it holds model/ckpt and
@@ -264,8 +181,21 @@ def main():
     load_dir = weights_dir(args.load_dir)
     if not os.path.exists(os.path.join(load_dir, ".metadata")):
         load_dir = args.load_dir
-    save_dir = os.path.join(save_root, "hf_ckpt") if args.save_dir is None else args.save_dir
+    save_dir = args.save_dir or os.path.join(save_root, EMA_EXPORT_DIRNAME if args.ema else HF_EXPORT_DIRNAME)
     model_assets_dir = args.model_assets_dir
+    if args.ema and model_assets_dir is None:
+        # Standard VeOmni layout: <run>/checkpoints/global_step_N/model/ckpt.
+        weights_path = os.path.abspath(load_dir)
+        step = os.path.dirname(os.path.dirname(weights_path))
+        assets = os.path.abspath(os.path.join(step, "..", "..", ASSETS_DIRNAME))
+        if (
+            weights_path == weights_dir(step)
+            and os.path.basename(os.path.dirname(step)) == "checkpoints"
+            and os.path.isfile(os.path.join(assets, "config.json"))
+        ):
+            model_assets_dir = assets
+        else:
+            logger.warning("Provide --model-assets-dir or copy the matching training config.json before inference.")
     shard_size = args.shard_size
 
     mode = args.mode
@@ -279,6 +209,8 @@ def main():
             f"({'LoRA keys present' if detected_lora else 'no LoRA keys; treating as full checkpoint'})"
         )
 
+    if mode == "lora" and args.ema:
+        parser.error("--ema requires a full-model checkpoint")
     if mode == "lora":
         save_lora_adapter_weights(
             output_dir=save_dir,
@@ -288,7 +220,7 @@ def main():
     else:
         if args.adapter_config_path is not None:
             logger.warning("--adapter-config-path is only used in 'lora' mode; ignoring.")
-        merge_to_hf_pt(load_dir, save_dir, model_assets_dir, shard_size=shard_size)
+        merge_to_hf_pt(load_dir, save_dir, model_assets_dir, shard_size=shard_size, use_ema=args.ema)
 
 
 if __name__ == "__main__":

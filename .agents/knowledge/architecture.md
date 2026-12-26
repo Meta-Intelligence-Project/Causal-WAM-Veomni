@@ -347,6 +347,8 @@ and YAML inputs.
 
 ## DiT Fixed Microbatches
 
+Optional `train.ema.enable` attaches a `ModelEMA` to `DiTModelRuntime` after sharding. `DiTTrainer` updates FP32 local trainable shards in place once per optimizer step. Cosmos3 recipes use fixed decay 0.999 by default and support the Power schedule for existing runs. The DCP weights directory carries `ema.weights.*`, `ema.names` and `ema.num_updates` alongside `model.*`. The shared streaming HF exporter overlays EMA onto the full checkpoint for `hf_ema_ckpt`. Cosmos3 EMA validation backs up training shards on CPU and restores them after FSDP resharding.
+
 `DiTTrainer` honors `train.micro_batch_size` and keeps `dyn_bsz=false`.
 `DiTDataCollator` produces dict-of-lists microbatches; the existing
 `get_condition` / `process_condition` / model-forward path is unchanged.

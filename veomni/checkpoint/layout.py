@@ -49,6 +49,7 @@ RANK_FILE_FORMAT = "rank_{}.pt"
 
 # Export tree. Inference artifacts; resume never reads these.
 HF_EXPORT_DIRNAME = "hf_ckpt"
+EMA_EXPORT_DIRNAME = "hf_ema_ckpt"
 LORA_EXPORT_DIRNAME = "lora_ckpt"
 
 # Run-root sidecars. Written once at train start, beside ``checkpoints/``.

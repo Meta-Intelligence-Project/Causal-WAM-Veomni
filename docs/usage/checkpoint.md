@@ -15,24 +15,26 @@ checkpoints/global_step_{N}/
 ├── loader/rank_{R}.pt            # dataloader / sampler cursor
 ├── extra_state/rank_{R}.pt       # global_step, RNG, meters
 ├── hf_ckpt/[<module>/]           # full-model export, not resume
+├── hf_ema_ckpt/                  # optional full DiT EMA export
 └── lora_ckpt/[<module>/]         # LoRA adapter export, not resume
 ```
 
 A step directory is split by *who owns the state*. `model/`, `loader/` and
 `extra_state/` are the resume tree — everything needed to continue training and
-nothing else. The two exports are inference artifacts that resume never reads.
+nothing else. Training resumes from the DCP state and ignores inference exports.
 `<module>/` appears only in a [multi-module job](#multi-module-jobs-seedomni).
 
 ## What each path holds
 
 | Path | Holds | Written by |
 |------|-------|------------|
-| `model/**/ckpt/` | Weights. A LoRA run stores only the trainable adapter tensors; the frozen base is reloaded from `model.model_path`. | All ranks, via DCP |
+| `model/**/ckpt/` | Weights. DiT runs with EMA also store FP32 trainable shards, their names and the update count under `ema.*`. A LoRA run stores only the trainable adapter tensors; the frozen base is reloaded from `model.model_path`. | All ranks, via DCP |
 | `model/**/optimizer/` | Optimizer state. | All ranks, via DCP |
 | `model/**/lr_scheduler.pt` | `lr_scheduler.state_dict()`. | Rank 0 |
 | `loader/rank_{R}.pt` | Dataloader / sampler cursor. | Rank R |
 | `extra_state/rank_{R}.pt` | `global_step`, `environ_meter`, `channel_loss_callback`, `offline_cache_writer` (SeedOmni `offline_embedding` only), `torch_rng_state`. | Rank R |
 | `hf_ckpt/` | `model*.safetensors`, its index, and the model assets. Written when `train.checkpoint.save_hf_weights` is set and the run is not LoRA. | Rank 0, after a collective gather |
+| `hf_ema_ckpt/` | Complete [DiT EMA weights](causal_cosmos3_training.md#exponential-moving-average-ema) and model assets when EMA and both HF export switches are enabled. | Rank 0, streaming from DCP |
 | `lora_ckpt/` | `adapter_config.json`, `adapter_model.safetensors`. Written instead of `hf_ckpt/` when `model.lora_config` is set. | Rank 0, after a collective gather |
 | `checkpoint_manifest.json` | Format version, `global_step`, world size, and `model_state`: whether the step has a `model/` at all. Trainer-level completion only. | Rank 0, last |
 | `model_assets/[<module>/]` | Each model's config / tokenizer / processor, once per run at train start. Nested like `hf_ckpt/`; a SeedOmni run loaded from an upstream HF checkpoint writes both flat, in that checkpoint's layout ([Upstream Checkpoint Layout](../seed_omni/usage/hf_layout.md)). | Rank 0 |

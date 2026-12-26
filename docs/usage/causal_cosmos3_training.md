@@ -523,8 +523,7 @@ Omit `train.global_batch_size` when specifying `train.grad_accum_iter`.
 Existing configurations that only specify `train.global_batch_size` retain
 the standard VeOmni derivation. If both are present, `train.grad_accum_iter`
 takes precedence. Set `train.grad_accum_iter` in the YAML. The entry point
-extracts the local option before constructing the
-original `VeOmniDiTArguments`; shared DiT argument classes remain unchanged.
+extracts the local option before constructing `VeOmniDiTArguments`.
 The conversion reuses the standard batch configuration and training loop.
 `train.max_steps` counts optimizer updates per epoch for token-budget packing.
 
@@ -632,6 +631,67 @@ losses. The Cosmos3 adapter deliberately omits loader snapshots, including raw
 video buffers, while retaining training progress and RNG recovery. The shared
 dynamic loader keeps its existing exact-replay limitations; validate the selected
 worker configuration and topology independently.
+
+### Exponential moving average (EMA)
+
+All Causal Cosmos3 training recipes enable standard fixed-decay EMA by default, including
+Edge, Nano, Video and profiling runs. Use `--train.ema.enable false` to disable
+it for one run. If the recipe enables EMA validation, also pass
+`--train.ema.eval_with_ema false`. Other DiT jobs that omit `train.ema` keep EMA
+disabled. The [frame pretraining recipe](../../configs/dit/pretraining/causal_cosmos3_edge_action_frame.yaml)
+and [RoboTwin post-training recipe](../../configs/dit/posttraining/causal_cosmos3_edge_action_frame.yaml)
+use these settings.
+
+```yaml
+train:
+  ema:
+    enable: true
+    type: constant
+    decay: 0.999
+    eval_with_ema: false
+    save_hf_weights: true
+```
+
+EMA updates once after each optimizer step, across all accumulated packs.
+The in-place update `shadow.lerp_(weight, 1 - decay)` starts from the initial
+weights and incorporates 0.1% of each new weight at the default decay.
+EMA keeps FP32 copies of trainable Transformer shards on their existing
+devices. The VAE and frozen weights need no copies. Allow about four additional
+bytes per local trainable parameter.
+
+Validation with `eval_with_ema: true` temporarily backs up the local training
+shards in CPU memory at their original precision, reports `eval_ema/*`
+on the usual validation schedule and restores the original parameters after
+FSDP resharding. Configure the validation dataset and cadence separately.
+
+To resume an earlier Power EMA run with its original schedule, pass
+`--train.ema.type power --train.ema.rate 0.1 --train.ema.iteration_shift 0`
+or use the original recipe. With zero shift the first update copies
+the first optimized weights. The schedule counts completed EMA updates plus
+`iteration_shift`. Keep the same schedule and
+trainable parameter selection on resume. EMA requires a full-model training run
+and does not support adapter-only LoRA saves or offline embedding jobs.
+
+Each DCP weights directory includes the EMA shards, trainable names and update
+count when enabled. An older checkpoint without EMA starts averaging from the
+restored model with zero updates. Incomplete EMA state fails to load. Disabling
+EMA loads only the normal model and optimizer and drops EMA on subsequent saves.
+
+With both `train.checkpoint.save_hf_weights` and `train.ema.save_hf_weights`
+enabled, each HF export writes the complete `hf_ema_ckpt/` alongside `hf_ckpt/`.
+HF export follows `hf_save_steps`, `hf_save_epochs` and train end. Setting
+`save_epochs: 1` alone schedules DCP saves. For an intermediate DCP, run
+
+```bash
+python scripts/merge_dcp_to_hf.py --load-dir "$STEP_DIR" --ema --model-assets-dir "$RUN/model_assets"
+```
+
+The converter uses EMA for trainable weights and the same step's original
+weights for frozen parameters and buffers. It copies the training configuration
+from the supplied assets directory or discovers `<run>/model_assets/config.json`
+for a standard step path. Point the offline runner or RoboTwin server at
+`--checkpoint "$STEP_DIR/hf_ema_ckpt"`. To compare results, use the same step's
+`hf_ckpt` with a different output directory.
 
 ## Sampling groups across dataset files
 

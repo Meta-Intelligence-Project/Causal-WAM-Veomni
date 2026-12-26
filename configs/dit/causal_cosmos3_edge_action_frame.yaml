@@ -73,6 +73,12 @@ data:
     pin_memory: false
     use_background_prefetcher: true
 train:
+  ema:
+    enable: true
+    type: constant
+    decay: 0.999
+    eval_with_ema: false
+    save_hf_weights: true
   gc_steps: 0  # 保留 Python 自动 GC；重新启动训练后，fork 创建的 worker 也继承开启状态。
   training_task: online_training
   micro_batch_size: 1

@@ -1,0 +1,107 @@
+# RoboTwin C2R stage 2. Start a new five-epoch run from the stage 1 Edge 28L/2048 weights.
+# Set model_path to a root with transformer/ pointing to the previous hf_ckpt/,
+# plus the matching vae/ and text_tokenizer/. Keep load_path null for a fresh optimizer and EMA.
+model:
+  model_path: /path/to/stage1/Cosmos3-WAM
+  config_path: configs/model_configs/causal_cosmos3/causal_cosmos3_edge_action_28l_2048.json
+  condition_model_path: configs/model_configs/causal_cosmos3/condition.json
+  model_config:
+    action_interface: shared
+    action_dim: 55
+    state_dim: 55
+    train_generation_only: true
+    video_loss_weight: 10.0
+    action_loss_weight: 10.0
+    weight_loading:
+      initialize_missing_patterns: []
+  condition_model_cfg:
+    attention_backend: npu_tnd
+  ops_implementation:
+    attn_implementation: eager
+    rotary_pos_emb_implementation: torch_npu
+    rms_norm_implementation: torch_npu
+  optimizer:
+    type: adamw
+    lr: 1.0e-5
+    lr_start: 0.0
+    lr_min: 1.0e-6
+    betas: [0.9, 0.99]
+    eps: 1.0e-8
+    weight_decay: 0.05
+    max_grad_norm: 1.0
+    lr_decay_style: cosine
+    lr_decay_ratio: 1.0
+    lr_warmup_ratio: 0.03
+  accelerator:
+    dp_shard_size: 8
+    init_device: meta
+    gradient_checkpointing:
+      enable: true
+    fsdp_config:
+      fsdp_mode: fsdp2
+      mixed_precision:
+        enable: true
+        param_dtype: bfloat16
+        reduce_dtype: float32
+        cast_forward_inputs: false
+data:
+  train_path: configs/data/posttraining/robotwin.yaml
+  stage: action
+  color_jitter:
+    enabled: true
+    # SWAM RoboTwin strengths; all frames and views share the sampled factors.
+    brightness: 0.3
+    contrast: 0.4
+    saturation: 0.5
+    hue: 0.08
+  geometry:
+    actions_per_block: 32
+    video_stride: 4
+    temporal_compression: 4
+    spatial_compression: 16
+    patch_size: 2
+  candidates:
+    mode: frame_anchor
+    max_blocks: 4  # Up to 128 actions and 33 video frames per sample.
+    anchor_stride: 1
+  sample:
+    mode: policy
+    full_history: true
+    subtask_mode: task
+  samples_per_pack: 8  # 每个 pack 的样本数；实际 global batch = 此值 × DP 卡数 × grad_accum_iter。
+  max_seq_len: -1
+  log_sample: false
+  dataloader:
+    type: native
+    num_workers: 8
+    prefetch_factor: 1
+    pin_memory: false
+    use_background_prefetcher: true
+train:
+  ema:
+    enable: true
+    type: constant
+    decay: 0.999
+    eval_with_ema: true  # Used only if validation is configured.
+    save_hf_weights: true
+  gc_steps: 0
+  training_task: online_training
+  micro_batch_size: 1  # 固定为 1 个 pack；每个 pack 的样本数通过 data.samples_per_pack 调整。
+  grad_accum_iter: 1  # 每张卡每次更新累积的 pack 数；global batch size = N nodes * samples_per_pack * grad_accum
+  max_steps: null
+  num_train_epochs: 5
+  dyn_bsz_runtime: main
+  bsz_warmup_ratio: 0
+  seed: 42
+  eval_steps: 0
+  eval_epochs: 0
+  checkpoint:
+    manager: dcp
+    load_path: null
+    output_dir: outputs/posttraining/causal_cosmos3_edge_action_28l_2048_stage2_ema
+    save_steps: 0
+    save_epochs: 1
+    hf_save_epochs: 1  # Export both hf_ckpt/ and hf_ema_ckpt/ each epoch.
+    save_hf_weights: true
+  wandb:
+    enable: true

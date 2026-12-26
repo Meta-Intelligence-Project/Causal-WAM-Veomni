@@ -80,6 +80,12 @@ data:
     pin_memory: false
     use_background_prefetcher: true
 train:
+  ema:
+    enable: true
+    type: constant
+    decay: 0.999
+    eval_with_ema: false
+    save_hf_weights: true
   training_task: online_training
   micro_batch_size: 1
   grad_accum_iter: 2

@@ -5,6 +5,7 @@ import io
 import json
 import random
 from contextlib import contextmanager, nullcontext
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -33,6 +34,7 @@ from veomni.models.diffusers.causal_cosmos3.cosmos3_core.flow_matching import (
 from veomni.models.diffusers.causal_cosmos3.cosmos3_core.packing import SampleSpans, pack_model_inputs
 from veomni.models.diffusers.causal_cosmos3.cosmos3_core.patching import patchify_video
 from veomni.models.diffusers.causal_cosmos3.cosmos3_transformer.modeling_cosmos3_transformer import Cosmos3Model
+from veomni.optim.ema import EMAConfig, ModelEMA
 from veomni.trainer.base import BaseTrainer
 from veomni.trainer.causal_cosmos3 import CausalCosmos3Trainer
 from veomni.trainer.dit_trainer import (
@@ -43,7 +45,7 @@ from veomni.trainer.dit_trainer import (
     DiTTrainingArguments,
     VeOmniDiTArguments,
 )
-from veomni.utils.device import IS_NPU_AVAILABLE
+from veomni.utils.device import IS_NPU_AVAILABLE, get_device_type, get_torch_device
 
 
 def sigma_sample(frames, block_size=2, resolution="256"):
@@ -877,6 +879,7 @@ def test_native_dit_train_step_accumulates_variable_loader_packs(raw_condition_p
     class Runtime:
         condition_model = condition
         parallel_state = parallel
+        ema = ModelEMA(model, EMAConfig(enable=True, type="constant", decay=0.75))
         optimizer = torch.optim.SGD(model.parameters(), lr=0.01, foreach=False)
         lr_scheduler = torch.optim.lr_scheduler.LambdaLR(optimizer, lambda _: 1)
 
@@ -901,7 +904,11 @@ def test_native_dit_train_step_accumulates_variable_loader_packs(raw_condition_p
         model_reshard=lambda step, count: reshard_calls.append((step, count)),
         _configure_hsdp_allreduce=lambda step, count: None,
     )
+    shadow = trainer.base.model.ema.shadow["proj_in.weight"]
+    expected_ema = torch.lerp(shadow, expected_weight, 0.25)
     trainer.train_step(iter([microbatches]))
+    assert trainer.base.model.ema.num_updates == 1
+    torch.testing.assert_close(shadow, expected_ema)
 
     assert trainer.base.num_micro_batches == 2
     assert trainer.base.state.global_step == 1
@@ -1815,3 +1822,129 @@ def test_validation_restores_state_after_persistence_failure(validation_loss_har
     assert validator.runtime.model.training
     assert torch.equal(before_cpu, torch.get_rng_state())
     assert all(torch.equal(value, condition.rng_state_dict()[key]) for key, value in before_condition.items())
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_ema_runtime_tracks_loaded_transformer_only(runtime_assets):
+    args, train, _, _ = runtime_assets
+    train.ema = EMAConfig(enable=True)
+    args.model_config["weight_loading"] = action_weight_loading()
+    runtime = DiTModelRuntime(args, train=train)
+    assert runtime.checkpoint.ema is runtime.ema
+    assert runtime.ema.shadow.keys() == dict(runtime.model.named_parameters()).keys()
+    for name, shadow in runtime.ema.shadow.items():
+        torch.testing.assert_close(shadow, runtime.model.get_parameter(name))
+        assert not shadow.requires_grad
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec())
+@pytest.mark.skipif(get_device_type() == "cpu", reason="Measure accelerator memory during EMA validation")
+def test_ema_validation_backup_stays_off_device():
+    model = torch.nn.Linear(1024, 1024, device=get_device_type(), bias=False)
+    ema = ModelEMA(model, EMAConfig(enable=True, eval_with_ema=True))
+    assert ema.shadow["weight"].device == model.weight.device
+    original = model.weight.detach().cpu()
+    ema.shadow["weight"].zero_()
+    device = get_torch_device()
+    before = device.memory_allocated()
+    with ema.apply_to_model():
+        assert device.memory_allocated() - before < model.weight.nbytes
+        torch.testing.assert_close(model.weight.cpu(), torch.zeros_like(original))
+    torch.testing.assert_close(model.weight.cpu(), original)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_ema_validation_weights_and_exception_restore(validation_loss_harness, monkeypatch):
+    validator, _ = validation_loss_harness
+    runtime = validator.runtime
+    runtime.ema = ModelEMA(runtime.model, EMAConfig(enable=True, eval_with_ema=True))
+    name, param = next(iter(runtime.ema.params.items()))
+    original = param.detach().clone()
+    runtime.ema.shadow[name].add_(1)
+    metrics = validator.evaluate(SimpleNamespace(global_step=1, epoch=0))
+    assert "eval_ema/policy/loss" in metrics
+    torch.testing.assert_close(param, original)
+
+    def fail(**kwargs):
+        torch.testing.assert_close(param, original + 1)
+        raise ValueError("prepare failed under EMA")
+
+    monkeypatch.setattr(runtime.condition_model, "get_condition", fail)
+    with pytest.raises(ValueError, match="prepare failed under EMA"):
+        validator.evaluate(SimpleNamespace(global_step=2, epoch=0))
+    assert runtime.model.get_parameter(name) is param
+    torch.testing.assert_close(param, original, rtol=0, atol=0)
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_ema_training_export_loads_in_pipeline(runtime_assets, tmp_path, monkeypatch):
+    import veomni.checkpoint.dcp_checkpointer as dcp
+    import veomni.models.checkpoint.manager as manager
+    import veomni.models.model_runtime as runtime_module
+    import veomni.utils.save_safetensor_utils as hf
+    from scripts.merge_dcp_to_hf import main as merge_to_hf
+    from veomni.models.diffusers.causal_cosmos3.inference.pipeline import load_trained_model
+
+    args, train, _, _ = runtime_assets
+    args.model_config["weight_loading"] = action_weight_loading()
+    train.ema = EMAConfig(enable=True, type="constant", decay=0.75)
+    train.checkpoint.save_path = str(tmp_path / "checkpoints")
+    train.checkpoint.save_async = False
+    parallel = SimpleNamespace(global_rank=0, sp_size=1, dp_mode="fsdp2")
+    monkeypatch.setattr(runtime_module, "get_parallel_state_by_name", lambda _: parallel)
+    monkeypatch.setattr(manager.dist, "barrier", lambda: None)
+    monkeypatch.setattr(hf, "should_use_distributed_hf_safetensor_save", lambda _: False)
+    monkeypatch.setattr(hf, "synchronize", lambda: None)
+    monkeypatch.setattr(dcp, "synchronize", lambda: None)
+    runtime = DiTModelRuntime(args, train=train)
+    with torch.no_grad():
+        runtime.model.action_proj_in.weight.add_(4)
+    runtime.ema.update()
+    runtime.save_hf_or_lora(SimpleNamespace(global_step=1))
+    step = tmp_path / "checkpoints/global_step_1"
+
+    runtime.model_config.save_pretrained(tmp_path / "model_assets")
+    monkeypatch.setattr(
+        "sys.argv", ["merge_dcp_to_hf", "--load-dir", str(step), "--ema", "--save-dir", str(step / "offline")]
+    )
+    merge_to_hf()
+    for directory, expected in (
+        ("hf_ckpt", runtime.model.action_proj_in.weight),
+        ("hf_ema_ckpt", runtime.ema.shadow["action_proj_in.weight"]),
+        ("offline", runtime.ema.shadow["action_proj_in.weight"]),
+    ):
+        loaded = load_trained_model(step / directory, dtype=torch.bfloat16)
+        torch.testing.assert_close(loaded.action_proj_in.weight, expected.bfloat16(), rtol=0, atol=0)
+        assert loaded.weight_loading_report["mode"] == "complete"
+
+
+@pytest.mark.launch_plan(provider=LaunchSpec(device="cpu"))
+def test_ema_recipe_and_cli_override(monkeypatch):
+    from tasks.train_causal_cosmos3 import parse_causal_cosmos3_args
+
+    monkeypatch.setenv("WORLD_SIZE", "8")
+    monkeypatch.setenv("LOCAL_WORLD_SIZE", "8")
+    recipes = sorted(Path("configs/dit").rglob("causal_cosmos3_*.yaml"))
+    assert recipes
+    for recipe in recipes:
+        argv = [
+            str(recipe),
+            "--model.ops_implementation.rms_norm_implementation",
+            "eager",
+            "--model.ops_implementation.rotary_pos_emb_implementation",
+            "eager",
+        ]
+        args, _ = parse_causal_cosmos3_args(argv)
+        assert args.train.ema.enable and args.train.ema.type == "constant", recipe
+        assert args.train.ema.decay == 0.999 and args.train.ema.save_hf_weights, recipe
+        disable = ["--train.ema.enable", "false"]
+        if args.train.ema.eval_with_ema:
+            disable.extend(["--train.ema.eval_with_ema", "false"])
+        disabled, _ = parse_causal_cosmos3_args([*argv, *disable])
+        assert disabled.train.ema == EMAConfig(), recipe
+        assert disabled.model.model_config == args.model.model_config, recipe
+        constant, _ = parse_causal_cosmos3_args([*argv, "--train.ema.decay", "0.95"])
+        assert constant.train.ema.enable and constant.train.ema.type == "constant", recipe
+        assert constant.train.ema.decay == 0.95, recipe
+        power, _ = parse_causal_cosmos3_args([*argv, "--train.ema.type", "power"])
+        assert power.train.ema.type == "power" and power.train.ema.rate == 0.1, recipe

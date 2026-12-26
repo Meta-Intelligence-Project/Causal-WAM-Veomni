@@ -78,6 +78,12 @@ data:
     pin_memory: false
     use_background_prefetcher: true
 train:
+  ema:
+    enable: true
+    type: constant
+    decay: 0.999
+    eval_with_ema: false
+    save_hf_weights: true
   gc_steps: 0
   training_task: online_training
   micro_batch_size: 1  # 固定为 1 个 pack；每个 pack 的样本数通过 data.samples_per_pack 调整。

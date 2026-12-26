@@ -38,6 +38,7 @@ from ..distributed.parallel_state import get_parallel_state, use_parallel_state
 from ..models import MODEL_CONFIG_REGISTRY, MODELING_REGISTRY, build_config, build_foundation_model
 from ..models.model_runtime import VeOmniModelRuntime
 from ..ops.config import set_ops_config
+from ..optim.ema import EMAConfig, ModelEMA
 from ..utils import helper
 from ..utils.device import (
     create_event,
@@ -162,6 +163,7 @@ class DiTDataArguments(DataArguments):
 
 @dataclass
 class DiTTrainingArguments(TrainingArguments):
+    ema: EMAConfig = field(default_factory=EMAConfig)
     training_task: Literal["offline_training", "online_training", "offline_embedding"] = field(
         default="online_training",
         metadata={
@@ -187,6 +189,7 @@ class DiTModelRuntime(VeOmniModelRuntime):
     """
 
     condition_model: PreTrainedModel = None
+    ema: Optional[ModelEMA] = None
 
     def _build_model(self):
         logger.info_rank0("Build model")
@@ -283,6 +286,16 @@ class DiTModelRuntime(VeOmniModelRuntime):
         """``offline_embedding`` trains nothing, so there is nothing to optimize."""
         if self.train_args.training_task != "offline_embedding":
             super()._build_optimizer(param_groups=param_groups)
+            if self.train_args.ema.enable:
+                if self.args.lora_config:
+                    raise ValueError("DiT EMA requires full-model checkpoints, which exclude LoRA adapter-only saves")
+                self.ema = ModelEMA(self.unwrapped_module, self.train_args.ema)
+        elif self.train_args.ema.enable:
+            raise ValueError("EMA requires a training task with an optimizer")
+
+    def build_checkpoint(self):
+        super().build_checkpoint()
+        self.checkpoint.ema = self.ema
 
     def load(self) -> None:
         if self.train_args.training_task != "offline_embedding":
@@ -652,6 +665,8 @@ class DiTTrainer:
         if self.training_task != "offline_embedding":
             grad_norm = self.base.model.clip_grad_norm()
             self.base.model.optimizer.step()
+            if self.base.model.ema is not None:
+                self.base.model.ema.update()
             self.base.model.lr_scheduler.step()
             self.base.model.optimizer.zero_grad()
 

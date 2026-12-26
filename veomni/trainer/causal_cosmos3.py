@@ -4,7 +4,7 @@ import json
 import math
 import random
 import time
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from copy import deepcopy
 from dataclasses import asdict
 from pathlib import Path
@@ -413,12 +413,13 @@ class CausalCosmos3Validator:
                     import wandb
 
                     if wandb.run is not None:
+                        prefix = "eval_ema" if self.use_ema else "eval"
                         if not self._wandb_metrics_defined:
-                            wandb.define_metric("eval/global_step")
-                            wandb.define_metric("eval/*", step_metric="eval/global_step")
+                            wandb.define_metric(f"{prefix}/global_step")
+                            wandb.define_metric(f"{prefix}/*", step_metric=f"{prefix}/global_step")
                             self._wandb_metrics_defined = True
                         wandb.log(
-                            {**metrics, "eval/global_step": state.global_step},
+                            {**metrics, f"{prefix}/global_step": state.global_step},
                             step=max(state.global_step, wandb.run.step),
                             commit=False,
                         )
@@ -426,9 +427,16 @@ class CausalCosmos3Validator:
             error = caught
         self._synchronize(error, "Validation logging")
 
+    @property
+    def use_ema(self):
+        ema = getattr(self.runtime, "ema", None)
+        return ema is not None and ema.config.eval_with_ema
+
     @torch.no_grad()
     def evaluate(self, state):
-        with use_parallel_state(self.parallel), validation_state(self.runtime):
+        # Exit validation_state first so all FSDP groups are sharded before restoring weights.
+        weights = self.runtime.ema.apply_to_model() if self.use_ema else nullcontext()
+        with use_parallel_state(self.parallel), weights, validation_state(self.runtime):
             start = time.monotonic()
             iterator = iter_validation_batches(
                 self.dataset,
@@ -497,7 +505,8 @@ class CausalCosmos3Validator:
                     raise ValueError(
                         f"Validation mode {mode} has no supervised windows ({unsupervised} unsupervised, {skipped} skipped)"
                     )
-                tag = f"eval/{MODE_TAGS[mode]}"
+                prefix = "eval_ema" if self.use_ema else "eval"
+                tag = f"{prefix}/{MODE_TAGS[mode]}"
                 metrics.update(
                     {
                         f"{tag}/loss": total / count,
