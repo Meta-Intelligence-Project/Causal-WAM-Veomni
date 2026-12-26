@@ -5,6 +5,7 @@ import hashlib
 import math
 
 import torch
+from tqdm import tqdm
 
 from ..cosmos3_core.fixed_step import FixedStepSampler
 from ..cosmos3_core.inference_graph import PolicyGraph
@@ -119,7 +120,10 @@ def sample_block(
         scheduler = FixedStepSampler(**fixed_step_sampler_config)
         step_options["generator"] = generator("sampler")
     scheduler.set_timesteps(steps, device=device, shift=shift)
-    for timestep in scheduler.timesteps:
+    # Frame 0 is the initial observation. Block numbers stay absolute across window resets.
+    block_number = (start_frame - 1) // branch.block_size + 1
+    desc = f"Denoising block {block_number} ({predict})"
+    for timestep in tqdm(scheduler.timesteps, desc=desc, unit="step", dynamic_ncols=True):
         video, action = unpack(latent)
         update = velocity("cond", video, action, timestep)
         if guidance != 1 and (
