@@ -295,9 +295,14 @@ class TqdmCallback(Callback):
         self.data_loader_tqdm.close()
 
     def on_step_end(self, state: TrainerState, **kwargs) -> None:
-        postfix = ", ".join(
-            f"{k.split('/', 1)[-1]}: {v:.5f}" if k.endswith("loss") else f"{k.split('/', 1)[-1]}: {v:.2f}"
-            for k, v in self.trainer.step_train_metrics.items()
-        )
-        self.data_loader_tqdm.set_postfix_str(postfix, refresh=False)
+        metrics = []
+        for key, value in self.trainer.step_train_metrics.items():
+            name = key.split("/", 1)[-1]
+            if name == "lr":
+                metrics.append(f"{name}: {value:.4e}")
+            elif name.endswith("loss"):
+                metrics.append(f"{name}: {value:.5f}")
+            else:
+                metrics.append(f"{name}: {value:.2f}")
+        self.data_loader_tqdm.set_postfix_str(", ".join(metrics), refresh=False)
         self.data_loader_tqdm.update()
