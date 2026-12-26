@@ -1068,7 +1068,8 @@ def test_template_quaternion_absolute_fields_and_roundtrip():
     encoded = template.encode_action_delta(target, anchor, mask)
     assert torch.allclose(encoded[:, 28:42], target[:, 28:42])
     decoded = template.decode_action_delta(encoded, anchor, mask)
-    torch.testing.assert_close(decoded, template.sanitize(target, mask), atol=1e-6, rtol=1e-5)
+    expected = template.align_quaternion_hemisphere(template.sanitize(target, mask), anchor, mask)
+    torch.testing.assert_close(decoded, expected, atol=1e-6, rtol=1e-5)
     assert torch.all(decoded[:, 51:] == 0)
     mask[17] = False
     with pytest.raises(ValueError, match="quaternion"):

@@ -23,6 +23,15 @@ from .readers.lerobot import (
     read_rows,
     read_window,
 )
+from .stats import (
+    STATS_RELATIVE_PATH,
+    BlockStatistics,
+    QuantileAccumulator,
+    Quantiles,
+    aggregate_statistics,
+    compute_dataset_statistics,
+    discover_dataset_roots,
+)
 from .transforms.action_template import ActionTemplate55
 from .transforms.processing import ActionProcessor, Geometry
 
@@ -33,6 +42,7 @@ __all__ = [
     "ActionFrameDataset",
     "ActionProcessor",
     "ActionTemplate55",
+    "BlockStatistics",
     "Camera",
     "CandidateConfig",
     "FrameCandidateConfig",
@@ -41,12 +51,18 @@ __all__ = [
     "Geometry",
     "LeRobotDataset",
     "LeRobotFrameDataset",
+    "QuantileAccumulator",
+    "Quantiles",
+    "STATS_RELATIVE_PATH",
     "VideoDataset",
     "VideoFrameDataset",
     "Window",
+    "aggregate_statistics",
     "build_action_dataloader",
     "build_dataset",
     "collate_action_pack",
+    "compute_dataset_statistics",
+    "discover_dataset_roots",
     "iter_frame_samples",
     "load_dataset_config",
     "plan_frame_window",

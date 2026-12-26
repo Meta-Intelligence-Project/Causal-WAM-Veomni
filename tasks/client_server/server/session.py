@@ -175,8 +175,18 @@ class CausalInferenceSession:
         self.pending_frame = None
         self.pending_latents = []
         self.pending_steps = 0
+        self.prev_state = None
         self.rtc_streams = [None, None]
         self._post_infer_tasks = []
+
+    def _sanitize_state(self, raw_state):
+        """Sanitize incoming state and keep quaternion sign continuous across steps."""
+        template = self.pipe.processor.template
+        state = template.sanitize(raw_state, self.adapter.state_mask)
+        if self.prev_state is not None:
+            state = template.align_quaternion_hemisphere(state, self.prev_state, self.adapter.state_mask)
+        self.prev_state = state.clone()
+        return state
 
     @torch.no_grad()
     def run_post_infer(self):
@@ -452,7 +462,7 @@ class CausalInferenceSession:
         latest_frame = pixels[:, -1:].contiguous()
         latest_frame_cpu = latest_frame.cpu()
         state = torch.from_numpy(self.adapter.assemble_state(request.get("state")))
-        state = self.pipe.processor.template.sanitize(state, self.adapter.state_mask)
+        state = self._sanitize_state(state)
         mask = self.adapter.action_mask
         initial = InitialObservation(
             latest_frame_cpu, state, self.adapter.state_mask, mask, prompt, self.fps, self.size, 0.0, {}
@@ -619,7 +629,7 @@ class CausalInferenceSession:
             pixels = pixels[:, -1:].contiguous()
             self.pending_latents.clear()
         state = torch.from_numpy(self.adapter.assemble_state(request.get("state")))
-        state = self.pipe.processor.template.sanitize(state, self.adapter.state_mask)
+        state = self._sanitize_state(state)
         # Streaming keeps history in VAE/KV; one CPU RGB frame suffices to build the sample.
         history = pixels[:, :1].cpu()
         if self.observations is None:

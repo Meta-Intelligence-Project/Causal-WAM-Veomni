@@ -65,7 +65,7 @@ class ActionTemplate55:
         return mask
 
     def sanitize(self, values, valid_mask):
-        """Clear invalid channels and canonicalize active xyzw quaternions."""
+        """Clear invalid channels and unit-normalize active xyzw quaternions without hemisphere flips."""
         mask = self.validate_valid_mask(valid_mask)
         if not isinstance(values, torch.Tensor) or not values.is_floating_point():
             raise ValueError("Template values must be floating-point tensors")
@@ -80,7 +80,23 @@ class ActionTemplate55:
                 q = result[..., list(group)]
                 if (torch.linalg.vector_norm(q, dim=-1) < 1e-8).any():
                     raise ValueError("Active quaternion must be nonzero")
-                result[..., list(group)] = self._unit_quaternion(q)
+                result[..., list(group)] = self._normalize_quaternion(q)
+        return result
+
+    def align_quaternion_hemisphere(self, values, reference, valid_mask):
+        """Flip active quaternions in values to match the hemisphere of reference (dot >= 0)."""
+        result = self.sanitize(values, valid_mask)
+        ref = self.sanitize(reference, valid_mask).to(result.device, result.dtype)
+        result, ref = torch.broadcast_tensors(result, ref)
+        result = result.clone()
+        mask = self.validate_valid_mask(valid_mask).to(result.device)
+        for group in self.rotation_groups:
+            indexes = list(group)
+            if mask[indexes].all():
+                q = result[..., indexes]
+                q_ref = ref[..., indexes]
+                dot = (q * q_ref).sum(dim=-1, keepdim=True)
+                result[..., indexes] = torch.where(dot < 0, -q, q)
         return result
 
     def validate(self, state, action, valid_mask):
@@ -92,8 +108,13 @@ class ActionTemplate55:
             raise ValueError("State and action shapes are not broadcastable") from exc
 
     @staticmethod
+    def _normalize_quaternion(q):
+        """Unit-normalize xyzw quaternions while preserving their continuous sign."""
+        return q / torch.linalg.vector_norm(q, dim=-1, keepdim=True)
+
+    @staticmethod
     def _unit_quaternion(q):
-        """Normalize xyzw and select a deterministic hemisphere."""
+        """Normalize xyzw and select a deterministic hemisphere (w >= 0) for relative deltas."""
         q = q / torch.linalg.vector_norm(q, dim=-1, keepdim=True)
         # w >= 0; at exactly 180 degrees use the largest xyz component.
         pivot = torch.where(q[..., 3:4] != 0, q[..., 3:4], q.gather(-1, q.abs().argmax(-1, keepdim=True)))
@@ -119,10 +140,16 @@ class ActionTemplate55:
         for group in self.rotation_groups:
             indexes = list(group)
             if mask[indexes].all():
-                a, b = self._unit_quaternion(anchor[..., indexes]), self._unit_quaternion(values[..., indexes])
+                a = self._normalize_quaternion(anchor[..., indexes])
                 if not decode:
+                    b = self._normalize_quaternion(values[..., indexes])
                     a = torch.cat((-a[..., :3], a[..., 3:]), -1)
-                result[..., indexes] = self._unit_quaternion(self._multiply(a, b))
+                    # Relative rotation deltas stay near identity, so w >= 0 is continuous and unambiguous.
+                    result[..., indexes] = self._unit_quaternion(self._multiply(a, b))
+                else:
+                    # Canonicalize relative delta to w >= 0 so decode stays in the anchor's continuous hemisphere.
+                    b = self._unit_quaternion(values[..., indexes])
+                    result[..., indexes] = self._normalize_quaternion(self._multiply(a, b))
         return result.masked_fill(~mask, 0)
 
     def encode_action_delta(self, absolute_action, anchor_state, valid_mask):
