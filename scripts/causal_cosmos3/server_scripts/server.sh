@@ -13,7 +13,7 @@ export PYTHONPATH="$REPO_ROOT${PYTHONPATH:+:$PYTHONPATH}"
 
 PYTHON_BIN="${PYTHON_BIN:-python}"
 INFER_CONFIG="${INFER_CONFIG:-configs/server/causal_cosmos3_server_poc.yaml}"
-CHECKPOINT_PATH="${CHECKPOINT_PATH:-ckpts/posttrain_1230poc_1225_action_prefix/hf_ckpt}"
+CHECKPOINT_PATH="${CHECKPOINT_PATH:-ckpts/posttrain_joint_112_1230poc_1228_action_prefix_prob_05_step8/global_step_2244}"
 
 exec "$PYTHON_BIN" -m tasks.client_server.server.server \
     --config "$INFER_CONFIG" \

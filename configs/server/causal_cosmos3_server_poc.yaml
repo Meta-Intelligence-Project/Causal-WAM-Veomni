@@ -11,7 +11,7 @@ ops_implementation:
   rms_norm_implementation: eager
 tokenizer: /home/agilex/models/causal-cosmos/ckpts/shared_assets/Cosmos3-Edge/text_tokenizer
 vae: pretrains/Wan2.2-TI2V-5B-Diffusers/vae
-statistics: ckpts/posttrain_1230poc_1225_action_prefix/stats.json
+statistics: ckpts/posttrain_joint_112_1230poc_1228_action_prefix_prob_05_step8/stats.json
 fps: 30.0
 base_fps: 24.0
 temporal_modality_margin: 15000
@@ -22,7 +22,7 @@ geometry:
   spatial_compression: 16
   patch_size: 2
 source:
-  name: 1230poc_1225
+  name: 1230poc_1228
   resolution: '256'
   viewpoint: concat_view
   npz_robot: piper
@@ -54,6 +54,6 @@ sampling:
   negative_prompt: ''
 async_infer:
   rtc_enabled: true  # Set true for Piper async RTC (supports joint smoothers such as spline).
-  rtc_delay: 14  # 10-step full denoising with rtc_history_blocks=3; 14 steps @ 30 Hz gives ~500 ms overlap window.
+  rtc_delay: 8  # 10-step full denoising with rtc_history_blocks=3; 8 steps @ 30 Hz gives ~267 ms overlap window.
   rtc_action_prefix: true  # Condition each prefetched RTC forecast on the d upcoming old-plan actions.
   rtc_history_blocks: 3  # Retain up to 3 historical visual blocks (+1 current = 4 blocks, matching max_blocks=4).

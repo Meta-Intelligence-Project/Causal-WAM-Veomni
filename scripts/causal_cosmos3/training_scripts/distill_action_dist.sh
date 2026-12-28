@@ -25,7 +25,7 @@ export PYTORCH_NPU_ALLOC_CONF="${PYTORCH_NPU_ALLOC_CONF:-expandable_segments:Tru
 export WANDB_MODE=offline
 
 TRAIN_CONFIG="${TRAIN_CONFIG:-configs/dit/posttraining/causal_cosmos3_edge_action_frame_distill.yaml}"
-POSTTRAIN_DIR="${POSTTRAIN_DIR:-$REPO_ROOT/outputs/posttrain/posttrain_1230poc_1225_action_prefix}"
+POSTTRAIN_DIR="${POSTTRAIN_DIR:-$REPO_ROOT/outputs/posttrain/posttrain_1230poc_1228_action_prefix}"
 if [[ -z "${MODEL_PATH:-}" ]]; then
     MODEL_PATH="$(ls -d "$POSTTRAIN_DIR"/checkpoints/global_step_*/hf_ckpt 2>/dev/null | sort -V | tail -n 1 || true)"
     if [[ -z "$MODEL_PATH" ]]; then
@@ -37,7 +37,7 @@ if [[ -z "${MODEL_PATH:-}" ]]; then
     fi
 fi
 DATA_CONFIG="${DATA_CONFIG:-configs/data/action_datasets.yaml}"
-OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/outputs/distill/distill_1230poc_1225_action_prefix}"
+OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/outputs/distill/distill_1230poc_1228_action_prefix}"
 
 # 当 MODEL_PATH 为独立 hf_ckpt 目录（不含 text_tokenizer/ 和 vae/）时，自动回退到基础模型的资源目录，也可通过变量覆盖。
 BASE_MODEL_PATH="${BASE_MODEL_PATH:-/mnt/sfs_turbo/public/ckpts/BaseModel/1215/posttraining_init_120k_step}"
