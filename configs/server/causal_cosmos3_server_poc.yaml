@@ -11,7 +11,7 @@ ops_implementation:
   rms_norm_implementation: eager
 tokenizer: /home/agilex/models/causal-cosmos/ckpts/shared_assets/Cosmos3-Edge/text_tokenizer
 vae: pretrains/Wan2.2-TI2V-5B-Diffusers/vae
-statistics: ckpts/posttrain_1230poc_action_prefix_1222/stats.json
+statistics: ckpts/posttrain_1230poc_1225_action_prefix/stats.json
 fps: 30.0
 base_fps: 24.0
 temporal_modality_margin: 15000
@@ -22,8 +22,8 @@ geometry:
   spatial_compression: 16
   patch_size: 2
 source:
-  name: 1230poc
-  resolution: '480'
+  name: 1230poc_1225
+  resolution: '256'
   viewpoint: concat_view
   npz_robot: piper
   cameras:

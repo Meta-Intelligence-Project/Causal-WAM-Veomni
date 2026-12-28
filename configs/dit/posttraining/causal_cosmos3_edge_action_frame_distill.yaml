@@ -71,15 +71,15 @@ data:
     anchor_stride: 1
   sample:
     mode: joint
-    mode_weights: [1, 1, 1]  # 顺序: [forward_dynamics, inverse_dynamics, policy]
+    mode_weights: [1, 1, 2]  # 顺序: [forward_dynamics, inverse_dynamics, policy]
     full_history: true
     subtask_mode: task
     action_prefix:  # 仅对 policy 样本生效（FD/ID 样本不受影响）
       enabled: true
-      prob: 0.7
+      prob: 0.5
       min_steps: 4
       max_steps: 16
-      noise_std: 0.02
+      noise_std: 0.01
   samples_per_pack: 8
   max_seq_len: -1
   log_sample: false

@@ -1096,9 +1096,7 @@ def test_piper_rtc_history_blocks_sends_stride_keyframes(tmp_path, monkeypatch, 
             observation_mode="streaming",
             observation_streaming=True,
             observation_chunk_steps=16,
-            async_infer=dict(
-                rtc_enabled=True, rtc_delay=rtc_delay, rtc_action_prefix=True, rtc_history_blocks=2
-            ),
+            async_infer=dict(rtc_enabled=True, rtc_delay=rtc_delay, rtc_action_prefix=True, rtc_history_blocks=2),
             rtc_async=True,
             rtc_history="streaming_blocks",
             rtc_prediction_video="per_request_on_disconnect",
@@ -1200,9 +1198,7 @@ def test_piper_handoff_blend_steps_config_and_disable(tmp_path):
 
     hw = SimpleNamespace(
         CONFIG_MAP=dict(
-            movej=lambda: SimpleNamespace(
-                can_left="l", can_right="r", max_chunks=4, action_dt=0.033, wait_tol_deg=3
-            )
+            movej=lambda: SimpleNamespace(can_left="l", can_right="r", max_chunks=4, action_dt=0.033, wait_tol_deg=3)
         )
     )
     path = tmp_path / "client.json"
@@ -1249,3 +1245,100 @@ def test_piper_rtc_allows_smoother_with_dual_joint_and_eef_prefix():
     prefix = _build_rtc_prefix(result, smoothed_joint, np.arange(32), 16, 8, smoother=object())
     np.testing.assert_array_equal(prefix["joint"], smoothed_joint[16:24])
     np.testing.assert_array_equal(prefix["eef"], raw_eef[16:24])
+
+
+def test_piper_run_report_persists_resume_and_final_metadata(tmp_path):
+    import json
+
+    from tasks.client_server.client.piper.protocol import RunReport
+
+    cfg = SimpleNamespace(
+        report_dir=str(tmp_path),
+        prompt="pick up tape",
+        model_family="causal-cosmos",
+        control_mode="movejs",
+    )
+    report = RunReport(cfg)
+    report_path = tmp_path / "report.json"
+    assert json.loads(report_path.read_text())["status"] == "starting"
+
+    # Steady-state chunk transitions stay out of disk writes.
+    report.update(status="inferring", completed_chunks=1, round=1)
+    assert json.loads(report_path.read_text())["status"] == "starting"
+
+    # Pause and resume both persist so external readers do not get stuck on "paused".
+    report.update(status="paused")
+    assert json.loads(report_path.read_text())["status"] == "paused"
+    report.update(status="executing")
+    assert json.loads(report_path.read_text())["status"] == "executing"
+
+    # Post-loop finally updates (timings / RTC debug / upload errors) must persist.
+    report.update(status="complete")
+    report.update(prediction_debug_dir="/tmp/rtc_debug", prediction_decode="on_disconnect")
+    report.update(timing_path=str(tmp_path / "piper_timings.json"), timing_summary={"rounds": 1})
+    report.update(observation_upload_error="upload failed")
+    saved = json.loads(report_path.read_text())
+    assert saved["status"] == "complete"
+    assert saved["prediction_debug_dir"] == "/tmp/rtc_debug"
+    assert saved["prediction_decode"] == "on_disconnect"
+    assert saved["timing_path"] == str(tmp_path / "piper_timings.json")
+    assert saved["timing_summary"] == {"rounds": 1}
+    assert saved["observation_upload_error"] == "upload failed"
+
+
+def test_piper_run_loop_propagates_async_action_log_error(tmp_path, monkeypatch):
+    import sys
+
+    from tasks.client_server.client.piper import protocol as module
+
+    p = protocol(streaming=False)
+    cfg = p.cfg
+    cfg.__dict__.update(
+        max_chunks=1,
+        model_family="causal-cosmos",
+        report_dir=str(tmp_path),
+        wait_tol_deg=1,
+        action_dt=0.0,
+        left_gripper_scale=1,
+        right_gripper_scale=1,
+        gripper_close_threshold=0,
+        save_key_frame_media=False,
+    )
+    report = module.RunReport(cfg)
+    logger = SimpleNamespace(save_dir=tmp_path, log_key_action=lambda action: None)
+    frames = [np.zeros((2, 2, 3), dtype=np.uint8)] * 3
+    camera = SimpleNamespace(get_frames=lambda: frames)
+    p.observe = lambda *args, feedback_only=False: (
+        dict(images=frame(1)) if feedback_only else dict(images=frame(0), state=dict(measured=0))
+    )
+    p.reset = lambda stop_check=None: None
+    p.infer = lambda obs, stop_check=None: dict(
+        action=dict(joint=np.zeros((p.block, 14), dtype=np.float64)),
+        execute_steps=p.execute_steps,
+        observation_step=0,
+    )
+    p.finish_block = lambda observations, stop_check=None: None
+    monkeypatch.setattr(module.time, "sleep", lambda _: None)
+    monkeypatch.setitem(sys.modules, "cv2", SimpleNamespace(imwrite=lambda *args: True))
+    monkeypatch.setattr(
+        module,
+        "MoveJGuard",
+        lambda _: SimpleNamespace(read=lambda: None, wait=lambda *args: dict(reached=True, max_error_deg=0.0)),
+    )
+
+    def fail_savez(*args, **kwargs):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(module.np, "savez_compressed", fail_savez)
+    with pytest.raises(OSError, match="disk full"):
+        module.run_loop(
+            SimpleNamespace(),
+            camera,
+            p,
+            cfg,
+            logger,
+            None,
+            lambda *args: None,
+            lambda: False,
+            report,
+        )

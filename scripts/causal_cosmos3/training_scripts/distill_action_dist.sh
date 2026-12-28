@@ -39,7 +39,12 @@ fi
 DATA_CONFIG="${DATA_CONFIG:-configs/data/action_datasets.yaml}"
 OUTPUT_DIR="${OUTPUT_DIR:-$REPO_ROOT/outputs/distill/distill_1230poc_1225_action_prefix}"
 
-# 当 MODEL_PATH 为独立 hf_ckpt 目录（不含 text_tokenizer/ 和 vae/）时，可通过以下变量指定基础资源路径。
+# 当 MODEL_PATH 为独立 hf_ckpt 目录（不含 text_tokenizer/ 和 vae/）时，自动回退到基础模型的资源目录，也可通过变量覆盖。
+BASE_MODEL_PATH="${BASE_MODEL_PATH:-/mnt/sfs_turbo/public/ckpts/BaseModel/1215/posttraining_init_120k_step}"
+if [[ ! -d "$MODEL_PATH/transformer" ]]; then
+    TOKENIZER_PATH="${TOKENIZER_PATH:-$BASE_MODEL_PATH/text_tokenizer}"
+    VAE_PATH="${VAE_PATH:-$BASE_MODEL_PATH/vae}"
+fi
 EXTRA_ARGS=()
 if [[ -n "${TOKENIZER_PATH:-}" ]]; then
     EXTRA_ARGS+=(--model.tokenizer_path "$TOKENIZER_PATH")
