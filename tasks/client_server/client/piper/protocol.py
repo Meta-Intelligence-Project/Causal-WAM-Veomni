@@ -142,6 +142,20 @@ class MoveJGuard:
 
 
 class RunReport:
+    # Avoid synchronous report.json disk writes during steady-state RTC chunk
+    # handoffs; stdout CLIENT_STATUS still streams every update immediately.
+    _SYNC_STATUSES = frozenset({"starting", "paused", "saving_video", "complete", "stopped", "failed"})
+    _SYNC_KEYS = frozenset({
+        "real_dataset_dir",
+        "real_recording_error",
+        "real_recording_warning",
+        "prediction_video_path",
+        "prediction_video_error",
+        "error",
+        "timings_path",
+        "async_infer",
+    })
+
     def __init__(self, cfg):
         self.path = Path(cfg.report_dir) / "report.json" if cfg.report_dir else None
         self.data = dict(
@@ -154,6 +168,13 @@ class RunReport:
             action_space="eef" if cfg.control_mode == "eef" else "joint",
         )
         self.update()
+
+    def _should_persist(self, values):
+        if not values:
+            return True
+        if values.get("status") in self._SYNC_STATUSES:
+            return True
+        return any(key in self._SYNC_KEYS for key in values)
 
     def update(self, **values):
         self.data.update(values)
@@ -177,7 +198,7 @@ class RunReport:
             ),
             flush=True,
         )
-        if self.path:
+        if self.path and self._should_persist(values):
             self.path.parent.mkdir(parents=True, exist_ok=True)
             temp = self.path.with_suffix(".tmp")
             temp.write_text(json.dumps(self.data, indent=2) + "\n")
@@ -543,11 +564,14 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
         rtc_keyframes.clear()
         return frames_to_send
 
-    while not cfg.max_chunks or completed < cfg.max_chunks:
+    action_writer = ThreadPoolExecutor(max_workers=1, thread_name_prefix="piper-action-log")
+    try:
+      while not cfg.max_chunks or completed < cfg.max_chunks:
         check_stop()
         report.update(status="inferring", completed_chunks=completed, round=completed)
         result = protocol.infer(initial, stop_check=stop_check)
-        save_structured_prompt(result, logger.save_dir / "structured_prompt.json")
+        if completed == 0:
+            save_structured_prompt(result, logger.save_dir / "structured_prompt.json")
         remaining = cfg.max_chunks - completed if cfg.max_chunks else None
         raw, skip, keep = protocol.plan(result, first, remaining)
         if cfg.control_mode == "eef" and smoother is not None:
@@ -570,12 +594,13 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
             if cfg.control_mode == "eef"
             else {"raw_joint": raw, "executed_joint": actions[start_idx:end_idx]}
         )
-        np.savez_compressed(
+        action_writer.submit(
+            np.savez_compressed,
             logger.save_dir / ("actions-%04d.npz" % completed),
             **result["action"],
             action_fps=cfg.model_fps,
             **action_log,
-            original_indices=mapping,
+            original_indices=mapping.copy(),
             retained_steps=keep - skip,
             prediction_observation_step=result.get("observation_step", -1),
             retained_model_start=skip,
@@ -665,5 +690,7 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
         completed += 1
         report.update(completed_chunks=completed, round=completed, robot_commands_sent=total)
         print("CHUNK_COMPLETE", completed, "steps", total, flush=True)
+    finally:
+        action_writer.shutdown(wait=True)
     report.update(status="complete")
     return total
