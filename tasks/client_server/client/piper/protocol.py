@@ -552,10 +552,9 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
 
     check_stop()
     protocol.reset(stop_check=stop_check)
-    time.sleep(3.0)
-    while camera.get_frames()[0] is None:
+    while any(frame is None for frame in camera.get_frames()):
         check_stop()
-        time.sleep(0.5)
+        time.sleep(0.05)
     initial, _ = observe()
     completed = total = 0
     first = True
