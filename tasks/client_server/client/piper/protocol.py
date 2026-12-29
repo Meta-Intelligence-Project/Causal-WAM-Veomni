@@ -649,15 +649,23 @@ def run_loop(piper, camera, protocol, cfg, logger, smoother, send_action, stop_c
                 gl = 0 if gl <= cfg.gripper_close_threshold else gl
                 gr = 0 if gr <= cfg.gripper_close_threshold else gr
                 # A partially sent command can move one arm even if sending raises.
+                measured = None
                 if guard is not None:
-                    guard.read()
+                    guard_sample = guard.read()
+                    if isinstance(guard_sample, tuple) and guard_sample:
+                        measured = guard_sample[0]
                 report.data["motion_started"] = True
                 protocol.timings.record("command", round=completed, command_step=total + 1)
-                send_action(piper, left, right, gl, gr, cfg.control_mode, first)
+                use_movej_start = False
+                if total == 0 and cfg.control_mode == "movejs":
+                    target = np.asarray(left + right, dtype=float)
+                    if measured is None or float(np.max(np.abs(target - measured))) > np.radians(cfg.wait_tol_deg):
+                        use_movej_start = True
+                send_action(piper, left, right, gl, gr, cfg.control_mode, use_movej_start)
                 sent_at = time.time()
                 total += 1
                 report.data["robot_commands_sent"] = total
-                if step_idx in wait_at:
+                if use_movej_start or step_idx in wait_at:
                     wait_target(left, right)
                 if step_idx in feedback_at:
                     need_observe = (

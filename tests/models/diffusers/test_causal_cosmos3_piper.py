@@ -1342,3 +1342,102 @@ def test_piper_run_loop_propagates_async_action_log_error(tmp_path, monkeypatch)
             lambda: False,
             report,
         )
+
+
+@pytest.mark.parametrize("initial_offset_deg,expect_first_movej", [(1.0, False), (8.0, True)])
+def test_piper_movejs_only_uses_movej_when_first_step_exceeds_tolerance(
+    tmp_path, monkeypatch, initial_offset_deg, expect_first_movej
+):
+    import sys
+
+    from tasks.client_server.client.piper.protocol import CosmosProtocol, RunReport, run_loop
+
+    class FakeRtcClient:
+        metadata = dict(
+            actions_per_block=32,
+            execute_steps=32,
+            fps=30.0,
+            video_stride=4,
+            async_infer=dict(rtc_enabled=True, rtc_delay=14, rtc_action_prefix=False, rtc_history_blocks=0),
+            rtc_async=True,
+            available_control_modes=["joint"],
+        )
+
+        def reset(self, **kwargs):
+            return dict(reset=True)
+
+        def infer(self, request):
+            return dict(
+                action=dict(joint=np.zeros((32, 14), dtype=np.float64)),
+                execute_steps=32,
+                observation_step=request["observation_step"],
+            )
+
+        def close(self):
+            pass
+
+    cfg = SimpleNamespace(
+        model_family="causal-cosmos",
+        control_mode="movejs",
+        smooth_method="none",
+        model_fps=30.0,
+        action_dt=0.0001,
+        max_chunks=2,
+        wait_tol_deg=3,
+        left_gripper_scale=1.0,
+        right_gripper_scale=1.0,
+        gripper_close_threshold=0.02,
+        eef_position_scale=1.0,
+        save_prediction_video=False,
+        save_key_frame_media=False,
+        prompt="pick bag",
+        report_dir=str(tmp_path),
+    )
+
+    frame = np.zeros((4, 6, 3), dtype=np.uint8)
+    measured = np.zeros(12, dtype=np.float64)
+    measured[0] = np.radians(initial_offset_deg)
+    wait_calls = []
+    first_flags = []
+
+    monkeypatch.setitem(sys.modules, "cv2", SimpleNamespace(imwrite=lambda *args: True))
+    monkeypatch.setattr(
+        "tasks.client_server.client.piper.protocol.cosmos_state",
+        lambda *a, **k: dict(joint_action={}),
+    )
+    monkeypatch.setattr(
+        "tasks.client_server.client.piper.protocol.MoveJGuard",
+        lambda _: SimpleNamespace(
+            read=lambda: (measured, np.zeros(6, dtype=np.float64)),
+            wait=lambda *a, **k: (wait_calls.append(a[0]), dict(reached=True, max_error_deg=0.0))[1],
+        ),
+    )
+    monkeypatch.setattr("tasks.client_server.client.piper.protocol.time.sleep", lambda *_: None)
+
+    protocol = CosmosProtocol(FakeRtcClient(), cfg)
+    protocol.observe = lambda piper, frames, feedback_only=False: (
+        dict(images=dict(cam_high=frame, cam_left_wrist=frame, cam_right_wrist=frame))
+        if feedback_only
+        else dict(
+            images=dict(cam_high=frame, cam_left_wrist=frame, cam_right_wrist=frame), state=dict(joint_action={})
+        )
+    )
+    report = RunReport(cfg)
+    run_loop(
+        SimpleNamespace(),
+        SimpleNamespace(get_frames=lambda: (frame, frame, frame)),
+        protocol,
+        cfg,
+        SimpleNamespace(save_dir=tmp_path, log_key_action=lambda action: None),
+        None,
+        lambda piper, left, right, gl, gr, mode, first_flag: first_flags.append(first_flag),
+        lambda: False,
+        report,
+    )
+    protocol.close()
+
+    assert len(first_flags) == 30 + 18
+    assert first_flags[0] is expect_first_movej
+    assert not any(first_flags[1:])
+    # Final chunk still settles once at the end; initial step only waits when move_j start was needed.
+    assert len(wait_calls) == (2 if expect_first_movej else 1)
