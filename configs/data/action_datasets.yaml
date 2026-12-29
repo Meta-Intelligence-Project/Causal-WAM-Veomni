@@ -2,18 +2,18 @@
 # sources[].cameras is optional: omit it to select head/left/right from meta/info.json.
 # roots accepts directories/globs or JSON episode manifests, e.g. [/path/to/selected.json].
 # JSON records contain lerobot_path and episodes; omit source/read.episodes when using JSON.
-sampling: sample_uniform  # or source_weighted; source weights only affect that mode
+sampling: source_weighted  # 按 sources[].weight 加权采样（需在训练配置中设置正整数 train.max_steps）
 validation:
   split_ratio: 0.01  # held-out episode fraction per source; train uses the complement
   max_episodes_per_source: 5  # cap each source after pooling all its roots
   seed: 73
 sources:
   - name: 1230poc_1228
-    weight: 1
+    weight: 60  # 主规范：1228 全部 5 个 case + case-00-redundant（共 300 episodes）
     train_episode_fraction: 1.0  # per-source training episode fraction in (0, 1]
     roots:
-      - /mnt/sfs_turbo/public/datasets/posttrain/1230poc_1228/*_lerobot_v3_55d
-    statistics: /mnt/sfs_turbo/public/datasets/posttrain/1230poc_1228/stats.json
+      - /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_1222_1225_1228/261228-*_lerobot_v3_55d
+    statistics: /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_1222_1225_1228/stats.json
     columns:
       state: state_unified
       target: action_unified
@@ -24,6 +24,46 @@ sources:
     viewpoint: concat_view
     read:
       decode_threads: 0  # default: automatic decoder threads; 1 forces single-thread decoding
+    cameras:
+      head: observation.images.cam_high
+      left: observation.images.cam_left_wrist
+      right: observation.images.cam_right_wrist
+  - name: 1230poc_1225
+    weight: 25  # 同布局扩充 + 左臂 case-01 补强（共 250 episodes）
+    train_episode_fraction: 1.0
+    roots:
+      - /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_1222_1225_1228/261225-*_lerobot_v3_55d
+    statistics: /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_1222_1225_1228/stats.json
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: "256"
+    viewpoint: concat_view
+    read:
+      decode_threads: 0
+    cameras:
+      head: observation.images.cam_high
+      left: observation.images.cam_left_wrist
+      right: observation.images.cam_right_wrist
+  - name: 1230poc_1222_retry
+    weight: 15  # 1222 右臂 case-00/02/03/04 含二次抓取的重试轨迹（共 38 episodes，已排除右臂 case-01）
+    train_episode_fraction: 1.0
+    roots:
+      - /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_1222_1225_1228/1222_retry_episodes.json
+    statistics: /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_1222_1225_1228/stats.json
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: "256"
+    viewpoint: concat_view
+    read:
+      decode_threads: 0
     cameras:
       head: observation.images.cam_high
       left: observation.images.cam_left_wrist

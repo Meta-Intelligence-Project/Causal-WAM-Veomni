@@ -93,7 +93,7 @@ train:
   training_task: online_training
   micro_batch_size: 1
   grad_accum_iter: 1
-  max_steps: null
+  max_steps: 1000  # source_weighted 模式必填正整数（每 epoch 的 optimizer steps）
   num_train_epochs: 2
   dyn_bsz_runtime: main
   bsz_warmup_ratio: 0

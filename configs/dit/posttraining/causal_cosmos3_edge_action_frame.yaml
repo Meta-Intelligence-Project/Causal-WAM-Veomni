@@ -86,8 +86,8 @@ train:
   training_task: online_training
   micro_batch_size: 1  # 固定为 1 个 pack；每个 pack 的样本数通过 data.samples_per_pack 调整。
   grad_accum_iter: 1  # 每张卡每次更新累积的 pack 数；global bath size = N nodes * samples_per_pack * grad_accum
-  max_steps: null
-  num_train_epochs: 5
+  max_steps: 1000  # source_weighted 模式必填正整数（每 epoch 的 optimizer steps）；5 epochs 共 5000 steps
+  num_train_epochs: 5  # 每轮都会保存权重，训完后优先按 validation.jsonl 中 eval/policy/loss 最低的 epoch 选权重
   dyn_bsz_runtime: main
   bsz_warmup_ratio: 0
   seed: 42
