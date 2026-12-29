@@ -45,7 +45,7 @@ sampling:
   kv_cache: true
   steps: 10
   residual_reuse_full_steps: null  # Disabled per user request (full 10-step denoising).
-  shift: 5.0
+  shift: 3.0  # Match training shift={"256": 3, "480": 5} for source.resolution='256'.
   guidance: 1.0
   guidance_interval: null
   normalize_cfg: false

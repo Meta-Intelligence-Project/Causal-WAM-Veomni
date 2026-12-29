@@ -29,24 +29,24 @@ def _make_policy_sample(blocks=4, actions_per_block=32, action_dim=55, valid_las
 
 
 def test_action_prefix_config_validation():
-    cfg = ActionPrefixConfig(enabled=True, prob=0.5, min_steps=1, max_steps=16, noise_std=0.01)
+    cfg = ActionPrefixConfig(enabled=True, prob=0.5, steps=8, noise_std=0.01)
     cfg.validate_geometry(32)
     with pytest.raises(ValueError, match="must be smaller than actions_per_block"):
-        cfg.validate_geometry(16)
+        cfg.validate_geometry(8)
     for bad in (
         dict(enabled="yes"),
         dict(prob=-0.1),
         dict(prob=1.5),
-        dict(min_steps=0),
-        dict(min_steps=10, max_steps=5),
+        dict(steps=0),
+        dict(steps=-4),
         dict(noise_std=-0.01),
     ):
         with pytest.raises(ValueError):
             ActionPrefixConfig(**bad)
 
 
-def test_action_prefix_samples_zero_and_random_range_per_block():
-    cfg = ActionPrefixConfig(enabled=True, prob=0.5, min_steps=1, max_steps=16, noise_std=0.0)
+def test_action_prefix_samples_zero_and_fixed_steps_per_block():
+    cfg = ActionPrefixConfig(enabled=True, prob=0.5, steps=8, noise_std=0.0)
     rng = np.random.default_rng(123)
     block_lengths = []
     for _ in range(200):
@@ -65,19 +65,21 @@ def test_action_prefix_samples_zero_and_random_range_per_block():
     zero_ratio = sum(length == 0 for length in block_lengths) / len(block_lengths)
     nonzero = [length for length in block_lengths if length > 0]
     assert 0.40 <= zero_ratio <= 0.60
-    assert min(nonzero) == 1 and max(nonzero) == 16
-    assert len(set(nonzero)) == 16
+    assert set(nonzero) == {8}
 
 
 def test_action_prefix_respects_valid_steps_and_mode():
-    cfg = ActionPrefixConfig(enabled=True, prob=1.0, min_steps=1, max_steps=16)
+    cfg = ActionPrefixConfig(enabled=True, prob=1.0, steps=8)
     rng = np.random.default_rng(7)
-    # Last block has only 5 valid steps -> prefix length must be at most 4 (leave >= 1 valid target).
-    sample = _make_policy_sample(blocks=2, actions_per_block=32, valid_last=5)
+    # Last block has only 8 valid steps -> cannot leave >= 1 valid target, so last block must be skipped.
+    sample = _make_policy_sample(blocks=2, actions_per_block=32, valid_last=8)
     cfg.apply(sample, actions_per_block=32, rng=rng)
-    last_block = [i - 32 for i in sample["condition_frame_indexes_action"] if i >= 32]
-    assert 1 <= len(last_block) <= 4
-    assert last_block == list(range(len(last_block)))
+    assert sample["condition_frame_indexes_action"] == list(range(8))
+
+    # Last block has 9 valid steps -> 8 prefix steps + 1 valid target step.
+    sample_ok = _make_policy_sample(blocks=2, actions_per_block=32, valid_last=9)
+    cfg.apply(sample_ok, actions_per_block=32, rng=rng)
+    assert sample_ok["condition_frame_indexes_action"] == list(range(8)) + list(range(32, 40))
 
     # Non-policy modes must remain untouched.
     fd_sample = _make_policy_sample(blocks=1, actions_per_block=32)
@@ -92,8 +94,7 @@ def test_action_prefix_noise_and_masking(noise_std):
     cfg = ActionPrefixConfig(
         enabled=True,
         prob=1.0,
-        min_steps=8,
-        max_steps=8,
+        steps=8,
         noise_std=noise_std,
     )
     rng = np.random.default_rng(99)
@@ -118,7 +119,7 @@ def test_action_prefix_noise_and_masking(noise_std):
 
 
 def test_action_prefix_noise_follows_prob():
-    cfg = ActionPrefixConfig(enabled=True, prob=0.5, min_steps=8, max_steps=8, noise_std=0.02)
+    cfg = ActionPrefixConfig(enabled=True, prob=0.5, steps=8, noise_std=0.02)
     rng = np.random.default_rng(2026)
     noisy_blocks = 0
     clean_prefix_blocks = 0
@@ -147,7 +148,7 @@ def test_action_prefix_noise_follows_prob():
 
 
 def test_action_prefix_integrates_with_condition_model_and_packing():
-    cfg = ActionPrefixConfig(enabled=True, prob=1.0, min_steps=6, max_steps=6, noise_std=0.01)
+    cfg = ActionPrefixConfig(enabled=True, prob=1.0, steps=6, noise_std=0.01)
     rng = np.random.default_rng(42)
     sample = _make_policy_sample(blocks=1, actions_per_block=32, action_dim=55)
     # Add minimal fields required by CausalCosmos3ConditionModel.prepare + pack_model_inputs.
@@ -201,7 +202,7 @@ def test_explicit_mode_make_sample_skips_action_prefix_and_rng():
 
     ds = ActionFrameDataset.__new__(ActionFrameDataset)
     ds.geometry = Geometry(actions_per_block=32)
-    ds.action_prefix = ActionPrefixConfig(enabled=True, prob=1.0, min_steps=8, max_steps=8, noise_std=0.02)
+    ds.action_prefix = ActionPrefixConfig(enabled=True, prob=1.0, steps=8, noise_std=0.02)
     ds.mode = "policy"
     ds.mode_weights = np.array([0.0, 0.0, 1.0])
     ds.full_history = True
