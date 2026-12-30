@@ -141,7 +141,11 @@ def parser():
     p.add_argument("--host", default="0.0.0.0")
     p.add_argument("--port", type=int, default=8000)
     p.add_argument("--device")
-    p.add_argument("--statistics")
+    data = p.add_mutually_exclusive_group()
+    data.add_argument("--statistics")
+    data.add_argument(
+        "--source-config", help="Single-source training YAML with matching action template and statistics"
+    )
     p.add_argument("--adapter-config", help="JSON with canonical unified55 masks and optional arm DOFs")
     p.add_argument("--fps", type=float, help="Training-aligned action/control FPS")
     p.add_argument("--steps", type=int)
@@ -165,6 +169,13 @@ def main():
     config_path = Path(args.config).expanduser().resolve()
     logger.info("Inference configuration: %s", config_path)
     config = yaml.safe_load(config_path.read_text())
+    if args.source_config:
+        sources = yaml.safe_load(Path(args.source_config).read_text())["sources"]
+        if len(sources) != 1:
+            raise ValueError("--source-config requires exactly one data source")
+        source = sources[0]
+        config["source"] = source
+        config["statistics"] = source["statistics"]
     task = args.task if args.task is not None else config.get("task", "policy")
     if task not in ("policy", "inverse_dynamics"):
         raise ValueError("Server task must be policy or inverse_dynamics")

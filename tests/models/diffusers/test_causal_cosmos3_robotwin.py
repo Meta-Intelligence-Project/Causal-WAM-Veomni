@@ -80,6 +80,8 @@ def test_server_startup_uses_yaml_or_cli_override(monkeypatch, caplog, fps_overr
         args.append(graph_flag)
     expected_fps = 30 if fps_override is None else fps_override
     if fps_override is not None:
+        source_path = config.parents[1] / "data/posttraining/robotwin_absolute_joint.yaml"
+        args.extend(["--source-config", str(source_path)])
         args.extend(
             ["--fps", str(fps_override), "--max-blocks", "2", "--context-mode", "reset", "--window-source", "latent"]
         )
@@ -104,6 +106,11 @@ def test_server_startup_uses_yaml_or_cli_override(monkeypatch, caplog, fps_overr
     with caplog.at_level(logging.INFO, logger=server_module.__name__):
         server_module.main()
     assert loaded[0]["fps"] == expected_fps
+    if fps_override is not None:
+        assert loaded[0]["source"]["action_template"] == "robotwin-absolute-joint-v1"
+        assert loaded[0]["statistics"] == loaded[0]["source"]["statistics"]
+    else:
+        assert "action_template" not in loaded[0]["source"]
     assert loaded[0]["sampling"]["npu_graph"] is expected_graph
     assert loaded[0]["sampling"]["max_blocks"] == (4 if fps_override is None else 2)
     assert "history" not in loaded[0]["sampling"]
@@ -330,6 +337,39 @@ def test_masks_come_from_exact_source_and_statistics_geometry_is_checked():
     pipe.processor.statistics_geometry["actions_per_block"] = 16
     with pytest.raises(ValueError, match="actions_per_block"):
         build_adapter(pipe)
+
+
+def test_c2r_eval_defaults_to_all_randomized_tasks_with_joint_commands():
+    from tasks.client_server.client.robotwin.simulator import parser
+
+    root = Path(__file__).resolve().parents[3]
+    result = subprocess.run(
+        ["bash", "scripts/causal_cosmos3/robotwin_c2r.sh", "eval"],
+        cwd=root,
+        env={"PATH": os.environ["PATH"], "PYTHON_BIN": "echo"},
+        check=True,
+        capture_output=True,
+        text=True,
+    )
+    args = parser().parse_args(result.stdout.split()[2:])
+    assert len(set(args.task_name)) == 50 and args.episodes == 100
+    assert args.task_config == ["demo_randomized"] and args.instruction_type == "unseen"
+    assert args.control_mode == ["joint"] and args.state_source == "command"
+
+
+def test_absolute_joint_adapter_keeps_physical_targets_and_gripper_order():
+    pipe = policy_fixture().pipe
+    stats = pipe.config["statistics"]
+    stats["provenance"].update(template_id="robotwin-absolute-joint-v1", action_reference="absolute")
+    pipe.processor = ActionProcessor(stats, template="robotwin-absolute-joint-v1")
+    adapter = build_adapter(pipe)
+    assert adapter.available_control_modes == ["joint"]
+    mask = adapter.action_mask
+    actions = torch.arange(55).float()[None] / 55
+    decoded = pipe.processor.decode(actions, torch.ones_like(actions), mask)
+    result = adapter.split_actions(decoded)
+    assert result["eef"] is None
+    np.testing.assert_allclose(result["joint"], actions[:, [*range(6), 28, *range(7, 13), 29]], atol=1e-6)
 
 
 def test_eef_adapter_preserves_dataset_xyzw_and_interleaved_grippers():

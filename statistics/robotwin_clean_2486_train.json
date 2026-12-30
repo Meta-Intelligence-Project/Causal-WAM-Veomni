@@ -1,0 +1,302 @@
+[
+  {
+    "lerobot_uuid": "f2abc4d0-0bad-5f48-a0b0-81596cd55fad",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__adjust_bottle/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "ba9cf315-3cc2-5aa3-9bee-b0154bf3ca35",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__beat_block_hammer/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "4f686284-fd9b-51dd-86f3-1ac69cb78fb2",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__blocks_ranking_rgb/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "c56c435b-69a0-50a5-9ff9-3f5c2abb1804",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__blocks_ranking_size/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "19196398-7843-504e-aa0e-94a0cc6c79d8",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__click_alarmclock/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "fb20e965-eec0-5e7a-905d-0df5902d4297",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__click_bell/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "e81da9e1-6513-5c1d-bbca-bfd416cd4ee3",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__dump_bin_bigbin/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "7536ee47-2efd-5cbd-98e8-ffa761ebd41a",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__grab_roller/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "b917c558-dc1e-5b23-a702-5dc61c763b5a",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__handover_block/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "8d6a5056-d140-51fa-85ae-8cc417ecc1f8",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__handover_mic/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "d5471237-a0f3-5adb-9d86-8add3eff5d6a",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__hanging_mug/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "da5b52cb-e850-57da-90c2-c2c4381b7a3d",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__lift_pot/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "42bc7252-1dd2-55b6-8be9-fc728723dec0",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__move_can_pot/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "1d13e379-37af-585b-8001-ca9191cd228c",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__move_pillbottle_pad/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "319cd6f3-8330-54b2-93c1-01d6b46480c6",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__move_playingcard_away/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "1c8d2644-3e15-5456-b2f3-0f15e15268d5",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__move_stapler_pad/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "56abb7d1-2e3c-5783-9aa1-a8d580dcb666",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__open_laptop/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "f0c020d7-48b4-59b9-a6ea-9b24b0fefe49",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__open_microwave/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "400b3c2a-26af-5694-b349-4a3da42cebb6",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__pick_diverse_bottles/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "0d71da98-af83-506b-8477-8d449f1e8597",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__pick_dual_bottles/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "d0362723-91e2-5583-ba9e-da2036ff821a",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_a2b_left/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "4f4b2dd6-e44d-5ec1-9ea4-a4df3fb71fa0",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_a2b_right/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "ab6b9a8f-22a8-537c-a063-197ed682f44e",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_bread_basket/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "a0f21874-ebaa-5aef-bd30-1ecaab78487c",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_bread_skillet/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "d1473a5b-303d-59ea-bcfa-850cf4f776dc",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_burger_fries/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "384e8834-1cb4-50de-80ac-308145c0c059",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_can_basket/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "7f3c036a-52b5-5b06-a546-610a98fc1cf4",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_cans_plasticbox/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "ee50f0b1-62b6-5e34-931f-3a1d2b6aec9d",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_container_plate/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "9ba60323-1785-5798-9482-d8386f289c11",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_dual_shoes/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "68aa823e-8c7e-5c29-b022-ec5535ae33b4",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_empty_cup/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "2b2fc6d0-18d9-5c82-8b9a-448aaed1b750",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_fan/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "6f6a30b4-a64a-5136-84be-b7951ea768ca",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_mouse_pad/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "ff6b7dee-0636-5985-a24e-87d3b94550a1",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_object_basket/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "85b129df-4b09-5659-858b-8b10b6beecf4",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_object_scale/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "fa5568b0-4e08-556b-b28c-9b4b2835383e",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_object_stand/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "090e97f5-0958-576d-906f-1e99c8a9d8be",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_phone_stand/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "4113aed5-409b-574a-afb5-04f671879ef4",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__place_shoe/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "b0733876-dbd3-58c4-963e-0992ff83109c",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__press_stapler/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "abec874e-8879-51d2-9f11-e4368981b339",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__put_bottles_dustbin/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "6b4bb09e-a500-5f9e-9158-3832666cfe61",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__put_object_cabinet/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "30455140-790d-5a71-bd70-08e870bf166c",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__rotate_qrcode/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 21, 22, 23, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "5fe76564-3617-5898-882b-c3297cc43fcb",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__scan_object/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "aeb34d82-afb4-5bfd-9c9e-bf55d1866a7e",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__shake_bottle/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "ab8b4644-a50c-5e08-b678-b7aa424319eb",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__shake_bottle_horizontally/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "d6e4ab28-6186-5cf1-ab04-94a761009f38",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__stack_blocks_three/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "ae347577-6124-5094-9a68-523360260e60",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__stack_blocks_two/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "c43f8b85-b828-5972-9a9a-9541c9ef25ed",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__stack_bowls_three/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "0c7270b0-6657-59fa-8909-dac6277553a2",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__stack_bowls_two/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "12f277d6-f09a-5112-84ff-bfea3e1eb0fb",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__stamp_seal/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  },
+  {
+    "lerobot_uuid": "f1823ba3-070f-5a5d-94fc-31eb49b7c220",
+    "lerobot_path": "/mnt/sfs_turbo/public/datasets/robotwin_clean_v2/robotwin_processed_fixed/RoboTwin__turn_switch/clean",
+    "dataset_name": "RoboTwin_Clean_fixed",
+    "episodes": [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 30, 31, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49]
+  }
+]

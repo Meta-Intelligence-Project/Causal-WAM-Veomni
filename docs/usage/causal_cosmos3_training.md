@@ -354,6 +354,47 @@ torchrun --standalone --nproc_per_node=8 tasks/train_causal_cosmos3.py \
   --model.model_path /path/to/pretrained/Cosmos3-WAM
 ```
 
+**RoboTwin C2R with absolute joint targets.** The
+[C2R launcher](../../scripts/causal_cosmos3/robotwin_c2r.sh) uses the frame recipe above with
+[one Clean source](../../configs/data/posttraining/robotwin_absolute_joint.yaml) for all 50 tasks.
+The filtered Clean manifest `statistics/robotwin_clean_2486_train.json` keeps 2,486 episodes.
+Evaluation runs separately in the randomized simulator.
+The source selects `action_template: robotwin-absolute-joint-v1`. Training and serving read
+the same template and statistics. Set `DATA_CONFIG` on both hosts if you edit the manifest or
+statistics paths in a copy of the source YAML.
+
+Run the three commands separately. Supply a complete initial WAM directory for training
+and a matching exported HF checkpoint for serving. Use the RoboTwin environment for evaluation.
+
+```bash
+MODEL_PATH=/path/to/initial-WAM bash scripts/causal_cosmos3/robotwin_c2r.sh train
+CHECKPOINT_PATH=/path/to/global_step_N/hf_ckpt bash scripts/causal_cosmos3/robotwin_c2r.sh server
+ROBOTWIN_ROOT=/path/to/RoboTwin bash scripts/causal_cosmos3/robotwin_c2r.sh eval
+```
+
+Training defaults to eight NPUs and writes to `outputs/posttraining/robotwin_c2r_absolute_joint`.
+Set `ASCEND_RT_VISIBLE_DEVICES` and `OUTPUT_DIR` to override those defaults.
+[Randomized evaluation](causal_cosmos3_robotwin.md#robotwin-c2r) uses 100 episodes per task.
+
+`ActionFrameDataset` reads native `action_unified[t]` with zero offset. The processor keeps
+left joints 0–5, right joints 7–12 (radians) and gripper openings 28–29 for both state and action.
+All other slots, including EEF, are masked. Each block conditions on its first state.
+Decoding reverses action normalization without adding the initial joints.
+The original `robotwin.yaml` continues to use block-relative actions.
+
+Compute the global minimum and maximum separately for each state and action channel. Each selected
+Parquet row contributes once, including the recorded terminal action. The bounds are independent
+of the training chunk length. The command writes `robotwin_absolute_joint_global_minmax.json`
+beside the manifest. Training and inference use these bounds to map the recorded range to
+`[-1, 1]`. Training retains the `[-1.5, 1.5]` clipping threshold for out-of-range inputs.
+
+```bash
+python scripts/causal_cosmos3/stats_scripts/compute_robotwin_stats.py statistics/robotwin_clean_2486_train.json
+```
+
+For offline inference, set `source.action_template` to `robotwin-absolute-joint-v1` and
+top-level `statistics` to the global absolute joint file.
+
 The Bash wrapper `scripts/causal_cosmos3/training_scripts/train_video.sh` reuses the root `train.sh`
 launcher with `configs/data/video_datasets.yaml` sources. Set `DATA_CONFIG`
 to use another source YAML.

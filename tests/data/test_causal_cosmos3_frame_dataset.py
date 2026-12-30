@@ -846,6 +846,99 @@ def action_dataset(root, **kwargs):
     return ActionFrameDataset(root, **options)
 
 
+def test_robotwin_absolute_joint_frame_pipeline(long_root, monkeypatch):
+    import veomni.data.causal_cosmos3.datasets.pipeline as pipeline
+    from scripts.causal_cosmos3.stats_scripts.compute_robotwin_stats import compute
+
+    monkeypatch.setattr(pipeline, "get_parallel_state", lambda: SimpleNamespace(sp_size=1, dp_rank=-1))
+    path = long_root / "data/chunk-000/file-000.parquet"
+    table = pq.read_table(path)
+    lengths = [141, 1, 51]
+    table = table.append_column("episode_index", pa.array(np.repeat([7, 30, 99], lengths)))
+    table = table.append_column("frame_index", pa.array(np.concatenate([np.arange(n) for n in lengths])))
+    info = long_root / "meta/info.json"
+    info.write_text(json.dumps(dict(json.loads(info.read_text()), total_episodes=3, total_frames=len(table))))
+    slots = [*range(6), *range(7, 13), 28, 29]
+    mask = torch.zeros(55, dtype=torch.bool)
+    mask[slots] = True
+    full = mask.clone()
+    full[14:28] = True
+    for key in ("mask_state", "mask_action"):
+        table = table.set_column(table.schema.get_field_index(key), key, pa.array([full.tolist()] * len(table)))
+    pq.write_table(table, path)
+    # Leave the original recipe's file in place. Absolute targets must not reuse it.
+    legacy = long_root / "meta/causal_action_stats.json"
+    legacy.write_text("{}")
+    # Select two unequal populations from different roots, including the one-frame episode.
+    other = long_root / "second"
+    other_path = other / path.relative_to(long_root)
+    other_path.parent.mkdir(parents=True)
+    pq.write_table(table, other_path)
+    manifest = long_root / "train.json"
+    manifest.write_text(
+        json.dumps(
+            [
+                dict(lerobot_path=str(long_root), episodes=[7]),
+                dict(lerobot_path=str(other), episodes=[30, 99]),
+            ]
+        )
+    )
+    stats = compute(manifest)
+    assert legacy.read_text() == "{}"
+    assert stats["provenance"]["action_reference"] == "absolute"
+    assert stats["provenance"]["normalization"] == "min_max"
+    assert "geometry" not in stats["provenance"]
+    assert stats["action"]["valid"] == stats["state"]["valid"] == mask.tolist()
+    for name in ("state", "action"):
+        assert stats[name]["count"] == [len(table)]
+        values = np.asarray(table[f"{name}_unified"].to_pylist())[:, slots]
+        np.testing.assert_array_equal(
+            np.asarray([stats[name]["low"], stats[name]["high"]])[:, slots],
+            [values.min(axis=0), values.max(axis=0)],
+        )
+    cfg = config(long_root)
+    cfg.update(stage="action", sample=dict(full_history=True, subtask_mode="task"))
+    cfg["candidates"]["max_blocks"] = 3
+    source = cfg["sources"][0]
+    source.update(action_template="robotwin-absolute-joint-v1", statistics=stats)
+    ds = dataset_subsets(build_dataset(cfg, tokenize))[0]
+    assert type(ds) is ActionFrameDataset
+    raw = ds.read_sample(1, video=False)
+    sample = ds.make_sample(1, mode="policy")
+    assert raw["state_mask"][14:28].all() and raw["action_mask"][14:28].all()
+    assert sample["template_id"] == "robotwin-absolute-joint-v1"
+    assert len(sample["anchors"]) == 3
+    assert torch.equal(sample["state_mask"], mask) and torch.equal(sample["action_mask"], mask)
+    for key in ("states", "anchors", "action"):
+        assert not sample[key][:, ~mask].any()
+    absolute = torch.tensor(table["action_unified"][:96].to_pylist(), dtype=torch.float32)
+    torch.testing.assert_close(raw["action"][:, mask], absolute[:, mask])
+    decoded = ds.processor.decode(sample["action"], torch.full_like(absolute, 1234), mask)
+    torch.testing.assert_close(decoded[:, mask], absolute[:, mask], atol=0.002, rtol=1e-6)
+    with pytest.raises(ValueError, match="template_id"):
+        ActionProcessor(stats)
+    template = ds.processor.template
+    assert ActionProcessor(stats, template=template).template is template
+    assert not template.required_anchor_mask(mask).any()
+    with pytest.raises(ValueError, match="conflicts"):
+        build_dataset(cfg, tokenize, template=ActionProcessor(None).template)
+    with pytest.raises(ValueError, match="absolute statistics"):
+        ActionProcessor(block_statistics(), template=template)
+    with pytest.raises(ValueError, match="native state"):
+        columns = dict(target="state_unified", target_mask="mask_state")
+        build_dataset({**cfg, "sources": [{**source, "columns": columns}]}, tokenize)
+    with pytest.raises(ValueError, match="fixed channel"):
+        ActionProcessor(stats, template=template, action_mapping=list(range(55)))
+    with pytest.raises(ValueError, match="Unknown action_template"):
+        ActionProcessor(stats, template="typo")
+    for key in ("state", "action", "state_mask", "action_mask"):
+        with pytest.raises(ValueError, match="template width"):
+            ds.processor({**raw, key: raw[key][..., :-1]}, ds.geometry)
+    raw["action_mask"][12] = False
+    with pytest.raises(ValueError, match="active channels"):
+        ds.processor(raw, ds.geometry)
+
+
 def egosuite_config(root, bad_frames):
     column = "annotation.bad_frame.pose_hand"
     info_path = root / "meta/info.json"

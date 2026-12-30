@@ -160,7 +160,7 @@ source
 ```
 
 单 root 的帧数据和旧版窗口数据使用 `StatefulConcatDataset`。单 root 没有其他任务可供补样。
-在 [sample_uniform 分支](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L363)，单个 source 直接返回。多个 source 合并时保留每个 `FrameSource`，其他容器展开为各自的子 Dataset。这样既能按全局候选索引取样，也能把补样限制在原 source 内。
+在 [sample_uniform 分支](../../veomni/data/causal_cosmos3/datasets/pipeline.py#L371)，单个 source 直接返回。多个 source 合并时保留每个 `FrameSource`，其他容器展开为各自的子 Dataset。这样既能按全局候选索引取样，也能把补样限制在原 source 内。
 
 例如 RoboCoin 的两个机型配置为两个 source 后，各自使用自己的统计量和列映射。即使它们同属 robot 分类，一个机型读取失败也不会从另一个机型补样。
 

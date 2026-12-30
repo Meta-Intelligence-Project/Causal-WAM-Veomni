@@ -7,6 +7,8 @@ from collections.abc import Mapping
 
 import numpy as np
 
+from veomni.data.causal_cosmos3.transforms.action_template import ActionTemplate55
+
 
 class Unified55Adapter:
     """Map named fields to ActionTemplate55; device/world pose conversion is client-owned."""
@@ -20,7 +22,7 @@ class Unified55Adapter:
         left_arm_dof=6,
         right_arm_dof=6,
     ):
-        if template.template_id != "unified55-xyzw-absolute-gripper-hand-v4":
+        if not isinstance(template, ActionTemplate55):
             raise ValueError("Unified55 serving requires ActionTemplate55")
         for dof in (left_arm_dof, right_arm_dof):
             if type(dof) is not int or not 1 <= dof <= 7:

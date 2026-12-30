@@ -266,6 +266,10 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
                 processors = {}
                 subset_processors = []
                 columns = ActionColumns(**source.get("columns", {}))
+                template_name = source.get("action_template")
+                if template is not None and template_name is not None:
+                    if getattr(template, "template_id", template) != template_name:
+                        raise ValueError("Explicit template conflicts with source action_template")
             candidate_values = config.get("candidates", {}) | source.get("candidates", {})
             candidate_cls = FrameCandidateConfig if candidate_values.get("mode") == "frame_anchor" else CandidateConfig
             candidates = candidate_cls(**candidate_values)
@@ -304,10 +308,14 @@ def build_dataset(config, tokenize, *, template=None, prompt_formatter=None):
                         if key not in processors:
                             processors[key] = ActionProcessor(
                                 statistics,
-                                template=template,
+                                template=template if template is not None else template_name,
                                 state_mapping=source.get("state_mapping"),
                                 action_mapping=source.get("action_mapping"),
                             )
+                            if processors[key].fixed_slots is not None and columns != ActionColumns():
+                                raise ValueError(
+                                    "Fixed channels require native state and action columns at offset zero"
+                                )
                         processor = processors[key]
                         if processor.statistics is None:
                             raise ValueError("A training pipeline requires measured state/action statistics")

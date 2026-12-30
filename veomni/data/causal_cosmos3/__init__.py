@@ -24,7 +24,7 @@ from .readers.lerobot import (
     read_rows,
     read_window,
 )
-from .transforms.action_template import ActionTemplate55
+from .transforms.action_template import ActionTemplate55, RoboTwinAbsoluteJoint
 from .transforms.processing import ActionProcessor, Geometry
 
 
@@ -43,6 +43,7 @@ __all__ = [
     "Geometry",
     "LeRobotDataset",
     "LeRobotFrameDataset",
+    "RoboTwinAbsoluteJoint",
     "VideoDataset",
     "VideoFrameDataset",
     "Window",

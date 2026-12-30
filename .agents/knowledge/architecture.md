@@ -221,6 +221,13 @@ The training recipe selects the JSON via `model.config_path`. Only the weight lo
 `model.model_config.weight_loading.action_expert_init`. See
 [the training guide](../../docs/usage/causal_cosmos3_training.md#independent-action-experts).
 
+RoboTwin C2R uses the standard ActionFrameDataset. The source YAML selects
+`action_template: robotwin-absolute-joint-v1` for absolute joints and grippers in 14 of 55 slots.
+Training and inference pass the template name to ActionProcessor, which also accepts a template instance.
+RoboTwin absolute joint normalization uses global per-channel minima and maxima over the selected frames, independent of block size.
+`scripts/causal_cosmos3/robotwin_c2r.sh` passes the training source to the server with
+`--source-config` and launches randomized evaluation with command joint feedback.
+
 Causal Cosmos3 Policy and IDM inference load complete HF weights and their config.json.
 Both use cosmos3_core/inference_cache.py for text/video KV and layer-specific Action/State
 routing. The checkpoint selects shared or independent experts for both online and offline use.

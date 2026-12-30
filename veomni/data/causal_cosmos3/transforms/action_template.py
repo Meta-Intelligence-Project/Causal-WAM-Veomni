@@ -132,3 +132,28 @@ class ActionTemplate55:
     def decode_action_delta(self, action_delta, anchor_state, valid_mask):
         """Decode relative actions using the same measured block anchor."""
         return self._convert(action_delta, anchor_state, valid_mask, decode=True)
+
+
+class RoboTwinAbsoluteJoint(ActionTemplate55):
+    """Aloha-AgileX uses six absolute joints and one gripper per arm."""
+
+    template_id = "robotwin-absolute-joint-v1"
+    action_reference = "absolute"
+    fixed_slots = (*range(6), *range(7, 13), 28, 29)
+    absolute_fields = ("left_arm_joint", "right_arm_joint", "left_gripper", "right_gripper")
+    rotation_groups = ()
+
+    def validate_valid_mask(self, valid_mask, *, template_id=None):
+        mask = super().validate_valid_mask(valid_mask, template_id=template_id)
+        if not mask[list(self.fixed_slots)].all() or mask.sum() != len(self.fixed_slots):
+            raise ValueError(f"Expected exactly the active channels of {self.template_id}")
+        return mask
+
+
+def build_action_template(name=None):
+    """Resolve a configured template name, keeping the original layout as the default."""
+    if name is None or name == ActionTemplate55.template_id:
+        return ActionTemplate55()
+    if name == RoboTwinAbsoluteJoint.template_id:
+        return RoboTwinAbsoluteJoint()
+    raise ValueError(f"Unknown action_template: {name}")

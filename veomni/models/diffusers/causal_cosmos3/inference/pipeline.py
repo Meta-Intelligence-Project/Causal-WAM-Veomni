@@ -180,6 +180,7 @@ class CausalCosmos3Pipeline:
         vae = Cosmos3VideoVAE(config["vae"], device=device, dtype=dtype)
         processor = ActionProcessor(
             config["statistics"],
+            template=config["source"].get("action_template"),
             state_mapping=config["source"].get("state_mapping"),
             action_mapping=config["source"].get("action_mapping"),
         )

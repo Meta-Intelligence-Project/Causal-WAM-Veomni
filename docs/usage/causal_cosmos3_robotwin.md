@@ -20,8 +20,28 @@
   从仓库根目录运行 `python -m tasks.client_server.client.robotwin`；在独立仿真环境中也可按下文的绝对路径启动。
 - [服务端](../../tasks/client_server/server/server.py#L19)负责连接和模型会话，模型推理由 Session 提交给 Pipeline。
 - [推理会话](../../tasks/client_server/server/session.py#L54)校验协议并把真实观测转换成 Pipeline 的 BlockInput。
-- [Unified55 适配](../../tasks/client_server/server/adapter.py#L11)将协议字典映射到 55 维状态/动作通道。
+- [Unified55 适配](../../tasks/client_server/server/adapter.py#L13)将协议字典映射到 55 维状态/动作通道。
 - [通信协议](../../tasks/client_server/wire.py#L31)由 client 和 server 共用，不依赖 VeOmni/Torch。
+
+## RoboTwin C2R
+
+[专用启动脚本](../../scripts/causal_cosmos3/robotwin_c2r.sh)配合
+[绝对关节后训练](causal_cosmos3_training.md)使用。启动前按下节准备两端环境和模型资产。
+服务端通过 `--source-config` 读取训练用的单来源 YAML，同时采用其中的动作模板和统计文件。
+该参数与 `--statistics` 互斥。更换数据配置时，通过 `DATA_CONFIG` 指定与训练一致的文件。
+
+```bash
+# 模型服务端
+CHECKPOINT_PATH=/path/to/global_step_N/hf_ckpt bash scripts/causal_cosmos3/robotwin_c2r.sh server
+
+# RoboTwin 仿真端
+ROBOTWIN_ROOT=/path/to/RoboTwin SERVER_URI=ws://127.0.0.1:8000 \
+  EVAL_OUTPUT_DIR=outputs/c2r_step_N bash scripts/causal_cosmos3/robotwin_c2r.sh eval
+```
+
+默认在 `demo_randomized` 上使用 unseen 指令、Joint 控制和 command 关节反馈，
+50 个任务各跑 100 个 episode。可先设置 `TASK_NAME=adjust_bottle EPISODES=1` 验证连接。
+客户端默认断点续评，更换权重时请使用独立的 `EVAL_OUTPUT_DIR`，避免沿用旧结果。
 
 ## 两端启动
 
@@ -178,7 +198,7 @@ reset 和 episode 结束时的 `finish_video` 请求不计入这些动作预测�
 | `kv_update_ms` | 各 CFG 分支的观测视频 KV 更新，包含滑窗重建和 IDM 临时视频 KV 预填充。首次文本预填充单独执行，不计入此项。 |
 | `denoise_ms` | 完整采样阶段，含调度器和首次 NPU 录图。Policy 联合采样一次，IDM 累计视频和动作两阶段。 |
 
-[Pipeline 分阶段计时](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L462)在加速器上使用设备流事件，在 CPU 上使用单调时钟。
+[Pipeline 分阶段计时](../../veomni/models/diffusers/causal_cosmos3/inference/pipeline.py#L463)在加速器上使用设备流事件，在 CPU 上使用单调时钟。
 每个 Block 都有独立的 `BlockPrediction.timing`。Server 将三项耗时复制到 `server_timing` 并补充 `infer_ms`。
 三项之和不覆盖全部 `infer_ms`，例如图像拼接、VAE 解码和动作后处理只计入总耗时。
 

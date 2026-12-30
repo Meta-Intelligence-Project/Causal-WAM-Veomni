@@ -47,7 +47,7 @@ cameras:
 
 ### EgoSuite 手部异常帧过滤
 
-在动作训练的 `frame_anchor` 模式下，[`build_dataset`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L238) 通过 [`ACTION_FRAME_DATASETS`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L33) [选择动作帧数据类](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L317)。省略 `dataset_type` 时使用 `action` 对应的 `ActionFrameDataset`，显式填写未注册的类型会触发 `KeyError`。
+在动作训练的 `frame_anchor` 模式下，[`build_dataset`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L238) 通过 [`ACTION_FRAME_DATASETS`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L33) [选择动作帧数据类](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L325)。省略 `dataset_type` 时使用 `action` 对应的 `ActionFrameDataset`，显式填写未注册的类型会触发 `KeyError`。
 
 在 [EgoSuite source](../../../configs/data/pretraining/sources/egosuite.yaml) 的 `roots` 同级设置
 `dataset_type: egosuite`。同一份 source 配置可以用于动作和纯视频训练。
@@ -317,7 +317,7 @@ train:
 
 | 接口 | 调用方与作用 |
 | --- | --- |
-| [`get_samples_per_pack(config)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L48) | Trainer 的 [`_setup`](../../../veomni/trainer/causal_cosmos3.py#L125) 和 [`build_action_dataloader`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L423) 调用，校验正整数及 frame_anchor 候选模式；未配置返回 None。 |
+| [`get_samples_per_pack(config)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L48) | Trainer 的 [`_setup`](../../../veomni/trainer/causal_cosmos3.py#L125) 和 [`build_action_dataloader`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L431) 调用，校验正整数及 frame_anchor 候选模式；未配置返回 None。 |
 | [`FrameEpochSampler`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L63) | `build_fixed_sample_dataloader` 构造，只调整父 sampler 的 num_samples/total_size，使每 rank 样本数整除 B*A；shuffle、分片、set_epoch 和状态接口继承 StatefulDistributedSampler。 |
 | [`collate_frame_step(samples, ...)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L74) | 原生 loader 调用，将一次更新的 B*A 条样本切成 A 个 pack，再逐 pack 调用传入的 collator。默认返回 list[packs]；训练返回 list[dict(samples=...)]。 |
 | [`build_fixed_sample_dataloader(...)`](../../../veomni/data/causal_cosmos3/datasets/pipeline.py#L81) | Trainer 的 [`_build_dataloader`](../../../veomni/trainer/causal_cosmos3.py#L233) 和 `build_action_dataloader` 共用；可索引 Dataset 返回有限 epoch，IterableDataset 返回无限流；每次迭代返回一次更新所需的全部 pack。 |

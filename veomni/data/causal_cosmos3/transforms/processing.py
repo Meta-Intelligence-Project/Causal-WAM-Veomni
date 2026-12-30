@@ -8,7 +8,7 @@ from pathlib import Path
 import numpy as np
 import torch
 
-from .action_template import ActionTemplate55
+from .action_template import build_action_template
 
 
 def video_token_layout(
@@ -70,7 +70,7 @@ class Geometry:
 
 
 class ActionProcessor:
-    """Map source channels, encode block-relative actions, apply separate measured stats.
+    """Map source channels, encode actions with the selected template and normalize them.
 
     Return action/frame and state/latent indexes as Python integer lists; payloads
     remain tensors so DiTTrainer can move them without moving index metadata.
@@ -80,7 +80,12 @@ class ActionProcessor:
     """
 
     def __init__(self, statistics, *, template=None, state_mapping=None, action_mapping=None):
-        self.template = template or ActionTemplate55()
+        self.template = build_action_template(template) if template is None or isinstance(template, str) else template
+        self.fixed_slots = getattr(self.template, "fixed_slots", None)
+        if self.fixed_slots is not None:
+            if state_mapping is not None or action_mapping is not None:
+                raise ValueError("Cannot override a template's fixed channel mapping")
+            state_mapping = action_mapping = [i if i in self.fixed_slots else -1 for i in range(self.template.width)]
         self.state_mapping = state_mapping
         self.action_mapping = action_mapping
         if isinstance(statistics, (str, Path)):
@@ -96,6 +101,11 @@ class ActionProcessor:
             template_id = statistics.get("template_id", statistics.get("provenance", {}).get("template_id"))
             if template_id is not None and template_id != self.template.template_id:
                 raise ValueError("Statistics template_id differs from the configured template")
+            reference = getattr(self.template, "action_reference", None)
+            if reference is not None and (
+                template_id is None or self.statistics_provenance.get("action_reference") != reference
+            ):
+                raise ValueError(f"Expected {reference} statistics for {self.template.template_id}")
             self.statistics = {}
             for name in ("state", "action"):
                 q = statistics[name]
@@ -104,11 +114,17 @@ class ActionProcessor:
                     raise ValueError("Statistics must have template width")
                 if not torch.isfinite(low).all() or not torch.isfinite(high).all() or (high < low).any():
                     raise ValueError("Statistics bounds must be finite and ordered")
+                if self.fixed_slots is not None:
+                    self.template.validate_valid_mask(q["valid"])
                 self.statistics[name] = (low.float(), high.float(), valid)
 
     def _map(self, values, mask, mapping):
         if mapping is None:
             return values.float(), mask
+        if self.fixed_slots is not None:
+            width = self.template.width
+            if values.shape[1:] != (width,) or mask.shape != (width,):
+                raise ValueError("Expected source values and masks matching the template width")
         indexes = torch.as_tensor(mapping, dtype=torch.long)
         if indexes.shape != (self.template.width,) or (indexes < -1).any() or (indexes >= values.shape[-1]).any():
             raise ValueError("Channel mapping must contain one source index (or -1) per template channel")

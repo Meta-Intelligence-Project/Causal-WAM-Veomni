@@ -1,0 +1,12 @@
+# RoboTwin Clean, 2,486 episodes across 50 tasks. Use the frame_anchor posttraining recipe.
+sampling: sample_uniform
+sources:
+  - name: robotwin
+    action_template: robotwin-absolute-joint-v1
+    roots:
+      - statistics/robotwin_clean_2486_train.json
+    statistics: statistics/robotwin_absolute_joint_global_minmax.json
+    resolution: "256"
+    viewpoint: concat_view
+    read:
+      decode_threads: 1
