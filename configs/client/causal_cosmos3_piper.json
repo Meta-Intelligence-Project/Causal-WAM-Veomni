@@ -3,11 +3,11 @@
   "client": {
     "control_mode": "movejs",
     "max_chunks": 128,
-    "action_dt": 0.033333,
+    "action_dt": 0.05,
     "movej_speed_percent": 0.30,
     "wait_tol_deg": 3,
     "smooth_method": "spline",
-    "smooth_factor": 0.1,
+    "smooth_factor": 0.0002,
     "v_max": 2,
     "handoff_blend_steps": 5,
     "outlier_threshold": 10,
