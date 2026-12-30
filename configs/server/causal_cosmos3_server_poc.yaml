@@ -11,7 +11,7 @@ ops_implementation:
   rms_norm_implementation: eager
 tokenizer: /home/agilex/models/causal-cosmos/ckpts/shared_assets/Cosmos3-Edge/text_tokenizer
 vae: pretrains/Wan2.2-TI2V-5B-Diffusers/vae
-statistics: ckpts/posttrain_joint_111_1230poc_merge_1222_1225_1228_step8/stats.json
+statistics: ckpts/posttrain_joint_1230poc_merge_final/stats.json
 fps: 30.0
 base_fps: 24.0
 temporal_modality_margin: 15000

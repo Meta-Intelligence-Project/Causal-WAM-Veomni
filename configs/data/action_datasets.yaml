@@ -9,11 +9,11 @@ validation:
   seed: 73
 sources:
   - name: 1230poc_1228
-    weight: 60  # 主规范：1228 全部 5 个 case + case-00-redundant（共 300 episodes）
+    weight: 55  # 主规范：1228 全部 5 个 case + case-00-redundant（共 300 episodes）
     train_episode_fraction: 1.0  # per-source training episode fraction in (0, 1]
     roots:
-      - /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_1222_1225_1228/261228-*_lerobot_v3_55d
-    statistics: /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_1222_1225_1228/stats.json
+      - /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_final/261228-*_lerobot_v3_55d
+    statistics: /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_final/stats.json
     columns:
       state: state_unified
       target: action_unified
@@ -29,11 +29,31 @@ sources:
       left: observation.images.cam_left_wrist
       right: observation.images.cam_right_wrist
   - name: 1230poc_1225
-    weight: 25  # 同布局扩充 + 左臂 case-01 补强（共 250 episodes）
+    weight: 20  # 同布局扩充 + 左臂 case-01 补强（共 250 episodes）
     train_episode_fraction: 1.0
     roots:
-      - /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_1222_1225_1228/261225-*_lerobot_v3_55d
-    statistics: /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_1222_1225_1228/stats.json
+      - /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_final/261225-*_lerobot_v3_55d
+    statistics: /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_final/stats.json
+    columns:
+      state: state_unified
+      target: action_unified
+      state_mask: mask_state
+      target_mask: mask_action
+      target_offset: 0
+    resolution: "256"
+    viewpoint: concat_view
+    read:
+      decode_threads: 0
+    cameras:
+      head: observation.images.cam_high
+      left: observation.images.cam_left_wrist
+      right: observation.images.cam_right_wrist
+  - name: 1230poc_1230_tape_pack
+    weight: 10  # 1230 左臂夹取胶带背景泛化补充（case-01，共 50 episodes）；与 1228 单 case 采样密度基本 1:1 持平，左臂胶带总占比约 25.0%
+    train_episode_fraction: 1.0
+    roots:
+      - /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_final/261230-factory-material-tape-pack-case-01_lerobot_v3_55d
+    statistics: /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_final/stats.json
     columns:
       state: state_unified
       target: action_unified
@@ -52,8 +72,8 @@ sources:
     weight: 15  # 1222 右臂 case-00/02/03/04 含二次抓取的重试轨迹（共 38 episodes，已排除右臂 case-01）
     train_episode_fraction: 1.0
     roots:
-      - /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_1222_1225_1228/1222_retry_episodes.json
-    statistics: /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_1222_1225_1228/stats.json
+      - /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_final/1222_retry_episodes.json
+    statistics: /mnt/sfs_turbo/public/datasets/posttrain/1230poc_merge_final/stats.json
     columns:
       state: state_unified
       target: action_unified
