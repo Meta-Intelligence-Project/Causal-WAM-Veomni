@@ -2558,8 +2558,14 @@ def test_auto_episode_split_selection_metadata_refresh_and_duplicate_roots(roots
     assert evaluation["sources"][0]["read"]["decode_threads"] == 1
     cfg["sources"].append(copy.deepcopy(cfg["sources"][0]))
     cfg["sources"][-1]["name"] = "duplicate-root"
-    with pytest.raises(ValueError, match="unique roots across sources"):
+    with pytest.raises(ValueError, match="unique episodes across sources"):
         split_dataset_config(cfg)
+    # Disjoint episode subsets from the same physical root across sources are allowed.
+    cfg["sources"][-1]["read"]["episodes"] = ids[1::2]
+    disjoint_train, disjoint_eval, disjoint_split = split_dataset_config(cfg)
+    assert len(disjoint_train["sources"]) == 2
+    assert len(disjoint_eval["sources"]) == 2
+    assert disjoint_split["train_count"] + disjoint_split["validation_count"] == len(ids)
     cfg["sources"].pop()
     info = roots[0] / "meta/info.json"
     content = json.loads(info.read_text())

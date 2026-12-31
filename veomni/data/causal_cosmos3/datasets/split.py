@@ -117,12 +117,16 @@ def split_dataset_config(config):
         columns = ActionColumns(**source.get("columns", {})) if stage == "action" else None
         frame_anchor = (config.get("candidates", {}) | source.get("candidates", {})).get("mode") == "frame_anchor"
         for root in roots:
-            if root in seen:
-                raise ValueError(f"Automatic episode split requires unique roots across sources: {root}")
-            seen.add(root)
             eligible, excluded = _root_episode_eligibility(
                 config, source, root, stage=stage, columns=columns, frame_anchor=frame_anchor
             )
+            for ep in (*eligible, *excluded):
+                identity = (root, ep)
+                if identity in seen:
+                    raise ValueError(
+                        f"Automatic episode split requires unique episodes across sources: {root} episode {ep}"
+                    )
+                seen.add(identity)
             root_records.append(
                 dict(
                     source=source["name"],
@@ -169,7 +173,7 @@ def split_dataset_config(config):
         max_episodes_per_source=max_episodes,
         stratify="source",
         sources=sorted(source_records, key=lambda record: record["source"]),
-        roots=sorted(records, key=lambda record: record["root"]),
+        roots=sorted(records, key=lambda record: (record["root"], record["source"])),
         train_count=sum(len(record["train_episodes"]) for record in records),
         validation_count=sum(len(record["validation_episodes"]) for record in records),
     )
